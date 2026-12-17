@@ -2,6 +2,7 @@ import React, { useRef, useState } from "react";
 import {
   Check,
   Database,
+  GitCompare,
   KeyRound,
   LayoutTemplate,
   MessageSquare,
@@ -28,6 +29,7 @@ interface TopBarProps {
   viewMode?: "builder" | "run";
   onGraphModeChange: (mode: "query" | "ingestion") => void;
   onOpenWorkflows: () => void;
+  onOpenCompare?: () => void;
   onUndo?: () => void;
   onRedo?: () => void;
   canUndo?: boolean;
@@ -53,6 +55,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
   viewMode = "builder",
   onGraphModeChange,
   onOpenWorkflows,
+  onOpenCompare,
   onUndo,
   onRedo,
   canUndo = false,
@@ -243,6 +246,18 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
           <LayoutTemplate size={14} color="var(--rs-accent)" aria-hidden="true" />
           Flows
         </Button>
+
+        {onOpenCompare && (
+          <Button
+            variant="secondary"
+            size="md"
+            onClick={onOpenCompare}
+            title="Compare two Workflows side-by-side"
+          >
+            <GitCompare size={14} color="var(--rs-accent)" aria-hidden="true" />
+            Compare
+          </Button>
+        )}
 
         <Button
           variant="secondary"

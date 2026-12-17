@@ -28,6 +28,19 @@ export interface RagshellApi {
     filename?: string;
     node_id?: string;
   }) => Promise<{ file_path: string; filename: string; created?: boolean }>;
+  confirmJudgeTransfer: (payload: {
+    provider_profile: string;
+    model: string;
+    api_base?: string | null;
+    ttl_seconds?: number;
+  }) => Promise<{
+    approved: boolean;
+    grant_id?: string;
+    provider?: string;
+    model?: string;
+    resolved_origin?: string | null;
+    requires_external_consent?: boolean;
+  }>;
 }
 
 const api: RagshellApi = {
@@ -42,6 +55,7 @@ const api: RagshellApi = {
   confirmWorkflowTrust: (payload) => ipcRenderer.invoke("confirm-workflow-trust", payload),
   approveWorker: (payload) => ipcRenderer.invoke("approve-worker", payload),
   scaffoldWorker: (payload) => ipcRenderer.invoke("scaffold-worker", payload),
+  confirmJudgeTransfer: (payload) => ipcRenderer.invoke("confirm-judge-transfer", payload),
 };
 
 contextBridge.exposeInMainWorld("ragshellApi", api);

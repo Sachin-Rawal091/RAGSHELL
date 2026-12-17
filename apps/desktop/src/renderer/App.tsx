@@ -17,6 +17,9 @@ import { ConfigPanel } from "./components/ConfigPanel";
 const RunView = lazy(() =>
   import("./components/RunView").then((m) => ({ default: m.RunView }))
 );
+const ComparisonPage = lazy(() =>
+  import("./components/ComparisonPage").then((m) => ({ default: m.ComparisonPage }))
+);
 
 const WorkflowsModal = lazy(() =>
   import("./components/WorkflowsModal").then((m) => ({ default: m.WorkflowsModal }))
@@ -49,6 +52,7 @@ import {
   fetchNodes,
   fetchProviderCatalog,
   getRunDetails,
+  listWorkflows,
   saveWorkflow,
   selectLocalPath,
   startRun,
@@ -106,6 +110,96 @@ import {
   serializeCanvasGraph,
   serializeModeRunStates,
 } from "./utils/sessionUtils";
+import { CompareRouteParams, buildCompareUrl, parseAppRoute } from "./utils/routeUtils";
+import { useAccessibleModal } from "./utils/useAccessibleModal";
+import { Button } from "./components/ui/primitives";
+
+const CompareDirtySaveDialog: React.FC<{
+  isOpen: boolean;
+  workflowName: string;
+  isSaving: boolean;
+  saveError: string | null;
+  onCancel: () => void;
+  onSaveAndCompare: () => void;
+}> = ({ isOpen, workflowName, isSaving, saveError, onCancel, onSaveAndCompare }) => {
+  const dialogRef = useAccessibleModal(isOpen, () => {
+    if (!isSaving) onCancel();
+  });
+  if (!isOpen) return null;
+
+  return (
+    <div
+      role="presentation"
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 1200,
+        backgroundColor: "rgba(2, 6, 23, 0.72)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: "16px",
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !isSaving) onCancel();
+      }}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="cmp-dirty-save-title"
+        tabIndex={-1}
+        style={{
+          width: "100%",
+          maxWidth: "440px",
+          backgroundColor: "var(--rs-surface)",
+          border: "1px solid var(--rs-border-strong)",
+          borderRadius: "10px",
+          padding: "18px 20px",
+          color: "var(--rs-fg)",
+          boxShadow: "0 20px 50px rgba(0, 0, 0, 0.55)",
+        }}
+      >
+        <h2
+          id="cmp-dirty-save-title"
+          style={{ margin: "0 0 8px", fontSize: "15px", fontWeight: 600 }}
+        >
+          Save changes before comparing?
+        </h2>
+        <p
+          style={{
+            margin: "0 0 14px",
+            fontSize: "13px",
+            lineHeight: 1.5,
+            color: "var(--rs-fg-muted)",
+          }}
+        >
+          You have unsaved edits to <strong style={{ color: "var(--rs-fg)" }}>{workflowName}</strong>.
+          Workflow Comparison runs against saved workflow snapshots so benchmark inputs and results
+          remain reproducible.
+        </p>
+        {saveError && (
+          <div
+            role="alert"
+            className="rs-cmp-alert rs-cmp-alert-danger"
+            style={{ marginBottom: "14px" }}
+          >
+            <span>{saveError}</span>
+          </div>
+        )}
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
+          <Button variant="secondary" size="md" onClick={onCancel} disabled={isSaving}>
+            Cancel
+          </Button>
+          <Button variant="primary" size="md" onClick={onSaveAndCompare} disabled={isSaving}>
+            {isSaving ? "Saving..." : "Save & Compare"}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+};
 
 export const App: React.FC = () => {
   const [initialSession] = useState<PersistedUiSessionV1 | null>(() => loadStoredUiSession());
@@ -182,6 +276,11 @@ export const App: React.FC = () => {
   const [engineStatus, setEngineStatus] = useState<"connecting" | "ready" | "error">("connecting");
   const [engineError, setEngineError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [route, setRoute] = useState<CompareRouteParams>(() =>
+    parseAppRoute(window.location.pathname, window.location.search)
+  );
+  const [compareSavePromptOpen, setCompareSavePromptOpen] = useState(false);
+  const [compareSaveError, setCompareSaveError] = useState<string | null>(null);
   const [composerFocusSeq, setComposerFocusSeq] = useState(0);
   const [promptBanner, setPromptBanner] = useState<string | null>(null);
   const [initializedModes, setInitializedModes] = useState<{ query: boolean; ingestion: boolean }>(
@@ -684,7 +783,7 @@ export const App: React.FC = () => {
 
   // Save Workflow
   const saveWorkflowWithName = useCallback(
-    async (targetName: string) => {
+    async (targetName: string): Promise<{ ok: boolean; error?: string }> => {
       const activeMode = graphModeRef.current;
       const cleanName = normalizeWorkflowName(targetName, DEFAULT_WORKFLOW_NAMES[activeMode]);
       setIsSaving(true);
@@ -703,8 +802,13 @@ export const App: React.FC = () => {
         setJustSaved(true);
         if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
         savedTimerRef.current = setTimeout(() => setJustSaved(false), 2000);
+        return { ok: true };
       } catch (err) {
         console.error("Save error:", err);
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to save workflow.",
+        };
       } finally {
         setIsSaving(false);
       }
@@ -1263,6 +1367,92 @@ export const App: React.FC = () => {
     [runController]
   );
 
+  useEffect(() => {
+    const onPopState = () => {
+      setRoute(parseAppRoute(window.location.pathname, window.location.search));
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const navigateToCompare = useCallback(
+    (workflowARef: string, workflowBRef = "", cid = "") => {
+      const nextUrl = buildCompareUrl({ a: workflowARef, b: workflowBRef, cid });
+      window.history.pushState(null, "", nextUrl);
+      setRoute({ page: "compare", a: workflowARef, b: workflowBRef, cid });
+    },
+    []
+  );
+
+  const handleCompareUrlParamsChange = useCallback(
+    (params: { a: string; b: string; cid: string }) => {
+      const nextUrl = buildCompareUrl(params);
+      const currentUrl = `${window.location.pathname}${window.location.search}`;
+      if (currentUrl !== nextUrl && window.location.pathname.startsWith("/compare")) {
+        window.history.replaceState(null, "", nextUrl);
+      }
+      setRoute((prev) =>
+        prev.page === "compare" &&
+        prev.a === params.a &&
+        prev.b === params.b &&
+        prev.cid === params.cid
+          ? prev
+          : { page: "compare", a: params.a, b: params.b, cid: params.cid }
+      );
+    },
+    []
+  );
+
+  const handleBackFromCompare = useCallback(() => {
+    if (window.location.pathname !== "/" || window.location.search !== "") {
+      window.history.pushState(null, "", "/");
+    }
+    setRoute({ page: "builder", a: "", b: "", cid: "" });
+    void loadIndices();
+  }, [loadIndices]);
+
+  const handleOpenCompare = useCallback(async () => {
+    if (isDirty) {
+      setCompareSaveError(null);
+      setCompareSavePromptOpen(true);
+      return;
+    }
+    const currentWfId = workflowIdRef.current;
+    let nextRef = "";
+    if (currentWfId) {
+      try {
+        const saved = await listWorkflows();
+        if (saved.some((wf) => wf.id === currentWfId) || currentWfId !== "wf-default") {
+          nextRef = `saved:${currentWfId}`;
+        }
+      } catch {
+        if (currentWfId !== "wf-default") {
+          nextRef = `saved:${currentWfId}`;
+        }
+      }
+    }
+    navigateToCompare(nextRef);
+  }, [isDirty, navigateToCompare]);
+
+  const handleCancelCompareSavePrompt = useCallback(() => {
+    if (isSaving) return;
+    setCompareSavePromptOpen(false);
+    setCompareSaveError(null);
+  }, [isSaving]);
+
+  const handleConfirmSaveAndCompare = useCallback(async () => {
+    setCompareSaveError(null);
+    const res = await saveWorkflowWithName(workflowNameRef.current);
+    if (!res.ok) {
+      setCompareSaveError(
+        `${res.error ?? "Could not save workflow."} Edits in Builder were preserved.`
+      );
+      return;
+    }
+    setCompareSavePromptOpen(false);
+    navigateToCompare(`saved:${workflowIdRef.current}`);
+  }, [saveWorkflowWithName, navigateToCompare]);
+
   const handleDismissPromptBanner = useCallback(() => setPromptBanner(null), []);
 
   // Rehydrate nodeRuns, sources, nodeRunStates & active streams cleanly after a page reload
@@ -1369,6 +1559,78 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  if (route.page === "compare") {
+    return engineStatus === "ready" ? (
+      <Suspense
+        fallback={
+          <div
+            style={{
+              height: "100vh",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: "var(--rs-bg)",
+              color: "var(--rs-fg-muted)",
+              fontSize: "13px",
+            }}
+          >
+            Loading Workflow Comparison...
+          </div>
+        }
+      >
+        <ComparisonPage
+          initialWorkflowARef={route.a}
+          initialWorkflowBRef={route.b}
+          initialComparisonId={route.cid}
+          providerProfiles={providerProfiles}
+          onUrlParamsChange={handleCompareUrlParamsChange}
+          onBackToBuilder={handleBackFromCompare}
+        />
+      </Suspense>
+    ) : (
+      <div
+        style={{
+          height: "100vh",
+          display: "flex",
+          flexDirection: "column",
+          backgroundColor: "var(--rs-bg)",
+          color: "var(--rs-fg)",
+        }}
+      >
+        <div
+          style={{
+            padding: "10px 18px",
+            borderBottom: "1px solid var(--rs-border)",
+            backgroundColor: "var(--rs-surface)",
+            display: "flex",
+            alignItems: "center",
+            gap: "12px",
+          }}
+        >
+          <Button variant="secondary" size="sm" onClick={handleBackFromCompare}>
+            Back to Builder
+          </Button>
+          <span style={{ fontSize: "14px", fontWeight: 600 }}>Workflow Comparison</span>
+        </div>
+        <div
+          role={engineStatus === "error" ? "alert" : "status"}
+          style={{
+            padding: "16px 20px",
+            margin: "24px auto",
+            maxWidth: "560px",
+            backgroundColor: engineStatus === "error" ? "#7f1d1d" : "#1e3a8a",
+            borderRadius: "8px",
+            fontSize: "13px",
+          }}
+        >
+          {engineStatus === "connecting"
+            ? "Starting local Ragshell Python engine..."
+            : `Engine connection failed: ${engineError || "Could not reach Python backend"}`}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100vh", width: "100vw", overflow: "hidden" }}>
       {/* Top Bar */}
@@ -1381,6 +1643,7 @@ export const App: React.FC = () => {
         viewMode={viewMode}
         onGraphModeChange={handleGraphModeChange}
         onOpenWorkflows={handleOpenWorkflows}
+        onOpenCompare={() => void handleOpenCompare()}
         onUndo={handleUndo}
         onRedo={handleRedo}
         canUndo={canvasHistory.past.length > 0}
@@ -1526,10 +1789,20 @@ export const App: React.FC = () => {
               onSwitchToIngestionAndReindex={handleSwitchToIngestionAndReindex}
               activeTab={runViewTab}
               onTabChange={setRunViewTab}
+              onOpenCompare={() => void handleOpenCompare()}
             />
           </Suspense>
         )}
       </div>
+
+      <CompareDirtySaveDialog
+        isOpen={compareSavePromptOpen}
+        workflowName={workflowName}
+        isSaving={isSaving}
+        saveError={compareSaveError}
+        onCancel={handleCancelCompareSavePrompt}
+        onSaveAndCompare={() => void handleConfirmSaveAndCompare()}
+      />
 
       {hasOpenedWorkflows && (
         <Suspense fallback={null}>

@@ -379,8 +379,345 @@ export interface RunDetailsResponse {
     variant_id?: string | null;
     compare_group_id?: string | null;
     request_fingerprint?: string | null;
+    wall_ms?: number | null;
   };
   node_runs: NodeRun[];
   event_stream?: RunEventStreamMeta;
+}
+
+// -- Workflow Comparison Types ----------------------------------------------
+
+export type ComparisonStatus =
+  | "queued"
+  | "running"
+  | "cancelling"
+  | "finished"
+  | "partial"
+  | "failed"
+  | "cancelled"
+  | "interrupted";
+
+export type CacheMode = "cold" | "warm_isolated" | "shared";
+export type ExecutionOrder = "alternating" | "ab" | "ba";
+export type SnapshotPolicy = "warn_and_qualify" | "strict_require_consistent";
+
+export interface ComparisonProtocol {
+  cache_mode: CacheMode;
+  execution_order: ExecutionOrder;
+  repetitions: number;
+  warmup_trials: number;
+  concurrency: "sequential";
+  snapshot_policy: SnapshotPolicy;
+}
+
+export interface ComparisonTestCaseInput {
+  query: string;
+  expected_answer?: string | null;
+}
+
+export interface JudgeConfigSpec {
+  enabled: boolean;
+  provider_profile: string;
+  model: string;
+  api_base?: string | null;
+  temperature: number;
+  grant_id?: string | null;
+}
+
+export interface SwapOperation {
+  kind: "replace_node" | "config_transplant" | "insert_node" | "splice_out_node";
+  base_side: "a" | "b";
+  source_node_id?: string | null;
+  target_node_id?: string | null;
+  target_edge?: GraphEdge | null;
+  port_mapping?: Record<string, string>;
+}
+
+export interface ConfigDiffEntry {
+  key: string;
+  status: "added" | "removed" | "changed";
+  a: unknown;
+  b: unknown;
+}
+
+export interface AlignedComponentRow {
+  node_a_id: string | null;
+  node_b_id: string | null;
+  node_a_type: string | null;
+  node_b_type: string | null;
+  diff_status: "unchanged" | "changed_config" | "replaced_type" | "removed" | "added";
+  config_diffs: ConfigDiffEntry[];
+  config_a: Record<string, unknown> | null;
+  config_b: Record<string, unknown> | null;
+  match_confidence: number;
+  match_reason: string;
+  ambiguous: boolean;
+  alternative_node_ids: string[];
+  eligible_for_attribution: boolean;
+  swap_plan_ids?: string[];
+}
+
+export interface SwapPlanItem {
+  plan_id: string;
+  label: string;
+  eligible: boolean;
+  reason: string;
+  base_side: "a" | "b";
+  operation: SwapOperation | null;
+  swapped_graph_hash?: string;
+  trust_changed?: boolean;
+}
+
+export interface WorkflowAlignmentPayload {
+  alignment_version: string;
+  order_a: string[];
+  order_b: string[];
+  components: AlignedComponentRow[];
+  swap_plans: SwapPlanItem[];
+  summary: {
+    total_rows: number;
+    unchanged_count: number;
+    changed_config_count: number;
+    replaced_count: number;
+    removed_count: number;
+    added_count: number;
+    ambiguous_count: number;
+  };
+}
+
+export interface JudgeRequirementInfo {
+  enabled: boolean;
+  requires_external_consent: boolean;
+  provider?: string | null;
+  resolved_model?: string | null;
+  api_base?: string | null;
+  resolved_origin?: string | null;
+  data_categories?: string[];
+}
+
+export interface ComparisonPreviewResponse {
+  workflow_a_ref: string;
+  workflow_b_ref: string;
+  name_a: string;
+  name_b: string;
+  graph_a_hash: string;
+  graph_b_hash: string;
+  template_a_version?: string | null;
+  template_b_version?: string | null;
+  index_compatibility: "compatible" | "warning" | "mismatch" | string;
+  index_issues: string[];
+  corpus_snapshot_consistent: boolean;
+  corpus_snapshot_state: string;
+  snapshot_reasons: string[];
+  snapshot_manifest_hash: string;
+  alignment: WorkflowAlignmentPayload;
+  judge_requirement: JudgeRequirementInfo;
+}
+
+export interface DeterministicIndicators {
+  scoring_version: string;
+  run_status: string;
+  answer_present: boolean;
+  is_refusal: boolean;
+  has_reference: boolean;
+  query_term_overlap: number;
+  answer_context_lexical_overlap: number | null;
+  answer_context_note: string;
+  reference_match: number | null;
+  evidence_coverage_estimate: number | null;
+  completeness_notice: string;
+  deterministic_indicator_composite: number;
+  retrieved_chunk_count: number;
+}
+
+export interface SideOperationalMetrics {
+  succeeded: boolean;
+  partial_success?: boolean;
+  median_wall_ms: number | null;
+  cache_hits: number;
+  actual_cost_usd: number | null;
+  cost_completeness: string;
+  cached_original_cost_usd?: number | null;
+  failing_nodes?: string[];
+}
+
+export interface TraceNodePreview {
+  node_id: string;
+  iteration: number;
+  duration_ms?: number | null;
+  original_duration_ms?: number | null;
+  cache_hit: boolean;
+  error?: string | null;
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  total_tokens?: number | null;
+  tokens_partial?: boolean;
+  cost_usd?: number | null;
+  cost_source?: string | null;
+  request_count?: number;
+  cached_original_cost_usd?: number | null;
+  cached_original_cost_source?: string | null;
+  outputs_preview?: unknown;
+}
+
+export interface ComparisonTrialRecord {
+  id: string;
+  comparison_id: string;
+  case_id: string;
+  case_index: number;
+  trial_index: number;
+  side: "a" | "b";
+  execution_order: string;
+  run_id: string;
+  status: string;
+  elapsed_ms?: number | null;
+  cache_mode: string;
+  cache_hits: number;
+  warmup_excluded: boolean;
+  traces: TraceNodePreview[];
+  result?: { answer?: string; telemetry?: Record<string, unknown> } | null;
+  error?: string | null;
+}
+
+export interface ComparisonCaseRecord {
+  id: string;
+  comparison_id: string;
+  case_index: number;
+  query: string;
+  expected_answer?: string | null;
+  status: string;
+  deterministic_a?: DeterministicIndicators | null;
+  deterministic_b?: DeterministicIndicators | null;
+  judge?: {
+    judge_status: string;
+    judge_error?: string | null;
+    judge_notice?: string | null;
+    judge_model?: string | null;
+    winner?: "a" | "b" | "tie" | null;
+    score_a?: { relevance: number; groundedness: number; completeness: number; clarity: number; overall: number; reason: string } | null;
+    score_b?: { relevance: number; groundedness: number; completeness: number; clarity: number; overall: number; reason: string } | null;
+    summary?: string | null;
+    usage?: Record<string, unknown> | null;
+  } | null;
+  operational_a?: SideOperationalMetrics | null;
+  operational_b?: SideOperationalMetrics | null;
+  error?: string | null;
+  trials?: ComparisonTrialRecord[];
+}
+
+export interface ComparisonSwapRecord {
+  id: string;
+  comparison_id: string;
+  case_id: string;
+  base_side: "a" | "b";
+  operation: SwapOperation;
+  transformation_diff: Record<string, unknown>;
+  base_graph_hash: string;
+  swapped_graph_hash: string;
+  swapped_run_id: string;
+  status: string;
+  baseline_snapshot?: Record<string, unknown> | null;
+  swapped_snapshot?: {
+    answer?: string;
+    deterministic?: DeterministicIndicators;
+    telemetry?: Record<string, unknown>;
+    traces_preview?: TraceNodePreview[];
+    wall_ms?: number | null;
+  } | null;
+  attribution?: {
+    delta_indicator_composite?: number | null;
+    delta_wall_ms?: number | null;
+    delta_actual_cost_usd?: number | null;
+    outcome?: string;
+  } | null;
+  error?: string | null;
+}
+
+export interface ComparisonVerdictSummary {
+  winner: "a" | "b" | "inconclusive";
+  confidence: "high" | "moderate" | "low" | "inconclusive";
+  answer_quality: {
+    scoring_version: string;
+    evaluation_mode: string;
+    threshold_used: number;
+    median_score_delta_b_minus_a: number;
+    score_delta_iqr: number;
+    case_wins: { a: number; b: number; inconclusive: number };
+    mean_query_overlap_a?: number | null;
+    mean_query_overlap_b?: number | null;
+    mean_context_lexical_a?: number | null;
+    mean_context_lexical_b?: number | null;
+    mean_reference_match_a?: number | null;
+    mean_reference_match_b?: number | null;
+    mean_judge_overall_a?: number | null;
+    mean_judge_overall_b?: number | null;
+    verdict_qualified: boolean;
+    limitations: string[];
+  };
+  operational_metrics: {
+    success_rate_a: number;
+    success_rate_b: number;
+    partial_failure_rate: number;
+    median_wall_ms_a?: number | null;
+    median_wall_ms_b?: number | null;
+    wall_ms_iqr_a?: number;
+    wall_ms_iqr_b?: number;
+    actual_cost_usd_a?: number | null;
+    actual_cost_usd_b?: number | null;
+    cache_mode: string;
+    total_cache_hits_a: number;
+    total_cache_hits_b: number;
+  };
+}
+
+export interface ComparisonDetail {
+  id: string;
+  workflow_a_ref: string;
+  workflow_b_ref: string;
+  name_a: string;
+  name_b: string;
+  graph_a: GraphDefinition;
+  graph_b: GraphDefinition;
+  graph_a_hash: string;
+  graph_b_hash: string;
+  template_a_version?: string | null;
+  template_b_version?: string | null;
+  protocol: ComparisonProtocol;
+  protocol_hash: string;
+  snapshot_manifest_hash: string;
+  cases_input_hash: string;
+  scoring_version: string;
+  alignment_version: string;
+  judge_config?: JudgeConfigSpec | null;
+  status: ComparisonStatus;
+  index_compatibility: string;
+  corpus_snapshot_consistent: boolean;
+  corpus_snapshot_state: string;
+  snapshot_policy: string;
+  has_side_effects: boolean;
+  alignment: WorkflowAlignmentPayload;
+  summary?: ComparisonVerdictSummary | null;
+  error?: string | null;
+  created_at: string;
+  finished_at?: string | null;
+  cases: ComparisonCaseRecord[];
+  swaps: ComparisonSwapRecord[];
+}
+
+export interface ComparisonListItem {
+  id: string;
+  workflow_a_ref: string;
+  workflow_b_ref: string;
+  name_a: string;
+  name_b: string;
+  status: ComparisonStatus;
+  index_compatibility: string;
+  corpus_snapshot_consistent: boolean;
+  corpus_snapshot_state: string;
+  snapshot_policy: string;
+  summary?: ComparisonVerdictSummary | null;
+  error?: string | null;
+  created_at: string;
+  finished_at?: string | null;
 }
 

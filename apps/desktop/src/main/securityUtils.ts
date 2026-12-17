@@ -121,7 +121,11 @@ export function resolveAppProtocolAssetPath(requestUrl: string, distRoot: string
   if (decodedPath.includes("\0") || decodedPath.includes("\\")) {
     return null;
   }
-  const relRaw = decodedPath === "/" ? "index.html" : decodedPath.replace(/^\/+/, "");
+  const normalizedSpaPath = decodedPath.replace(/\/+$/, "") || "/";
+  const relRaw =
+    normalizedSpaPath === "/" || normalizedSpaPath === "/compare"
+      ? "index.html"
+      : decodedPath.replace(/^\/+/, "");
   if (!relRaw) {
     return null;
   }

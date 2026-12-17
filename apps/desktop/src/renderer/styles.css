@@ -418,6 +418,161 @@ textarea:focus-visible,
   outline-offset: 2px;
 }
 
+/* Workflow Comparison UI tokens & utility classes */
+.rs-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+}
+
+.rs-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.rs-cmp-card {
+  background-color: var(--rs-surface);
+  border: 1px solid var(--rs-border);
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+
+.rs-cmp-subcard {
+  background-color: var(--rs-card);
+  border: 1px solid var(--rs-border);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+.rs-cmp-section-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--rs-fg);
+  letter-spacing: 0.01em;
+}
+
+.rs-cmp-label {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--rs-fg-muted);
+  margin-bottom: 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.rs-cmp-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  border: 1px solid var(--rs-border);
+  background-color: var(--rs-card);
+  color: var(--rs-fg);
+}
+
+.rs-cmp-alert-danger {
+  background-color: rgba(127, 29, 29, 0.45);
+  border-color: #ef4444;
+  color: #fecaca;
+}
+
+.rs-cmp-alert-warning {
+  background-color: rgba(120, 53, 15, 0.45);
+  border-color: #f59e0b;
+  color: #fde68a;
+}
+
+.rs-cmp-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.rs-cmp-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.rs-cmp-table th {
+  text-align: left;
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--rs-border);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--rs-fg-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.rs-cmp-table td {
+  text-align: left;
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--rs-border);
+  vertical-align: top;
+}
+
+.rs-cmp-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.rs-cmp-answer-box {
+  background-color: var(--rs-bg);
+  border: 1px solid var(--rs-border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--rs-fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.rs-cmp-trace-row {
+  background-color: var(--rs-bg);
+  border: 1px solid var(--rs-border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.rs-cmp-trace-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  background: transparent;
+  border: none;
+  color: var(--rs-fg);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 120ms ease;
+}
+
+.rs-cmp-trace-btn:hover {
+  background-color: var(--rs-card-hover);
+}
+
+.rs-cmp-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-top: 1px solid var(--rs-border);
+  background-color: #0b1120;
+  color: #cbd5e1;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-x: auto;
+  max-height: 240px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .react-flow__handle,
   .react-flow__edge-path,
@@ -425,7 +580,8 @@ textarea:focus-visible,
   .rs-input,
   .rs-workflow-pill,
   .rs-workflow-card,
-  .rs-chat-composer {
+  .rs-chat-composer,
+  .rs-cmp-trace-btn {
     transition: none;
   }
   .react-flow__connection-path,

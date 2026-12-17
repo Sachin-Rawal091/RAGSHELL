@@ -11,6 +11,7 @@ import {
   Copy,
   Database,
   FileText,
+  GitCompare,
   Loader2,
   MessageSquare,
   Pencil,
@@ -381,6 +382,7 @@ interface RunViewProps {
   onSwitchToIngestionAndReindex?: () => void;
   activeTab?: RunViewTab;
   onTabChange?: (tab: RunViewTab) => void;
+  onOpenCompare?: () => void;
 }
 
 export const RunView: React.FC<RunViewProps> = React.memo(({
@@ -416,6 +418,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
   onSwitchToIngestionAndReindex,
   activeTab: controlledTab,
   onTabChange,
+  onOpenCompare,
 }) => {
   const [internalTab, setInternalTab] = useState<RunViewTab>(controlledTab ?? "answer");
   const activeTab = controlledTab ?? internalTab;
@@ -815,6 +818,29 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
                 Fresh run
               </button>
             </>
+          )}
+          {onOpenCompare && (
+            <button
+              type="button"
+              onClick={onOpenCompare}
+              title="Compare two Workflows side-by-side"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "4px",
+                padding: "3px 8px",
+                backgroundColor: "#1e293b",
+                border: "1px solid #334155",
+                borderRadius: "4px",
+                color: "#e2e8f0",
+                fontSize: "11px",
+                fontWeight: 500,
+                cursor: "pointer",
+              }}
+            >
+              <GitCompare size={11} color="#38bdf8" aria-hidden="true" />
+              Compare
+            </button>
           )}
         </div>
       </div>

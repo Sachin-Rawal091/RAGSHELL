@@ -807,6 +807,75 @@ app.whenReady().then(() => {
     return { approved: true };
   });
 
+  ipcMain.handle("confirm-judge-transfer", async (event, rawPayload: unknown) => {
+    assertAuthorizedIpc(event, "confirm-judge-transfer");
+    if (!rawPayload || typeof rawPayload !== "object") {
+      throw new Error("Invalid confirm-judge-transfer payload.");
+    }
+    const { provider_profile, model, api_base, ttl_seconds } = rawPayload as {
+      provider_profile?: unknown;
+      model?: unknown;
+      api_base?: unknown;
+      ttl_seconds?: unknown;
+    };
+    const modelStr = typeof model === "string" ? model.trim() : "";
+    if (!modelStr) {
+      throw new Error("Judge model is required.");
+    }
+    const profileStr = typeof provider_profile === "string" && provider_profile.trim() ? provider_profile.trim() : "auto";
+    const ttl =
+      typeof ttl_seconds === "number" && Number.isFinite(ttl_seconds)
+        ? Math.min(1800, Math.max(30, Math.round(ttl_seconds)))
+        : 900;
+
+    const parentWindow = resolveParentWindow(event.sender);
+    if (!parentWindow) {
+      return { approved: false };
+    }
+
+    const choice = await dialog.showMessageBox(parentWindow, {
+      type: "warning",
+      buttons: ["Authorize Data Transfer", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      title: "Authorize External LLM Judge Evaluation",
+      message:
+        "Sending comparison test data to an external LLM Judge transmits local data outside this machine.",
+      detail: [
+        `Provider Profile: ${profileStr}`,
+        `Judge Model: ${modelStr}`,
+        api_base ? `Custom Endpoint: ${String(api_base)}` : "Endpoint: Provider default HTTPS endpoint",
+        "Data categories transmitted: user test queries, retrieved document context snippets, and both workflow outputs.",
+        "Credentials and API keys are never included in the Judge payload.",
+      ].join("\n\n"),
+    });
+    if (choice.response !== 0) {
+      return { approved: false };
+    }
+
+    await waitForEngineReady();
+    const res = await sendEngineJson(
+      "POST",
+      "/internal/judge-grants",
+      {
+        provider_profile: profileStr,
+        model: modelStr,
+        api_base: typeof api_base === "string" && api_base.trim() ? api_base.trim() : null,
+        ttl_seconds: ttl,
+      },
+      { "X-Ragshell-Main-Secret": mainSecret }
+    );
+    const obj = (res && typeof res === "object" ? res : {}) as Record<string, unknown>;
+    return {
+      approved: true,
+      grant_id: typeof obj.grant_id === "string" ? obj.grant_id : undefined,
+      provider: typeof obj.provider === "string" ? obj.provider : undefined,
+      model: typeof obj.model === "string" ? obj.model : undefined,
+      resolved_origin: typeof obj.resolved_origin === "string" ? obj.resolved_origin : null,
+      requires_external_consent: Boolean(obj.requires_external_consent),
+    };
+  });
+
   ipcMain.handle("approve-worker", async (event, rawPayload: unknown) => {
     assertAuthorizedIpc(event, "approve-worker");
     if (!rawPayload || typeof rawPayload !== "object") {

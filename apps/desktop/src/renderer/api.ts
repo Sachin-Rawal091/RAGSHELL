@@ -1,5 +1,12 @@
 import {
+  ComparisonDetail,
+  ComparisonListItem,
+  ComparisonPreviewResponse,
+  ComparisonProtocol,
+  ComparisonSwapRecord,
+  ComparisonTestCaseInput,
   GraphDefinition,
+  JudgeConfigSpec,
   NodeManifest,
   ProviderCatalogResponse,
   ProviderModelsResponse,
@@ -13,6 +20,7 @@ import {
   SdkConsentDetails,
   SelectPathOptions,
   SubscribeRunEventsOptions,
+  SwapOperation,
   WorkerLogsResponse,
   WorkflowSummary,
   WorkflowTemplateDetail,
@@ -47,6 +55,19 @@ declare global {
         filename?: string;
         node_id?: string;
       }) => Promise<{ file_path: string; filename: string; created?: boolean }>;
+      confirmJudgeTransfer?: (payload: {
+        provider_profile: string;
+        model: string;
+        api_base?: string | null;
+        ttl_seconds?: number;
+      }) => Promise<{
+        approved: boolean;
+        grant_id?: string;
+        provider?: string;
+        model?: string;
+        resolved_origin?: string | null;
+        requires_external_consent?: boolean;
+      }>;
     };
   }
 }
@@ -445,6 +466,81 @@ export async function subscribeToRunEvents(
       finishOpen();
     };
   });
+}
+
+// -- Workflow Comparisons ---------------------------------------------------
+
+export async function previewComparison(payload: {
+  workflow_a_ref: string;
+  workflow_b_ref: string;
+  judge_config?: JudgeConfigSpec | null;
+}): Promise<ComparisonPreviewResponse> {
+  return request("/comparisons/preview", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function startComparison(payload: {
+  workflow_a_ref: string;
+  workflow_b_ref: string;
+  cases: ComparisonTestCaseInput[];
+  protocol: ComparisonProtocol;
+  judge_config?: JudgeConfigSpec | null;
+  expected_graph_a_hash?: string | null;
+  expected_graph_b_hash?: string | null;
+  client_request_id?: string | null;
+  wait?: boolean;
+}): Promise<ComparisonDetail> {
+  return request("/comparisons", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listComparisons(limit = 20, offset = 0): Promise<{ items: ComparisonListItem[]; limit: number; offset: number }> {
+  return request(`/comparisons?limit=${limit}&offset=${offset}`);
+}
+
+export async function getComparison(comparisonId: string): Promise<ComparisonDetail> {
+  return request(`/comparisons/${encodeURIComponent(comparisonId)}`);
+}
+
+export async function cancelComparison(comparisonId: string): Promise<{ status: string; comparison_id: string }> {
+  return request(`/comparisons/${encodeURIComponent(comparisonId)}/cancel`, {
+    method: "POST",
+  });
+}
+
+export async function deleteComparison(comparisonId: string): Promise<{ status: string; id: string }> {
+  return request(`/comparisons/${encodeURIComponent(comparisonId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function runComparisonSwap(
+  comparisonId: string,
+  payload: {
+    case_id: string;
+    operation: SwapOperation;
+    client_request_id?: string | null;
+  },
+): Promise<ComparisonSwapRecord> {
+  return request(`/comparisons/${encodeURIComponent(comparisonId)}/swap`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function authorizeExternalJudgeTransfer(payload: {
+  provider_profile: string;
+  model: string;
+  api_base?: string | null;
+}): Promise<{ approved: boolean; grant_id?: string }> {
+  if (!window.ragshellApi?.confirmJudgeTransfer) {
+    throw new Error("External Judge transfer authorization is only available inside Ragshell Desktop.");
+  }
+  return await window.ragshellApi.confirmJudgeTransfer(payload);
 }
 
 // -- Wrapped External Python Repo Workers (Phase 4 Milestones 2a & 2b) -------
