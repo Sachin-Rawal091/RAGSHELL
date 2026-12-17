@@ -87,6 +87,27 @@ LITELLM_LLM_MANIFEST = NodeManifest(
 )
 
 
+def _resolve_provider_info(
+    ctx: RunContext,
+    *,
+    provider_profile: str | None,
+    model: str,
+    explicit_api_base: str | None,
+) -> dict[str, Any]:
+    details_fn = getattr(ctx, "resolve_provider_details", None)
+    if callable(details_fn):
+        return details_fn(
+            provider_profile=provider_profile,
+            model=model,
+            explicit_api_base=explicit_api_base,
+        )
+    return ctx.resolve_provider(
+        provider_profile=provider_profile,
+        model=model,
+        explicit_api_base=explicit_api_base,
+    )
+
+
 async def litellm_llm_run(
     inputs: dict[str, Any], config: dict[str, Any], ctx: RunContext
 ) -> dict[str, Any]:
@@ -106,13 +127,14 @@ async def litellm_llm_run(
         else:
             formatted_messages.append({"role": "user", "content": str(m)})
 
-    resolved = ctx.resolve_provider(
+    resolved = _resolve_provider_info(
+        ctx,
         provider_profile=cfg.provider_profile,
         model=cfg.model,
         explicit_api_base=cfg.api_base,
     )
 
-    effective_model = resolved["model"] or cfg.model
+    effective_model = str(resolved.get("model") or cfg.model)
 
     def _emit_token(delta: str) -> None:
         ctx.emit(
@@ -123,13 +145,14 @@ async def litellm_llm_run(
             )
         )
 
+    recorder = getattr(ctx, "record_usage", None)
     full_answer = await execute_litellm_completion(
         model=effective_model,
         messages=formatted_messages,
         temperature=cfg.temperature,
         max_tokens=cfg.max_tokens,
-        api_base=resolved["api_base"],
-        api_key=resolved["api_key"],
+        api_base=resolved.get("api_base"),
+        api_key=resolved.get("api_key"),
         streaming=cfg.streaming,
         timeout_seconds=cfg.timeout_seconds,
         idle_timeout_seconds=cfg.idle_timeout_seconds,
@@ -138,6 +161,8 @@ async def litellm_llm_run(
         get_litellm_fn=_get_litellm,
         provider=resolved.get("provider"),
         node_label="litellm_llm",
+        usage_recorder=recorder if callable(recorder) else None,
+        resolved_origin=resolved.get("origin"),
     )
 
     return {"answer": full_answer}

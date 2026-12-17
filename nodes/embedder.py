@@ -12,6 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from engine.comparison_telemetry import extract_usage_record
 from engine.contracts import EmbeddingFingerprint, Modality, PortType
 from engine.events import RunEvent, RunEventType
 from engine.manifest import NodeCategory, NodeManifest, PortDef
@@ -190,12 +191,21 @@ async def litellm_embedder_run(
     inputs: dict[str, Any], config: dict[str, Any], ctx: RunContext
 ) -> dict[str, Any]:
     cfg = LiteLLMEmbedderConfig.model_validate(config)
-    resolved = ctx.resolve_provider(
-        provider_profile=cfg.provider_profile,
-        model=cfg.model,
-        explicit_api_base=cfg.api_base,
+    details_fn = getattr(ctx, "resolve_provider_details", None)
+    resolved = (
+        details_fn(
+            provider_profile=cfg.provider_profile,
+            model=cfg.model,
+            explicit_api_base=cfg.api_base,
+        )
+        if callable(details_fn)
+        else ctx.resolve_provider(
+            provider_profile=cfg.provider_profile,
+            model=cfg.model,
+            explicit_api_base=cfg.api_base,
+        )
     )
-    resolved_provider = resolved["provider"]
+    resolved_provider = resolved.get("provider")
     if resolved_provider:
         spec = PROVIDER_SPECS.get(resolved_provider)
         if spec and not spec.supports_embeddings:
@@ -203,7 +213,7 @@ async def litellm_embedder_run(
                 spec.embedding_note
                 or f"Provider {resolved_provider!r} does not support embeddings."
             )
-    resolved_model = resolved["model"] or cfg.model
+    resolved_model = str(resolved.get("model") or cfg.model)
 
     texts: list[str] = []
     if "query" in inputs and inputs["query"]:
@@ -258,15 +268,53 @@ async def litellm_embedder_run(
     if resolved["api_key"]:
         kwargs["api_key"] = resolved["api_key"]
 
+    recorder = getattr(ctx, "record_usage", None)
+    response: Any = None
     try:
         response = await asyncio.wait_for(
             _get_litellm().aembedding(**kwargs),
             timeout=cfg.timeout_seconds,
         )
     except asyncio.TimeoutError as exc:
+        if callable(recorder):
+            recorder(
+                extract_usage_record(
+                    None,
+                    model=resolved_model,
+                    provider=resolved_provider,
+                    api_base=resolved.get("api_base"),
+                    resolved_origin=resolved.get("origin"),
+                    is_embedding=True,
+                )
+            )
         raise TimeoutError(
             f"litellm_embedder exceeded timeout ({cfg.timeout_seconds:.1f}s)"
         ) from exc
+    except Exception:
+        if callable(recorder):
+            recorder(
+                extract_usage_record(
+                    None,
+                    model=resolved_model,
+                    provider=resolved_provider,
+                    api_base=resolved.get("api_base"),
+                    resolved_origin=resolved.get("origin"),
+                    is_embedding=True,
+                )
+            )
+        raise
+
+    if callable(recorder):
+        recorder(
+            extract_usage_record(
+                response,
+                model=resolved_model,
+                provider=resolved_provider,
+                api_base=resolved.get("api_base"),
+                resolved_origin=resolved.get("origin"),
+                is_embedding=True,
+            )
+        )
 
     vectors: list[list[float]] = []
     for item in response.data:

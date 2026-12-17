@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import time
 import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable
@@ -545,6 +546,15 @@ class _TraceTeeStore:
                 "iteration": kwargs.get("iteration", 1),
                 "cache_hit": kwargs.get("cache_hit", False),
                 "original_duration_ms": kwargs.get("original_duration_ms"),
+                "prompt_tokens": kwargs.get("prompt_tokens"),
+                "completion_tokens": kwargs.get("completion_tokens"),
+                "total_tokens": kwargs.get("total_tokens"),
+                "tokens_partial": kwargs.get("tokens_partial", False),
+                "cost_usd": kwargs.get("cost_usd"),
+                "cost_source": kwargs.get("cost_source"),
+                "request_count": kwargs.get("request_count", 0),
+                "cached_original_cost_usd": kwargs.get("cached_original_cost_usd"),
+                "cached_original_cost_source": kwargs.get("cached_original_cost_source"),
             }
         )
         self._inner.write_node_run(**kwargs)
@@ -619,6 +629,7 @@ class Executor:
         emit: Callable[[RunEvent], None] | None = None,
     ) -> dict[str, Any]:
         """Async version of :meth:`compile_and_run`."""
+        run_t0 = time.perf_counter()
         # --- Validate ---------------------------------------------------------
         validate_graph(self._graph, self._registry)
 
@@ -698,6 +709,7 @@ class Executor:
 
         initial_state: dict[str, Any] = {}
         dispatch_token = _RUN_DISPATCH_CTX.set({"wrapped": wrapped_map, "inputs": inputs})
+        run_finalized = False
 
         try:
             if is_control_flow:
@@ -714,29 +726,43 @@ class Executor:
                 assert compiled is not None
                 result = await compiled.ainvoke(initial_state)
         except asyncio.CancelledError:
-            self._store.finish_run(active_run_id, status="cancelled")
+            wall_ms = (time.perf_counter() - run_t0) * 1000.0
+            self._store.finish_run(active_run_id, status="cancelled", wall_ms=wall_ms)
+            run_finalized = True
             _emit(RunEvent(type=RunEventType.ERROR, data="Run cancelled"))
             _emit(
                 RunEvent(
                     type=RunEventType.FINISHED,
-                    data={"run_id": active_run_id, "status": "cancelled"},
+                    data={"run_id": active_run_id, "status": "cancelled", "wall_ms": wall_ms},
                 )
             )
             raise
         except Exception as exc:
-            self._store.finish_run(active_run_id, status="error")
+            wall_ms = (time.perf_counter() - run_t0) * 1000.0
+            self._store.finish_run(active_run_id, status="error", wall_ms=wall_ms)
+            run_finalized = True
             _emit(RunEvent(type=RunEventType.ERROR, data=str(exc)))
             _emit(
                 RunEvent(
                     type=RunEventType.FINISHED,
-                    data={"run_id": active_run_id, "status": "error"},
+                    data={"run_id": active_run_id, "status": "error", "wall_ms": wall_ms},
                 )
             )
             raise
         else:
-            self._store.finish_run(active_run_id, status="finished")
-            _emit(RunEvent(type=RunEventType.FINISHED, data={"run_id": active_run_id}))
+            wall_ms = (time.perf_counter() - run_t0) * 1000.0
+            self._store.finish_run(active_run_id, status="finished", wall_ms=wall_ms)
+            run_finalized = True
+            _emit(
+                RunEvent(
+                    type=RunEventType.FINISHED,
+                    data={"run_id": active_run_id, "wall_ms": wall_ms},
+                )
+            )
         finally:
+            if not run_finalized:
+                wall_ms = (time.perf_counter() - run_t0) * 1000.0
+                self._store.finish_run(active_run_id, status="error", wall_ms=wall_ms)
             _RUN_DISPATCH_CTX.reset(dispatch_token)
 
         return result

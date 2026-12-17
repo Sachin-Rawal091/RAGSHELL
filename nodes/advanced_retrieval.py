@@ -703,10 +703,19 @@ def _resolve_query_transform_target(
                 )
             return None
 
-    resolved = ctx.resolve_provider(
-        provider_profile=effective_profile,
-        model=effective_model,
-        explicit_api_base=cfg.api_base,
+    details_fn = getattr(ctx, "resolve_provider_details", None)
+    resolved = (
+        details_fn(
+            provider_profile=effective_profile,
+            model=effective_model,
+            explicit_api_base=cfg.api_base,
+        )
+        if callable(details_fn)
+        else ctx.resolve_provider(
+            provider_profile=effective_profile,
+            model=effective_model,
+            explicit_api_base=cfg.api_base,
+        )
     )
     resolved_provider = str(resolved.get("provider") or "")
     spec = PROVIDER_SPECS.get(resolved_provider)
@@ -884,6 +893,7 @@ async def query_transform_run(
             data={"engine": "llm", "technique": cfg.technique, "model": effective_model},
         )
     )
+    recorder = getattr(ctx, "record_usage", None)
     raw_output = await execute_litellm_completion(
         model=effective_model,
         messages=messages,
@@ -897,6 +907,8 @@ async def query_transform_run(
         get_litellm_fn=_get_litellm,
         provider=target.get("provider"),
         node_label="query_transform",
+        usage_recorder=recorder if callable(recorder) else None,
+        resolved_origin=target.get("origin"),
     )
     validated = validate_transformed_query(
         raw_output,

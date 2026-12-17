@@ -6,6 +6,7 @@ LangChain and LangGraph must NEVER be imported here (D8).
 from __future__ import annotations
 
 import importlib
+import threading
 from typing import Any, Awaitable, Callable
 
 from engine.events import RunEvent
@@ -36,9 +37,21 @@ class RunContext:
         self.runtime_secrets: dict[str, str] = runtime_secrets or {}
         self.iteration: int = max(1, int(iteration))
         self.default_lancedb_uri: str = default_lancedb_uri
+        self._usage_records: list[Any] = []
+        self._usage_lock = threading.Lock()
 
     def emit(self, event: RunEvent) -> None:
         self._emit(event)
+
+    def record_usage(self, record: Any) -> None:
+        """Record a provider/LLM usage entry scoped strictly to this node invocation."""
+        with self._usage_lock:
+            self._usage_records.append(record)
+
+    def get_usage_records(self) -> list[Any]:
+        """Return a snapshot of usage records accumulated during this node invocation."""
+        with self._usage_lock:
+            return list(self._usage_records)
 
     def resolve_provider(
         self,
@@ -51,6 +64,24 @@ class RunContext:
         from engine.providers import resolve_provider_connection
 
         return resolve_provider_connection(
+            provider_profile=provider_profile,
+            model=model,
+            explicit_api_base=explicit_api_base,
+            store=self.store,
+            runtime_secrets=self.runtime_secrets,
+        )
+
+    def resolve_provider_details(
+        self,
+        *,
+        provider_profile: str | None,
+        model: str,
+        explicit_api_base: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve provider connection along with verified endpoint origin metadata."""
+        from engine.providers import resolve_provider_connection_details
+
+        return resolve_provider_connection_details(
             provider_profile=provider_profile,
             model=model,
             explicit_api_base=explicit_api_base,

@@ -18,6 +18,7 @@ import uuid
 from collections import OrderedDict
 from typing import Any, Callable
 
+from engine.comparison_telemetry import aggregate_usage_records
 from engine.contracts import CONTROL_BYPASSED_KEY
 from engine.events import RunEvent, RunEventType
 from engine.registry import NodeRunFn, RunContext
@@ -49,6 +50,7 @@ class BoundedNodeCache(OrderedDict[str, dict[str, Any]]):
         self.max_entry_bytes = max(1, int(max_entry_bytes))
         self.entry_sizes: dict[str, int] = {}
         self.entry_json: dict[str, str] = {}
+        self.entry_usage: dict[str, dict[str, Any]] = {}
         self.total_bytes = 0
 
     def touch(self, key: str) -> None:
@@ -64,6 +66,7 @@ class BoundedNodeCache(OrderedDict[str, dict[str, Any]]):
         cache_timings: dict[str, float] | None = None,
         duration_ms: float = 0.0,
         raw_json: str | None = None,
+        usage_summary: dict[str, Any] | None = None,
     ) -> bool:
         """Store entry if within single-entry & total byte caps; returns True if cached."""
         if byte_size > self.max_entry_bytes or byte_size > self.max_bytes:
@@ -84,6 +87,8 @@ class BoundedNodeCache(OrderedDict[str, dict[str, Any]]):
         self.entry_sizes[key] = byte_size
         if raw_json is not None:
             self.entry_json[key] = raw_json
+        if usage_summary is not None:
+            self.entry_usage[key] = dict(usage_summary)
         self.total_bytes += byte_size
         _record_cache_timing(self, cache_timings, key, duration_ms)
         return True
@@ -91,6 +96,7 @@ class BoundedNodeCache(OrderedDict[str, dict[str, Any]]):
     def _remove_size(self, key: str) -> None:
         prev = self.entry_sizes.pop(key, 0)
         self.entry_json.pop(key, None)
+        self.entry_usage.pop(key, None)
         self.total_bytes = max(0, self.total_bytes - prev)
 
     def __delitem__(self, key: str) -> None:
@@ -112,6 +118,7 @@ class BoundedNodeCache(OrderedDict[str, dict[str, Any]]):
     def clear(self) -> None:
         self.entry_sizes.clear()
         self.entry_json.clear()
+        self.entry_usage.clear()
         self.total_bytes = 0
         super().clear()
 
@@ -135,6 +142,7 @@ def _store_cache_entry(
     cache_timings: dict[str, float] | None,
     duration_ms: float,
     raw_json: str | None = None,
+    usage_summary: dict[str, Any] | None = None,
 ) -> None:
     if isinstance(cache, BoundedNodeCache):
         cache.put(
@@ -144,6 +152,7 @@ def _store_cache_entry(
             cache_timings=cache_timings,
             duration_ms=duration_ms,
             raw_json=raw_json,
+            usage_summary=usage_summary,
         )
         return
 
@@ -278,6 +287,9 @@ def make_wrapped_run(
                 cache_hit=False,
                 original_duration_ms=0.0,
                 inputs_json=inputs_json,
+                cost_usd=0.0,
+                cost_source="bypassed",
+                request_count=0,
             )
             emit(
                 RunEvent(
@@ -302,6 +314,15 @@ def make_wrapped_run(
             cached_json = (
                 cache.entry_json.get(cache_key) if isinstance(cache, BoundedNodeCache) else None
             )
+            orig_usage = (
+                cache.entry_usage.get(cache_key) if isinstance(cache, BoundedNodeCache) else None
+            )
+            cached_orig_cost = orig_usage.get("cost_usd") if isinstance(orig_usage, dict) else None
+            cached_orig_source = (
+                str(orig_usage.get("cost_source") or "unavailable")
+                if isinstance(orig_usage, dict)
+                else "unavailable"
+            )
             store.write_node_run(
                 node_run_id=uuid.uuid4().hex,
                 run_id=run_id,
@@ -316,6 +337,15 @@ def make_wrapped_run(
                 original_duration_ms=orig_dur,
                 inputs_json=inputs_json,
                 outputs_json=cached_json,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                tokens_partial=False,
+                cost_usd=0.0,
+                cost_source="cache_hit",
+                request_count=0,
+                cached_original_cost_usd=cached_orig_cost,
+                cached_original_cost_source=cached_orig_source,
             )
             emit(
                 RunEvent(
@@ -326,6 +356,10 @@ def make_wrapped_run(
                         "duration_ms": 0.0,
                         "original_duration_ms": orig_dur,
                         "iteration": iter_num,
+                        "cost_usd": 0.0,
+                        "cost_source": "cache_hit",
+                        "cached_original_cost_usd": cached_orig_cost,
+                        "cached_original_cost_source": cached_orig_source,
                     },
                 )
             )
@@ -356,6 +390,7 @@ def make_wrapped_run(
         outputs_json: str | None = None
         output_bytes = 0
         outer_timeout = _resolve_async_node_timeout(node_type, config)
+        usage_summary: dict[str, Any] | None = None
 
         try:
             # Async nodes use asyncio.wait_for; synchronous blocking libraries running inside
@@ -385,6 +420,8 @@ def make_wrapped_run(
             raise
         finally:
             duration_ms = (time.perf_counter() - t0) * 1000
+            agg_usage = aggregate_usage_records(ctx.get_usage_records())
+            usage_summary = agg_usage.to_dict()
             store.write_node_run(
                 node_run_id=node_run_id,
                 run_id=run_id,
@@ -399,6 +436,13 @@ def make_wrapped_run(
                 original_duration_ms=duration_ms,
                 inputs_json=inputs_json,
                 outputs_json=outputs_json,
+                prompt_tokens=agg_usage.prompt_tokens,
+                completion_tokens=agg_usage.completion_tokens,
+                total_tokens=agg_usage.total_tokens,
+                tokens_partial=agg_usage.tokens_partial,
+                cost_usd=agg_usage.cost_usd,
+                cost_source=agg_usage.cost_source,
+                request_count=agg_usage.request_count,
             )
 
         # --- Emit finished & cache --------------------------------------------
@@ -411,6 +455,7 @@ def make_wrapped_run(
                     "cache_hit": False,
                     "original_duration_ms": duration_ms,
                     "iteration": iter_num,
+                    "usage": usage_summary,
                 },
             )
         )
@@ -423,6 +468,7 @@ def make_wrapped_run(
                 cache_timings=cache_timings,
                 duration_ms=duration_ms,
                 raw_json=outputs_json,
+                usage_summary=usage_summary,
             )
 
         return outputs

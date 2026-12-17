@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 import httpx
 
+from engine.comparison_telemetry import extract_usage_record
 from engine.registry import lazy_import_attr
 
 _RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
@@ -266,6 +267,8 @@ async def execute_litellm_completion(
     get_litellm_fn: Callable[[], Any] | None = None,
     provider: str | None = None,
     node_label: str = "litellm_llm",
+    usage_recorder: Callable[[Any], None] | None = None,
+    resolved_origin: tuple[str, str, int] | None = None,
 ) -> str:
     """Execute LiteLLM ``acompletion`` under a single monotonic deadline and strict retry rules.
 
@@ -274,6 +277,7 @@ async def execute_litellm_completion(
     - Recalculates remaining monotonic deadline before every request, chunk wait, and sleep.
     - Tracks ``tokens_delivered`` strictly after ``on_token(delta)`` returns cleanly.
     - Prohibits retries after any delivered token, 4xx/config failure, or cancellation.
+    - Records per-call usage telemetry cleanly via *usage_recorder* even on stream error.
     """
     litellm_resolver = get_litellm_fn or _get_default_litellm
     deadline = time.monotonic() + float(timeout_seconds)
@@ -289,6 +293,8 @@ async def execute_litellm_completion(
         # Let LiteLLM strip unsupported params per model (e.g. temperature on Gemini 3.5+)
         "drop_params": True,
     }
+    if streaming and usage_recorder is not None:
+        base_kwargs["stream_options"] = {"include_usage": True}
     if temperature is not None:
         base_kwargs["temperature"] = temperature
     if api_base:
@@ -311,6 +317,7 @@ async def execute_litellm_completion(
         )
 
         response: Any = None
+        usage_recorded_for_attempt = False
         try:
             try:
                 response = await asyncio.wait_for(
@@ -324,6 +331,7 @@ async def execute_litellm_completion(
 
             if streaming:
                 collected: list[str] = []
+                latest_chunk_usage: Any = None
                 try:
                     iterator = response.__aiter__()
                     while True:
@@ -349,6 +357,14 @@ async def execute_litellm_completion(
                                 f"({idle_timeout_seconds:.1f}s)"
                             ) from exc
 
+                        chunk_usage = (
+                            chunk.get("usage")
+                            if isinstance(chunk, dict)
+                            else getattr(chunk, "usage", None)
+                        )
+                        if chunk_usage is not None:
+                            latest_chunk_usage = chunk_usage
+
                         delta = _extract_chunk_delta(chunk)
                         if delta:
                             collected.append(delta)
@@ -359,13 +375,56 @@ async def execute_litellm_completion(
                                 tokens_delivered += 1
                     return "".join(collected)
                 finally:
+                    if usage_recorder is not None:
+                        usage_recorder(
+                            extract_usage_record(
+                                response,
+                                model=model,
+                                provider=provider,
+                                api_base=api_base,
+                                resolved_origin=resolved_origin,
+                                fallback_usage=latest_chunk_usage,
+                            )
+                        )
+                        usage_recorded_for_attempt = True
                     await _close_stream_safely(response)
             else:
+                if usage_recorder is not None:
+                    usage_recorder(
+                        extract_usage_record(
+                            response,
+                            model=model,
+                            provider=provider,
+                            api_base=api_base,
+                            resolved_origin=resolved_origin,
+                        )
+                    )
+                    usage_recorded_for_attempt = True
                 return _extract_non_stream_text(response)
 
         except asyncio.CancelledError:
+            if usage_recorder is not None and not usage_recorded_for_attempt:
+                usage_recorder(
+                    extract_usage_record(
+                        response,
+                        model=model,
+                        provider=provider,
+                        api_base=api_base,
+                        resolved_origin=resolved_origin,
+                    )
+                )
             raise
         except Exception as exc:
+            if usage_recorder is not None and not usage_recorded_for_attempt:
+                usage_recorder(
+                    extract_usage_record(
+                        response,
+                        model=model,
+                        provider=provider,
+                        api_base=api_base,
+                        resolved_origin=resolved_origin,
+                    )
+                )
             last_exc = exc
             remaining = deadline - time.monotonic()
             can_retry = attempt < retries_allowed and is_retryable_litellm_error(

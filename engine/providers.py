@@ -897,15 +897,15 @@ def resolve_effective_provider_endpoint(
     }
 
 
-def resolve_provider_connection(
+def resolve_provider_connection_details(
     *,
     provider_profile: str | None,
     model: str,
     explicit_api_base: str | None = None,
     store: RunStore | None = None,
     runtime_secrets: dict[str, str] | None = None,
-) -> dict[str, str | None]:
-    """Resolve provider, normalized model string, api_base, and runtime api_key cleanly."""
+) -> dict[str, Any]:
+    """Resolve provider, normalized model, api_base, api_key, and parsed origin."""
     secrets = runtime_secrets or {}
     endpoint = resolve_effective_provider_endpoint(
         provider_profile=provider_profile,
@@ -932,6 +932,32 @@ def resolve_provider_connection(
         "model": resolved_model,
         "api_base": api_base,
         "api_key": api_key,
+        "origin": endpoint.get("origin"),
+        "profile_id": endpoint.get("profile_id"),
+    }
+
+
+def resolve_provider_connection(
+    *,
+    provider_profile: str | None,
+    model: str,
+    explicit_api_base: str | None = None,
+    store: RunStore | None = None,
+    runtime_secrets: dict[str, str] | None = None,
+) -> dict[str, str | None]:
+    """Resolve provider, normalized model string, api_base, and runtime api_key cleanly."""
+    details = resolve_provider_connection_details(
+        provider_profile=provider_profile,
+        model=model,
+        explicit_api_base=explicit_api_base,
+        store=store,
+        runtime_secrets=runtime_secrets,
+    )
+    return {
+        "provider": details["provider"],
+        "model": details["model"],
+        "api_base": details["api_base"],
+        "api_key": details["api_key"],
     }
 
 

@@ -123,17 +123,26 @@ def _chunked(seq: list[str], size: int = 900) -> list[list[str]]:
 
 
 _NODE_RUN_COLS_DDL = """(
-    id                   TEXT PRIMARY KEY,
-    run_id               TEXT NOT NULL REFERENCES run(id) ON DELETE CASCADE,
-    node_id              TEXT NOT NULL,
-    cache_key            TEXT,
-    inputs               TEXT,
-    outputs              TEXT,
-    duration_ms          REAL,
-    error                TEXT,
-    iteration            INTEGER NOT NULL DEFAULT 1,
-    cache_hit            INTEGER NOT NULL DEFAULT 0,
-    original_duration_ms REAL
+    id                           TEXT PRIMARY KEY,
+    run_id                       TEXT NOT NULL REFERENCES run(id) ON DELETE CASCADE,
+    node_id                      TEXT NOT NULL,
+    cache_key                    TEXT,
+    inputs                       TEXT,
+    outputs                      TEXT,
+    duration_ms                  REAL,
+    error                        TEXT,
+    iteration                    INTEGER NOT NULL DEFAULT 1,
+    cache_hit                    INTEGER NOT NULL DEFAULT 0,
+    original_duration_ms         REAL,
+    prompt_tokens                INTEGER,
+    completion_tokens            INTEGER,
+    total_tokens                 INTEGER,
+    tokens_partial               INTEGER NOT NULL DEFAULT 0,
+    cost_usd                     REAL,
+    cost_source                  TEXT,
+    request_count                INTEGER NOT NULL DEFAULT 0,
+    cached_original_cost_usd     REAL,
+    cached_original_cost_source  TEXT
 )"""
 
 _NODE_RUN_INDEXES = """
@@ -153,7 +162,8 @@ CREATE TABLE IF NOT EXISTS run (
     graph_snapshot      TEXT,
     variant_id          TEXT,
     compare_group_id    TEXT,
-    request_fingerprint TEXT
+    request_fingerprint TEXT,
+    wall_ms             REAL
 );
 
 CREATE TABLE IF NOT EXISTS node_run """
@@ -299,18 +309,35 @@ class RunStore:
             bak_conn.close()
 
     def _copy_legacy_node_run_rows(self) -> None:
+        nr_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(node_run)").fetchall()}
+
+        def _col_or_default(col: str, fallback: str) -> str:
+            return col if col in nr_cols else fallback
+
         self._conn.execute(
-            """
+            f"""
             INSERT INTO node_run_new (
                 id, run_id, node_id, cache_key, inputs, outputs,
-                duration_ms, error, iteration, cache_hit, original_duration_ms
+                duration_ms, error, iteration, cache_hit, original_duration_ms,
+                prompt_tokens, completion_tokens, total_tokens, tokens_partial,
+                cost_usd, cost_source, request_count,
+                cached_original_cost_usd, cached_original_cost_source
             )
             SELECT
                 id, run_id, node_id, cache_key, inputs, outputs,
                 duration_ms, error,
                 COALESCE(iteration, 1),
                 COALESCE(cache_hit, 0),
-                original_duration_ms
+                original_duration_ms,
+                {_col_or_default("prompt_tokens", "NULL")},
+                {_col_or_default("completion_tokens", "NULL")},
+                {_col_or_default("total_tokens", "NULL")},
+                {_col_or_default("tokens_partial", "0")},
+                {_col_or_default("cost_usd", "NULL")},
+                {_col_or_default("cost_source", "NULL")},
+                {_col_or_default("request_count", "0")},
+                {_col_or_default("cached_original_cost_usd", "NULL")},
+                {_col_or_default("cached_original_cost_source", "NULL")}
             FROM node_run
             """
         )
@@ -361,6 +388,8 @@ class RunStore:
             self._conn.execute("ALTER TABLE run ADD COLUMN compare_group_id TEXT")
         if "request_fingerprint" not in run_cols:
             self._conn.execute("ALTER TABLE run ADD COLUMN request_fingerprint TEXT")
+        if "wall_ms" not in run_cols:
+            self._conn.execute("ALTER TABLE run ADD COLUMN wall_ms REAL")
 
         nr_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(node_run)").fetchall()}
         if "iteration" not in nr_cols:
@@ -373,6 +402,19 @@ class RunStore:
             )
         if "original_duration_ms" not in nr_cols:
             self._conn.execute("ALTER TABLE node_run ADD COLUMN original_duration_ms REAL")
+        for col_name, col_ddl in (
+            ("prompt_tokens", "INTEGER"),
+            ("completion_tokens", "INTEGER"),
+            ("total_tokens", "INTEGER"),
+            ("tokens_partial", "INTEGER NOT NULL DEFAULT 0"),
+            ("cost_usd", "REAL"),
+            ("cost_source", "TEXT"),
+            ("request_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("cached_original_cost_usd", "REAL"),
+            ("cached_original_cost_source", "TEXT"),
+        ):
+            if col_name not in nr_cols:
+                self._conn.execute(f"ALTER TABLE node_run ADD COLUMN {col_name} {col_ddl}")
 
         wf_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(workflow)").fetchall()}
         if "trust_level" not in wf_cols:
@@ -465,12 +507,25 @@ class RunStore:
             )
             self._conn.commit()
 
-    def finish_run(self, run_id: str, status: str = "finished") -> None:
+    def finish_run(
+        self,
+        run_id: str,
+        status: str = "finished",
+        *,
+        wall_ms: float | None = None,
+    ) -> None:
         with self._lock:
-            self._conn.execute(
-                "UPDATE run SET status = ?, finished_at = ? WHERE id = ?",
-                (status, datetime.now(timezone.utc).isoformat(), run_id),
-            )
+            now_iso = datetime.now(timezone.utc).isoformat()
+            if wall_ms is None:
+                self._conn.execute(
+                    "UPDATE run SET status = ?, finished_at = ? WHERE id = ?",
+                    (status, now_iso, run_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE run SET status = ?, finished_at = ?, wall_ms = ? WHERE id = ?",
+                    (status, now_iso, float(wall_ms), run_id),
+                )
             self._conn.commit()
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
@@ -496,6 +551,15 @@ class RunStore:
         original_duration_ms: float | None = None,
         inputs_json: str | None = None,
         outputs_json: str | None = None,
+        prompt_tokens: int | None = None,
+        completion_tokens: int | None = None,
+        total_tokens: int | None = None,
+        tokens_partial: bool = False,
+        cost_usd: float | None = None,
+        cost_source: str | None = None,
+        request_count: int = 0,
+        cached_original_cost_usd: float | None = None,
+        cached_original_cost_source: str | None = None,
     ) -> None:
         """Write (or upsert) a NODE_RUN record honoring RAGSHELL_STORE_TRACE_PAYLOADS."""
         mode = get_trace_payload_mode(self._trace_payload_mode)
@@ -509,8 +573,10 @@ class RunStore:
             self._conn.execute(
                 "INSERT OR REPLACE INTO node_run "
                 "(id, run_id, node_id, cache_key, inputs, outputs, duration_ms, error, "
-                "iteration, cache_hit, original_duration_ms) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "iteration, cache_hit, original_duration_ms, prompt_tokens, completion_tokens, "
+                "total_tokens, tokens_partial, cost_usd, cost_source, request_count, "
+                "cached_original_cost_usd, cached_original_cost_source) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     node_run_id,
                     run_id,
@@ -523,6 +589,15 @@ class RunStore:
                     max(1, int(iteration)),
                     1 if cache_hit else 0,
                     original_duration_ms,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    1 if tokens_partial else 0,
+                    cost_usd,
+                    cost_source,
+                    max(0, int(request_count)),
+                    cached_original_cost_usd,
+                    cached_original_cost_source,
                 ),
             )
             self._conn.commit()
