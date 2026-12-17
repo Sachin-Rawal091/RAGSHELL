@@ -38,10 +38,18 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from engine.comparison_alignment import ALIGNMENT_VERSION, align_workflows
+from engine.comparison_recovery import ComparisonRecoveryManager, graph_has_side_effects
+from engine.comparison_scoring import (
+    JUDGE_PROMPT_VERSION,
+    JUDGE_SCHEMA_VERSION,
+    SCORING_VERSION,
+)
 from engine.env_loader import get_loaded_env_file, load_project_env
 from engine.events import RunEvent
 from engine.executor import Executor
 from engine.graph import GraphDefinition, compute_downstream_nodes
+from engine.graph_transform import GraphTransformError, SwapOperation
 from engine.logging_config import register_runtime_secret_provider
 from engine.manifest import NodeManifest
 from engine.paths import (
@@ -85,6 +93,20 @@ from engine.security import (
 from engine.store import RunStore
 from engine.templates import ALL_TEMPLATES
 from engine.worker import WorkerManager
+from engine.workflow_compare import (
+    MAX_CASES,
+    ComparisonProtocol,
+    ComparisonTestCaseInput,
+    JudgeAuthorizationError,
+    JudgeConfigSpec,
+    _stable_hash,
+    evaluate_index_and_corpus_consistency,
+    inspect_judge_requirement,
+    resolve_workflow_reference,
+    run_comparison_job,
+    run_counterfactual_swap,
+    validate_judge_grant,
+)
 from engine.wrapper import BoundedNodeCache
 from nodes import register_stub_nodes
 
@@ -257,6 +279,38 @@ class WorkerApprovePayload(BaseModel):
 class BootVerifyPayload(BaseModel):
     client_challenge: str
     client_hmac: str
+
+
+class JudgeGrantRequest(BaseModel):
+    provider_profile: str = "auto"
+    model: str
+    api_base: str | None = None
+    ttl_seconds: int = Field(default=900, ge=30, le=1800)
+
+
+class ComparisonPreviewRequest(BaseModel):
+    workflow_a_ref: str
+    workflow_b_ref: str
+    judge_config: JudgeConfigSpec | None = None
+
+
+class ComparisonCreateRequest(BaseModel):
+    workflow_a_ref: str
+    workflow_b_ref: str
+    cases: list[ComparisonTestCaseInput] = Field(min_length=1, max_length=MAX_CASES)
+    protocol: ComparisonProtocol = Field(default_factory=ComparisonProtocol)
+    judge_config: JudgeConfigSpec | None = None
+    expected_graph_a_hash: str | None = None
+    expected_graph_b_hash: str | None = None
+    client_request_id: str | None = None
+    wait: bool = False
+
+
+class ComparisonSwapRequest(BaseModel):
+    case_id: str
+    operation: SwapOperation
+    client_request_id: str | None = None
+    wait: bool = True
 
 
 class WsTicketRequest(BaseModel):
@@ -547,6 +601,13 @@ def create_app(
         logger.warning(
             "Recovered %d stale running/pending run(s) -> interrupted.", recovered_count
         )
+    cmp_recovery = ComparisonRecoveryManager(store).recover_unfinished_comparisons()
+    if cmp_recovery["comparisons_reconciled"] or cmp_recovery["swaps_reconciled"]:
+        logger.warning(
+            "Reconciled %d unfinished comparison(s) and %d swap(s) on startup.",
+            cmp_recovery["comparisons_reconciled"],
+            cmp_recovery["swaps_reconciled"],
+        )
     store.apply_retention_policy()
     app.state.store = store
     app.state.registry = registry
@@ -581,6 +642,11 @@ def create_app(
     app.state.run_create_lock = asyncio.Lock()
     app.state.run_fingerprints: OrderedDict[str, str] = OrderedDict()
     app.state.active_tasks: dict[str, asyncio.Task[Any]] = {}
+    app.state.judge_grants: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    app.state.comparison_create_lock = asyncio.Lock()
+    app.state.comparison_tasks: dict[str, asyncio.Task[Any]] = {}
+    app.state.comparison_swap_tasks: dict[str, asyncio.Task[Any]] = {}
+    app.state.cancelled_comparisons: set[str] = set()
 
     def _resolve_worker_secret_env(secret_refs: list[str]) -> dict[str, str]:
         resolved: dict[str, str] = {}
@@ -1846,6 +1912,375 @@ def create_app(
             task.cancel()
             return {"status": "cancelled", "run_id": run_id}
         return {"status": "not_running", "run_id": run_id}
+
+    # -- Workflow Comparisons & External Judge Grants --------------------------
+
+    @app.post(
+        "/internal/judge-grants",
+        dependencies=[Depends(verify_token), Depends(verify_main_secret)],
+    )
+    async def issue_judge_grant(payload: JudgeGrantRequest) -> dict[str, Any]:
+        req_cfg = JudgeConfigSpec(
+            enabled=True,
+            provider_profile=payload.provider_profile,
+            model=payload.model,
+            api_base=payload.api_base,
+        )
+        try:
+            info = inspect_judge_requirement(req_cfg, app.state.store)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        grant_id = f"jgr_{secrets.token_hex(12)}"
+        grant = {
+            "grant_id": grant_id,
+            "provider": info.get("provider"),
+            "model": info.get("resolved_model"),
+            "resolved_origin": info.get("resolved_origin"),
+            "requires_external_consent": bool(info.get("requires_external_consent")),
+            "data_categories": list(info.get("data_categories") or []),
+            "expires_at_mono": time.monotonic() + float(payload.ttl_seconds),
+        }
+        app.state.judge_grants[grant_id] = grant
+        app.state.judge_grants.move_to_end(grant_id)
+        while len(app.state.judge_grants) > 200:
+            app.state.judge_grants.popitem(last=False)
+        return {
+            "grant_id": grant_id,
+            "provider": grant["provider"],
+            "model": grant["model"],
+            "resolved_origin": grant["resolved_origin"],
+            "requires_external_consent": grant["requires_external_consent"],
+            "data_categories": grant["data_categories"],
+            "ttl_seconds": payload.ttl_seconds,
+        }
+
+    def _hydrate_comparison_detail(comparison_id: str) -> dict[str, Any]:
+        row = app.state.store.get_comparison(comparison_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Comparison not found")
+        cases = app.state.store.get_comparison_cases(comparison_id)
+        trials = app.state.store.get_comparison_trials(comparison_id)
+        swaps = app.state.store.get_comparison_swaps(comparison_id)
+        trials_by_case: dict[str, list[dict[str, Any]]] = {}
+        for tr in trials:
+            trials_by_case.setdefault(str(tr["case_id"]), []).append(tr)
+        for c in cases:
+            c["trials"] = trials_by_case.get(str(c["id"]), [])
+        return {
+            **row,
+            "cases": cases,
+            "swaps": swaps,
+        }
+
+    @app.post("/comparisons/preview", dependencies=[Depends(verify_token)])
+    async def preview_workflow_comparison(payload: ComparisonPreviewRequest) -> dict[str, Any]:
+        from engine.validation import GraphValidationError, validate_graph
+
+        try:
+            wf_a = resolve_workflow_reference(payload.workflow_a_ref, app.state.store)
+            wf_b = resolve_workflow_reference(payload.workflow_b_ref, app.state.store)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        for label, wf in (("Workflow A", wf_a), ("Workflow B", wf_b)):
+            try:
+                validate_graph(wf["graph"], app.state.registry)
+            except GraphValidationError as exc:
+                raise HTTPException(status_code=400, detail=f"{label}: {exc}")
+
+        snap = evaluate_index_and_corpus_consistency(
+            wf_a["graph"], wf_b["graph"], app.state.store, app.state.default_lancedb_uri
+        )
+        alignment = align_workflows(
+            wf_a["graph"], wf_b["graph"], app.state.registry, app.state.store
+        )
+        try:
+            judge_req = inspect_judge_requirement(payload.judge_config, app.state.store)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid judge config: {exc}")
+
+        return {
+            "workflow_a_ref": wf_a["ref"],
+            "workflow_b_ref": wf_b["ref"],
+            "name_a": wf_a["name"],
+            "name_b": wf_b["name"],
+            "graph_a_hash": wf_a["graph_hash"],
+            "graph_b_hash": wf_b["graph_hash"],
+            "template_a_version": wf_a["version"],
+            "template_b_version": wf_b["version"],
+            "index_compatibility": snap["index_compatibility"],
+            "index_issues": snap["index_issues"],
+            "corpus_snapshot_consistent": snap["corpus_snapshot_consistent"],
+            "corpus_snapshot_state": snap["corpus_snapshot_state"],
+            "snapshot_reasons": snap["snapshot_reasons"],
+            "snapshot_manifest_hash": snap["snapshot_manifest_hash"],
+            "alignment": alignment,
+            "judge_requirement": judge_req,
+        }
+
+    @app.post("/comparisons", dependencies=[Depends(verify_token)])
+    async def create_workflow_comparison(payload: ComparisonCreateRequest) -> dict[str, Any]:
+        from engine.validation import GraphValidationError, validate_graph
+
+        try:
+            wf_a = resolve_workflow_reference(payload.workflow_a_ref, app.state.store)
+            wf_b = resolve_workflow_reference(payload.workflow_b_ref, app.state.store)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        if payload.expected_graph_a_hash and wf_a["graph_hash"] != payload.expected_graph_a_hash:
+            raise HTTPException(
+                status_code=409,
+                detail="Workflow A changed since preview; refresh preview before running.",
+            )
+        if payload.expected_graph_b_hash and wf_b["graph_hash"] != payload.expected_graph_b_hash:
+            raise HTTPException(
+                status_code=409,
+                detail="Workflow B changed since preview; refresh preview before running.",
+            )
+
+        for label, wf in (("Workflow A", wf_a), ("Workflow B", wf_b)):
+            try:
+                validate_graph(wf["graph"], app.state.registry)
+            except GraphValidationError as exc:
+                raise HTTPException(status_code=400, detail=f"{label}: {exc}")
+
+        for wf in (wf_a, wf_b):
+            untrusted = _check_graph_trust_or_403(wf["graph"], workflow_id=wf["workflow_id"])
+            if untrusted is not None:
+                return untrusted  # type: ignore[return-value]
+
+        try:
+            validate_judge_grant(
+                payload.judge_config,
+                store=app.state.store,
+                judge_grants=app.state.judge_grants,
+            )
+        except JudgeAuthorizationError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={
+                    "code": "JUDGE_TRANSFER_UNAPPROVED",
+                    "detail": str(exc),
+                    "judge_requirement": exc.info,
+                },
+            )  # type: ignore[return-value]
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid judge configuration: {exc}")
+
+        snap = evaluate_index_and_corpus_consistency(
+            wf_a["graph"], wf_b["graph"], app.state.store, app.state.default_lancedb_uri
+        )
+        if payload.protocol.snapshot_policy == "strict_require_consistent" and (
+            not snap["corpus_snapshot_consistent"] or snap["index_compatibility"] == "mismatch"
+        ):
+            reasons = "; ".join(snap["snapshot_reasons"] + snap["index_issues"])
+            raise HTTPException(
+                status_code=400,
+                detail=f"Blocked by strict snapshot_policy: {reasons or 'Snapshot unverified'}",
+            )
+
+        alignment = align_workflows(
+            wf_a["graph"], wf_b["graph"], app.state.registry, app.state.store
+        )
+        cases_dump = [c.model_dump(mode="json") for c in payload.cases]
+        proto_dump = payload.protocol.model_dump(mode="json")
+        judge_dump = payload.judge_config.model_dump(mode="json") if payload.judge_config else None
+        req_fp = _stable_hash(
+            {
+                "a": wf_a["graph_hash"],
+                "b": wf_b["graph_hash"],
+                "cases": cases_dump,
+                "protocol": proto_dump,
+                "judge": judge_dump,
+            }
+        )
+
+        cmp_id = f"cmp_{uuid.uuid4().hex[:12]}"
+        has_side_fx = graph_has_side_effects(
+            wf_a["graph"].model_dump(mode="json"), app.state.registry
+        ) or graph_has_side_effects(wf_b["graph"].model_dump(mode="json"), app.state.registry)
+
+        async with app.state.comparison_create_lock:
+            if payload.client_request_id:
+                existing = app.state.store.get_comparison_by_client_request(
+                    payload.client_request_id
+                )
+                if existing is not None:
+                    if existing.get("request_fingerprint") != req_fp:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "client_request_id already used with different comparison input"
+                            ),
+                        )
+                    return _hydrate_comparison_detail(existing["id"])
+
+            case_records = [
+                {
+                    "id": f"case_{cmp_id[4:]}_c{idx}",
+                    "query": c.query,
+                    "expected_answer": c.expected_answer,
+                }
+                for idx, c in enumerate(payload.cases)
+            ]
+            app.state.store.create_comparison(
+                comparison_id=cmp_id,
+                workflow_a_ref=wf_a["ref"],
+                workflow_b_ref=wf_b["ref"],
+                name_a=wf_a["name"],
+                name_b=wf_b["name"],
+                graph_a=wf_a["graph"].model_dump(mode="json"),
+                graph_b=wf_b["graph"].model_dump(mode="json"),
+                graph_a_hash=wf_a["graph_hash"],
+                graph_b_hash=wf_b["graph_hash"],
+                template_a_version=wf_a["version"],
+                template_b_version=wf_b["version"],
+                protocol=proto_dump,
+                protocol_hash=_stable_hash(proto_dump),
+                index_snapshots=snap["snapshots"],
+                snapshot_manifest_hash=snap["snapshot_manifest_hash"],
+                cases_input_hash=_stable_hash(cases_dump),
+                scoring_version=SCORING_VERSION,
+                alignment_version=ALIGNMENT_VERSION,
+                judge_config=judge_dump,
+                judge_prompt_version=JUDGE_PROMPT_VERSION if judge_dump else None,
+                judge_schema_version=JUDGE_SCHEMA_VERSION if judge_dump else None,
+                client_request_id=payload.client_request_id,
+                request_fingerprint=req_fp,
+                index_compatibility=snap["index_compatibility"],
+                corpus_snapshot_consistent=snap["corpus_snapshot_consistent"],
+                corpus_snapshot_state=snap["corpus_snapshot_state"],
+                snapshot_policy=payload.protocol.snapshot_policy,
+                has_side_effects=has_side_fx,
+                alignment=alignment,
+                cases=case_records,
+            )
+
+            task = asyncio.create_task(
+                run_comparison_job(
+                    comparison_id=cmp_id,
+                    store=app.state.store,
+                    registry=app.state.registry,
+                    global_cache=app.state.node_cache,
+                    global_cache_timings=app.state.node_cache_timings,
+                    runtime_secrets=app.state.runtime_secrets,
+                    default_lancedb_uri=app.state.default_lancedb_uri,
+                    active_tasks=app.state.active_tasks,
+                    cancelled_comparisons=app.state.cancelled_comparisons,
+                    check_trust_fn=_check_graph_trust_or_403,
+                )
+            )
+            app.state.comparison_tasks[cmp_id] = task
+            task.add_done_callback(
+                lambda t, cid=cmp_id: (
+                    app.state.comparison_tasks.pop(cid, None),
+                    None if t.cancelled() else t.exception(),
+                )
+            )
+
+        if not payload.wait:
+            return _hydrate_comparison_detail(cmp_id)
+
+        try:
+            await task
+        except asyncio.CancelledError:
+            raise HTTPException(status_code=499, detail="Comparison cancelled")
+        return _hydrate_comparison_detail(cmp_id)
+
+    @app.get("/comparisons", dependencies=[Depends(verify_token)])
+    async def list_workflow_comparisons(limit: int = 20, offset: int = 0) -> dict[str, Any]:
+        items = app.state.store.list_comparisons(limit=limit, offset=offset)
+        return {"items": items, "limit": limit, "offset": offset}
+
+    @app.get("/comparisons/{comparison_id}", dependencies=[Depends(verify_token)])
+    async def get_workflow_comparison(comparison_id: str) -> dict[str, Any]:
+        return _hydrate_comparison_detail(comparison_id)
+
+    @app.post("/comparisons/{comparison_id}/cancel", dependencies=[Depends(verify_token)])
+    async def cancel_workflow_comparison(comparison_id: str) -> dict[str, Any]:
+        row = app.state.store.get_comparison(comparison_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Comparison not found")
+
+        app.state.cancelled_comparisons.add(comparison_id)
+        while len(app.state.cancelled_comparisons) > 200:
+            app.state.cancelled_comparisons.pop()
+
+        if row.get("status") in ("queued", "running"):
+            app.state.store.update_comparison_parent_status(
+                comparison_id, status="cancelling", mark_finished=False
+            )
+
+        for tr in app.state.store.get_comparison_trials(comparison_id):
+            rid = str(tr.get("run_id") or "")
+            t = app.state.active_tasks.get(rid)
+            if t and not t.done():
+                t.cancel()
+
+        for sw in app.state.store.get_comparison_swaps(comparison_id):
+            sw_id = str(sw.get("id") or "")
+            sw_task = app.state.comparison_swap_tasks.get(sw_id)
+            if sw_task and not sw_task.done():
+                sw_task.cancel()
+            sw_rid = str(sw.get("swapped_run_id") or "")
+            t = app.state.active_tasks.get(sw_rid)
+            if t and not t.done():
+                t.cancel()
+
+        parent_task = app.state.comparison_tasks.get(comparison_id)
+        if parent_task and not parent_task.done():
+            parent_task.cancel()
+
+        return {"status": "cancelling", "comparison_id": comparison_id}
+
+    @app.post("/comparisons/{comparison_id}/swap", dependencies=[Depends(verify_token)])
+    async def execute_workflow_comparison_swap(
+        comparison_id: str, payload: ComparisonSwapRequest
+    ) -> dict[str, Any]:
+        try:
+            res = await run_counterfactual_swap(
+                comparison_id=comparison_id,
+                case_id=payload.case_id,
+                operation=payload.operation,
+                client_request_id=payload.client_request_id,
+                store=app.state.store,
+                registry=app.state.registry,
+                global_cache=app.state.node_cache,
+                global_cache_timings=app.state.node_cache_timings,
+                runtime_secrets=app.state.runtime_secrets,
+                default_lancedb_uri=app.state.default_lancedb_uri,
+                active_tasks=app.state.active_tasks,
+                swap_tasks=app.state.comparison_swap_tasks,
+                check_trust_fn=_check_graph_trust_or_403,
+            )
+            if "_trust_response" in res:
+                return res["_trust_response"]
+            return res
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except (GraphTransformError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.delete("/comparisons/{comparison_id}", dependencies=[Depends(verify_token)])
+    async def delete_workflow_comparison(comparison_id: str) -> dict[str, Any]:
+        ok, reason = app.state.store.try_delete_comparison(comparison_id)
+        if not ok:
+            if reason == "active":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot delete comparison while executions or swaps are active.",
+                )
+            raise HTTPException(status_code=404, detail="Comparison not found")
+        app.state.cancelled_comparisons.discard(comparison_id)
+        return {"status": "deleted", "id": comparison_id}
 
     # -- WebSocket Event Streaming ---------------------------------------------
 

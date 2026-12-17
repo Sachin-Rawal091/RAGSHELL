@@ -236,6 +236,110 @@ CREATE INDEX IF NOT EXISTS idx_run_workflow_id ON run(workflow_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_updated_at ON workflow(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_index_record_updated_at ON index_record(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_variant_workflow_id ON variant(workflow_id);
+
+CREATE TABLE IF NOT EXISTS workflow_comparison (
+    id                        TEXT PRIMARY KEY,
+    workflow_a_ref            TEXT NOT NULL,
+    workflow_b_ref            TEXT NOT NULL,
+    name_a                    TEXT NOT NULL,
+    name_b                    TEXT NOT NULL,
+    graph_a_json              TEXT NOT NULL,
+    graph_b_json              TEXT NOT NULL,
+    graph_a_hash              TEXT NOT NULL,
+    graph_b_hash              TEXT NOT NULL,
+    template_a_version        TEXT,
+    template_b_version        TEXT,
+    protocol_json             TEXT NOT NULL,
+    protocol_hash             TEXT NOT NULL,
+    index_snapshots_json      TEXT NOT NULL,
+    snapshot_manifest_hash    TEXT NOT NULL,
+    cases_input_hash          TEXT NOT NULL,
+    scoring_version           TEXT NOT NULL,
+    alignment_version         TEXT NOT NULL,
+    judge_config_json         TEXT,
+    judge_prompt_version      TEXT,
+    judge_schema_version      TEXT,
+    client_request_id         TEXT UNIQUE,
+    request_fingerprint       TEXT,
+    status                    TEXT NOT NULL DEFAULT 'queued',
+    index_compatibility       TEXT NOT NULL DEFAULT 'unknown',
+    corpus_snapshot_consistent INTEGER NOT NULL DEFAULT 0,
+    corpus_snapshot_state     TEXT NOT NULL DEFAULT 'unverified',
+    snapshot_policy           TEXT NOT NULL DEFAULT 'warn_and_qualify',
+    has_side_effects          INTEGER NOT NULL DEFAULT 0,
+    alignment_json            TEXT,
+    summary_json              TEXT,
+    error                     TEXT,
+    created_at                TEXT NOT NULL,
+    finished_at               TEXT
+);
+
+CREATE TABLE IF NOT EXISTS workflow_comparison_case (
+    id                    TEXT PRIMARY KEY,
+    comparison_id         TEXT NOT NULL REFERENCES workflow_comparison(id) ON DELETE CASCADE,
+    case_index            INTEGER NOT NULL,
+    query                 TEXT NOT NULL,
+    expected_answer       TEXT,
+    status                TEXT NOT NULL DEFAULT 'pending',
+    deterministic_a_json  TEXT,
+    deterministic_b_json  TEXT,
+    judge_json            TEXT,
+    operational_a_json    TEXT,
+    operational_b_json    TEXT,
+    error                 TEXT
+);
+
+CREATE TABLE IF NOT EXISTS workflow_comparison_trial (
+    id               TEXT PRIMARY KEY,
+    comparison_id    TEXT NOT NULL REFERENCES workflow_comparison(id) ON DELETE CASCADE,
+    case_id          TEXT NOT NULL REFERENCES workflow_comparison_case(id) ON DELETE CASCADE,
+    case_index       INTEGER NOT NULL,
+    trial_index      INTEGER NOT NULL,
+    side             TEXT NOT NULL,
+    execution_order  TEXT NOT NULL,
+    run_id           TEXT NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'pending',
+    elapsed_ms       REAL,
+    cache_mode       TEXT NOT NULL,
+    cache_hits       INTEGER NOT NULL DEFAULT 0,
+    warmup_excluded  INTEGER NOT NULL DEFAULT 0,
+    traces_json      TEXT,
+    result_json      TEXT,
+    error            TEXT,
+    created_at       TEXT NOT NULL,
+    finished_at      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS workflow_comparison_swap (
+    id                       TEXT PRIMARY KEY,
+    comparison_id            TEXT NOT NULL REFERENCES workflow_comparison(id) ON DELETE CASCADE,
+    case_id                  TEXT NOT NULL REFERENCES workflow_comparison_case(id)
+                             ON DELETE CASCADE,
+    client_request_id        TEXT,
+    request_fingerprint      TEXT,
+    base_side                TEXT NOT NULL,
+    operation_json           TEXT NOT NULL,
+    transformation_diff_json TEXT NOT NULL,
+    base_graph_hash          TEXT NOT NULL,
+    swapped_graph_hash       TEXT NOT NULL,
+    protocol_json            TEXT NOT NULL,
+    swapped_run_id           TEXT NOT NULL,
+    status                   TEXT NOT NULL DEFAULT 'queued',
+    baseline_snapshot_json   TEXT,
+    swapped_snapshot_json    TEXT,
+    attribution_json         TEXT,
+    error                    TEXT,
+    created_at               TEXT NOT NULL,
+    finished_at              TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_wf_cmp_created_at ON workflow_comparison(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_wf_cmp_case_cmp
+    ON workflow_comparison_case(comparison_id, case_index);
+CREATE INDEX IF NOT EXISTS idx_wf_cmp_trial_case
+    ON workflow_comparison_trial(case_id, trial_index);
+CREATE INDEX IF NOT EXISTS idx_wf_cmp_swap_cmp
+    ON workflow_comparison_swap(comparison_id, created_at);
 """
 )
 
@@ -1249,6 +1353,612 @@ class RunStore:
             cur = self._conn.execute("DELETE FROM wrapped_worker WHERE id = ?", (worker_id,))
             self._conn.commit()
             return cur.rowcount > 0
+
+    # -- Workflow Comparisons CRUD & Recovery Locks -----------------------------
+
+    @staticmethod
+    def _decode_json_field(raw: Any, default: Any = None) -> Any:
+        if raw is None or raw == "":
+            return default
+        try:
+            return json.loads(raw)
+        except Exception:
+            return default
+
+    def _decode_comparison_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["graph_a"] = self._decode_json_field(d.pop("graph_a_json", None), {})
+        d["graph_b"] = self._decode_json_field(d.pop("graph_b_json", None), {})
+        d["protocol"] = self._decode_json_field(d.pop("protocol_json", None), {})
+        d["index_snapshots"] = self._decode_json_field(d.pop("index_snapshots_json", None), {})
+        d["judge_config"] = self._decode_json_field(d.pop("judge_config_json", None), None)
+        d["alignment"] = self._decode_json_field(d.pop("alignment_json", None), {})
+        d["summary"] = self._decode_json_field(d.pop("summary_json", None), None)
+        d["corpus_snapshot_consistent"] = bool(d.get("corpus_snapshot_consistent", 0))
+        d["has_side_effects"] = bool(d.get("has_side_effects", 0))
+        return d
+
+    def _decode_case_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["deterministic_a"] = self._decode_json_field(d.pop("deterministic_a_json", None), None)
+        d["deterministic_b"] = self._decode_json_field(d.pop("deterministic_b_json", None), None)
+        d["judge"] = self._decode_json_field(d.pop("judge_json", None), None)
+        d["operational_a"] = self._decode_json_field(d.pop("operational_a_json", None), None)
+        d["operational_b"] = self._decode_json_field(d.pop("operational_b_json", None), None)
+        return d
+
+    def _decode_trial_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["warmup_excluded"] = bool(d.get("warmup_excluded", 0))
+        d["traces"] = self._decode_json_field(d.pop("traces_json", None), [])
+        d["result"] = self._decode_json_field(d.pop("result_json", None), None)
+        return d
+
+    def _decode_swap_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["operation"] = self._decode_json_field(d.pop("operation_json", None), {})
+        d["transformation_diff"] = self._decode_json_field(
+            d.pop("transformation_diff_json", None), {}
+        )
+        d["protocol"] = self._decode_json_field(d.pop("protocol_json", None), {})
+        d["baseline_snapshot"] = self._decode_json_field(
+            d.pop("baseline_snapshot_json", None), None
+        )
+        d["swapped_snapshot"] = self._decode_json_field(d.pop("swapped_snapshot_json", None), None)
+        d["attribution"] = self._decode_json_field(d.pop("attribution_json", None), None)
+        return d
+
+    def create_comparison(
+        self,
+        *,
+        comparison_id: str,
+        workflow_a_ref: str,
+        workflow_b_ref: str,
+        name_a: str,
+        name_b: str,
+        graph_a: dict[str, Any],
+        graph_b: dict[str, Any],
+        graph_a_hash: str,
+        graph_b_hash: str,
+        template_a_version: str | None,
+        template_b_version: str | None,
+        protocol: dict[str, Any],
+        protocol_hash: str,
+        index_snapshots: dict[str, Any],
+        snapshot_manifest_hash: str,
+        cases_input_hash: str,
+        scoring_version: str,
+        alignment_version: str,
+        judge_config: dict[str, Any] | None,
+        judge_prompt_version: str | None,
+        judge_schema_version: str | None,
+        client_request_id: str | None,
+        request_fingerprint: str | None,
+        index_compatibility: str,
+        corpus_snapshot_consistent: bool,
+        corpus_snapshot_state: str,
+        snapshot_policy: str,
+        has_side_effects: bool,
+        alignment: dict[str, Any],
+        cases: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO workflow_comparison (
+                    id, workflow_a_ref, workflow_b_ref, name_a, name_b,
+                    graph_a_json, graph_b_json, graph_a_hash, graph_b_hash,
+                    template_a_version, template_b_version, protocol_json, protocol_hash,
+                    index_snapshots_json, snapshot_manifest_hash, cases_input_hash,
+                    scoring_version, alignment_version, judge_config_json,
+                    judge_prompt_version, judge_schema_version, client_request_id,
+                    request_fingerprint, status, index_compatibility,
+                    corpus_snapshot_consistent, corpus_snapshot_state, snapshot_policy,
+                    has_side_effects, alignment_json, created_at
+                )
+                VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?
+                )
+                """,
+                (
+                    comparison_id,
+                    workflow_a_ref,
+                    workflow_b_ref,
+                    name_a,
+                    name_b,
+                    json.dumps(graph_a, separators=(",", ":"), default=str),
+                    json.dumps(graph_b, separators=(",", ":"), default=str),
+                    graph_a_hash,
+                    graph_b_hash,
+                    template_a_version,
+                    template_b_version,
+                    json.dumps(protocol, separators=(",", ":"), default=str),
+                    protocol_hash,
+                    json.dumps(index_snapshots, separators=(",", ":"), default=str),
+                    snapshot_manifest_hash,
+                    cases_input_hash,
+                    scoring_version,
+                    alignment_version,
+                    json.dumps(judge_config, separators=(",", ":"), default=str)
+                    if judge_config is not None
+                    else None,
+                    judge_prompt_version,
+                    judge_schema_version,
+                    client_request_id,
+                    request_fingerprint,
+                    index_compatibility,
+                    1 if corpus_snapshot_consistent else 0,
+                    corpus_snapshot_state,
+                    snapshot_policy,
+                    1 if has_side_effects else 0,
+                    json.dumps(alignment, separators=(",", ":"), default=str),
+                    now,
+                ),
+            )
+            for idx, c in enumerate(cases):
+                self._conn.execute(
+                    """
+                    INSERT INTO workflow_comparison_case (
+                        id, comparison_id, case_index, query, expected_answer, status
+                    )
+                    VALUES (?, ?, ?, ?, ?, 'pending')
+                    """,
+                    (
+                        c["id"],
+                        comparison_id,
+                        idx,
+                        c["query"],
+                        c.get("expected_answer"),
+                    ),
+                )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM workflow_comparison WHERE id = ?", (comparison_id,)
+            ).fetchone()
+            return self._decode_comparison_row(row)
+
+    def get_comparison(self, comparison_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM workflow_comparison WHERE id = ?", (comparison_id,)
+            ).fetchone()
+            return self._decode_comparison_row(row) if row else None
+
+    def get_comparison_by_client_request(self, client_request_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM workflow_comparison WHERE client_request_id = ?",
+                (client_request_id,),
+            ).fetchone()
+            return self._decode_comparison_row(row) if row else None
+
+    def list_comparisons(self, *, limit: int = 20, offset: int = 0) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(100, int(limit)))
+        safe_offset = max(0, int(offset))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, workflow_a_ref, workflow_b_ref, name_a, name_b, status,
+                       index_compatibility, corpus_snapshot_consistent,
+                       corpus_snapshot_state, snapshot_policy, summary_json,
+                       error, created_at, finished_at
+                FROM workflow_comparison
+                ORDER BY created_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                (safe_limit, safe_offset),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["corpus_snapshot_consistent"] = bool(d.get("corpus_snapshot_consistent", 0))
+                d["summary"] = self._decode_json_field(d.pop("summary_json", None), None)
+                out.append(d)
+            return out
+
+    def list_unfinished_comparisons(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM workflow_comparison "
+                "WHERE status IN ('queued', 'running', 'cancelling')"
+            ).fetchall()
+            return [self._decode_comparison_row(r) for r in rows]
+
+    def update_comparison_parent_status(
+        self,
+        comparison_id: str,
+        *,
+        status: str,
+        summary: dict[str, Any] | None = None,
+        error: str | None = None,
+        mark_finished: bool = False,
+        corpus_snapshot_consistent: bool | None = None,
+        corpus_snapshot_state: str | None = None,
+        index_snapshots: dict[str, Any] | None = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            sets = ["status = ?"]
+            params: list[Any] = [status]
+            if summary is not None:
+                sets.append("summary_json = ?")
+                params.append(json.dumps(summary, separators=(",", ":"), default=str))
+            if error is not None:
+                sets.append("error = ?")
+                params.append(error)
+            if corpus_snapshot_consistent is not None:
+                sets.append("corpus_snapshot_consistent = ?")
+                params.append(1 if corpus_snapshot_consistent else 0)
+            if corpus_snapshot_state is not None:
+                sets.append("corpus_snapshot_state = ?")
+                params.append(corpus_snapshot_state)
+            if index_snapshots is not None:
+                sets.append("index_snapshots_json = ?")
+                params.append(json.dumps(index_snapshots, separators=(",", ":"), default=str))
+            if mark_finished:
+                sets.append("finished_at = COALESCE(finished_at, ?)")
+                params.append(now)
+            params.append(comparison_id)
+            self._conn.execute(
+                f"UPDATE workflow_comparison SET {', '.join(sets)} WHERE id = ?",
+                params,
+            )
+            self._conn.commit()
+
+    def get_comparison_cases(self, comparison_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM workflow_comparison_case WHERE comparison_id = ? "
+                "ORDER BY case_index",
+                (comparison_id,),
+            ).fetchall()
+            return [self._decode_case_row(r) for r in rows]
+
+    def update_comparison_case_status(
+        self, case_id: str, *, status: str, error: str | None = None
+    ) -> None:
+        with self._lock:
+            if error is not None:
+                self._conn.execute(
+                    "UPDATE workflow_comparison_case SET status = ?, error = ? WHERE id = ?",
+                    (status, error, case_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE workflow_comparison_case SET status = ? WHERE id = ?",
+                    (status, case_id),
+                )
+            self._conn.commit()
+
+    def update_comparison_case_results(
+        self,
+        case_id: str,
+        *,
+        status: str,
+        deterministic_a: dict[str, Any] | None = None,
+        deterministic_b: dict[str, Any] | None = None,
+        judge: dict[str, Any] | None = None,
+        operational_a: dict[str, Any] | None = None,
+        operational_b: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE workflow_comparison_case
+                SET status = ?,
+                    deterministic_a_json = ?,
+                    deterministic_b_json = ?,
+                    judge_json = ?,
+                    operational_a_json = ?,
+                    operational_b_json = ?,
+                    error = ?
+                WHERE id = ?
+                """,
+                (
+                    status,
+                    json.dumps(deterministic_a, separators=(",", ":"), default=str)
+                    if deterministic_a is not None
+                    else None,
+                    json.dumps(deterministic_b, separators=(",", ":"), default=str)
+                    if deterministic_b is not None
+                    else None,
+                    json.dumps(judge, separators=(",", ":"), default=str)
+                    if judge is not None
+                    else None,
+                    json.dumps(operational_a, separators=(",", ":"), default=str)
+                    if operational_a is not None
+                    else None,
+                    json.dumps(operational_b, separators=(",", ":"), default=str)
+                    if operational_b is not None
+                    else None,
+                    error,
+                    case_id,
+                ),
+            )
+            self._conn.commit()
+
+    def try_launch_comparison_trial(
+        self,
+        *,
+        trial_id: str,
+        comparison_id: str,
+        case_id: str,
+        case_index: int,
+        trial_index: int,
+        side: str,
+        execution_order: str,
+        run_id: str,
+        cache_mode: str,
+        warmup_excluded: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically persist trial + deterministic run_id BEFORE Executor launch."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            parent = self._conn.execute(
+                "SELECT status FROM workflow_comparison WHERE id = ?", (comparison_id,)
+            ).fetchone()
+            if not parent:
+                raise RuntimeError(f"Comparison '{comparison_id}' no longer exists")
+            p_status = str(parent["status"])
+            if p_status not in ("queued", "running"):
+                raise RuntimeError(
+                    f"Cannot launch trial when parent comparison status is {p_status!r}"
+                )
+            existing = self._conn.execute(
+                "SELECT * FROM workflow_comparison_trial WHERE id = ?", (trial_id,)
+            ).fetchone()
+            if existing:
+                return self._decode_trial_row(existing)
+            self._conn.execute(
+                """
+                INSERT INTO workflow_comparison_trial (
+                    id, comparison_id, case_id, case_index, trial_index, side,
+                    execution_order, run_id, status, cache_mode, warmup_excluded, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)
+                """,
+                (
+                    trial_id,
+                    comparison_id,
+                    case_id,
+                    case_index,
+                    trial_index,
+                    side,
+                    execution_order,
+                    run_id,
+                    cache_mode,
+                    1 if warmup_excluded else 0,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM workflow_comparison_trial WHERE id = ?", (trial_id,)
+            ).fetchone()
+            return self._decode_trial_row(row)
+
+    def update_comparison_trial(
+        self,
+        trial_id: str,
+        *,
+        status: str,
+        elapsed_ms: float | None = None,
+        cache_hits: int | None = None,
+        traces: list[dict[str, Any]] | None = None,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            sets = ["status = ?"]
+            params: list[Any] = [status]
+            if elapsed_ms is not None:
+                sets.append("elapsed_ms = ?")
+                params.append(float(elapsed_ms))
+            if cache_hits is not None:
+                sets.append("cache_hits = ?")
+                params.append(int(cache_hits))
+            if traces is not None:
+                sets.append("traces_json = ?")
+                params.append(json.dumps(traces, separators=(",", ":"), default=str))
+            if result is not None:
+                sets.append("result_json = ?")
+                params.append(json.dumps(result, separators=(",", ":"), default=str))
+            if error is not None:
+                sets.append("error = ?")
+                params.append(error)
+            if status in ("finished", "failed", "cancelled", "interrupted"):
+                sets.append("finished_at = COALESCE(finished_at, ?)")
+                params.append(now)
+            params.append(trial_id)
+            self._conn.execute(
+                f"UPDATE workflow_comparison_trial SET {', '.join(sets)} WHERE id = ?",
+                params,
+            )
+            self._conn.commit()
+
+    def get_case_trials(self, case_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM workflow_comparison_trial WHERE case_id = ? "
+                "ORDER BY warmup_excluded DESC, trial_index, side",
+                (case_id,),
+            ).fetchall()
+            return [self._decode_trial_row(r) for r in rows]
+
+    def get_comparison_trials(self, comparison_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM workflow_comparison_trial WHERE comparison_id = ? "
+                "ORDER BY case_index, warmup_excluded DESC, trial_index, side",
+                (comparison_id,),
+            ).fetchall()
+            return [self._decode_trial_row(r) for r in rows]
+
+    def try_launch_comparison_swap(
+        self,
+        *,
+        swap_id: str,
+        comparison_id: str,
+        case_id: str,
+        client_request_id: str | None,
+        request_fingerprint: str | None,
+        base_side: str,
+        operation: dict[str, Any],
+        transformation_diff: dict[str, Any],
+        base_graph_hash: str,
+        swapped_graph_hash: str,
+        protocol: dict[str, Any],
+        swapped_run_id: str,
+    ) -> tuple[dict[str, Any], bool]:
+        """Atomically persist swap intent under parent-status guard (idempotent)."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            if client_request_id:
+                dup = self._conn.execute(
+                    "SELECT * FROM workflow_comparison_swap "
+                    "WHERE comparison_id = ? AND client_request_id = ?",
+                    (comparison_id, client_request_id),
+                ).fetchone()
+                if dup is not None:
+                    return self._decode_swap_row(dup), True
+
+            parent = self._conn.execute(
+                "SELECT status FROM workflow_comparison WHERE id = ?", (comparison_id,)
+            ).fetchone()
+            if not parent:
+                raise RuntimeError("Comparison not found")
+            p_status = str(parent["status"])
+            if p_status in ("queued", "running", "cancelling"):
+                raise RuntimeError(
+                    f"Cannot run counterfactual swap while comparison status is {p_status!r}"
+                )
+
+            case_row = self._conn.execute(
+                "SELECT id FROM workflow_comparison_case WHERE id = ? AND comparison_id = ?",
+                (case_id, comparison_id),
+            ).fetchone()
+            if not case_row:
+                raise KeyError(f"Case '{case_id}' not found on comparison '{comparison_id}'")
+
+            self._conn.execute(
+                """
+                INSERT INTO workflow_comparison_swap (
+                    id, comparison_id, case_id, client_request_id, request_fingerprint,
+                    base_side, operation_json, transformation_diff_json,
+                    base_graph_hash, swapped_graph_hash, protocol_json,
+                    swapped_run_id, status, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
+                """,
+                (
+                    swap_id,
+                    comparison_id,
+                    case_id,
+                    client_request_id,
+                    request_fingerprint,
+                    base_side,
+                    json.dumps(operation, separators=(",", ":"), default=str),
+                    json.dumps(transformation_diff, separators=(",", ":"), default=str),
+                    base_graph_hash,
+                    swapped_graph_hash,
+                    json.dumps(protocol, separators=(",", ":"), default=str),
+                    swapped_run_id,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM workflow_comparison_swap WHERE id = ?", (swap_id,)
+            ).fetchone()
+            return self._decode_swap_row(row), False
+
+    def update_comparison_swap(
+        self,
+        swap_id: str,
+        *,
+        status: str,
+        baseline_snapshot: dict[str, Any] | None = None,
+        swapped_snapshot: dict[str, Any] | None = None,
+        attribution: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            sets = ["status = ?"]
+            params: list[Any] = [status]
+            if baseline_snapshot is not None:
+                sets.append("baseline_snapshot_json = ?")
+                params.append(json.dumps(baseline_snapshot, separators=(",", ":"), default=str))
+            if swapped_snapshot is not None:
+                sets.append("swapped_snapshot_json = ?")
+                params.append(json.dumps(swapped_snapshot, separators=(",", ":"), default=str))
+            if attribution is not None:
+                sets.append("attribution_json = ?")
+                params.append(json.dumps(attribution, separators=(",", ":"), default=str))
+            if error is not None:
+                sets.append("error = ?")
+                params.append(error)
+            if status in ("finished", "failed", "cancelled", "interrupted"):
+                sets.append("finished_at = COALESCE(finished_at, ?)")
+                params.append(now)
+            params.append(swap_id)
+            self._conn.execute(
+                f"UPDATE workflow_comparison_swap SET {', '.join(sets)} WHERE id = ?",
+                params,
+            )
+            self._conn.commit()
+
+    def get_comparison_swaps(self, comparison_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM workflow_comparison_swap WHERE comparison_id = ? "
+                "ORDER BY created_at",
+                (comparison_id,),
+            ).fetchall()
+            return [self._decode_swap_row(r) for r in rows]
+
+    def get_comparison_swap(self, swap_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM workflow_comparison_swap WHERE id = ?", (swap_id,)
+            ).fetchone()
+            return self._decode_swap_row(row) if row else None
+
+    def try_delete_comparison(self, comparison_id: str) -> tuple[bool, str | None]:
+        """Atomically reject deletion while parent, trials, or swaps remain active."""
+        with self._lock:
+            parent = self._conn.execute(
+                "SELECT status FROM workflow_comparison WHERE id = ?", (comparison_id,)
+            ).fetchone()
+            if not parent:
+                return False, "not_found"
+            if str(parent["status"]) in ("queued", "running", "cancelling"):
+                return False, "active"
+
+            active_trial = self._conn.execute(
+                "SELECT 1 FROM workflow_comparison_trial "
+                "WHERE comparison_id = ? AND status IN ('pending', 'running') LIMIT 1",
+                (comparison_id,),
+            ).fetchone()
+            if active_trial is not None:
+                return False, "active"
+
+            active_swap = self._conn.execute(
+                "SELECT 1 FROM workflow_comparison_swap "
+                "WHERE comparison_id = ? AND status IN ('queued', 'running', 'cancelling') "
+                "LIMIT 1",
+                (comparison_id,),
+            ).fetchone()
+            if active_swap is not None:
+                return False, "active"
+
+            self._conn.execute("DELETE FROM workflow_comparison WHERE id = ?", (comparison_id,))
+            self._conn.commit()
+            return True, None
 
     def close(self) -> None:
         with self._lock:
