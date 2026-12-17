@@ -1,0 +1,37 @@
+{
+  "description": "Configuration for bounded ``loop_node`` retry controller.",
+  "properties": {
+    "max_iterations": {
+      "default": 3,
+      "description": "Maximum total iterations allowed (1..10) before exiting via 'done'",
+      "maximum": 10,
+      "minimum": 1,
+      "title": "Max Iterations",
+      "type": "integer"
+    },
+    "min_context_count": {
+      "default": 1,
+      "description": "Minimum retrieved context chunks required to finish without retrying",
+      "minimum": 1,
+      "title": "Min Context Count",
+      "type": "integer"
+    },
+    "max_distance_threshold": {
+      "anyOf": [
+        {
+          "maximum": 2.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional max acceptable _distance on top chunk; triggers retry if exceeded",
+      "title": "Max Distance Threshold"
+    }
+  },
+  "title": "LoopNodeConfig",
+  "type": "object"
+}

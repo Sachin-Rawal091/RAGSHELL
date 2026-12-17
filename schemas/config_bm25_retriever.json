@@ -1,0 +1,27 @@
+{
+  "properties": {
+    "top_k": {
+      "default": 4,
+      "maximum": 50,
+      "minimum": 1,
+      "title": "Top K",
+      "type": "integer"
+    },
+    "k1": {
+      "default": 1.5,
+      "maximum": 5.0,
+      "minimum": 0.1,
+      "title": "K1",
+      "type": "number"
+    },
+    "b": {
+      "default": 0.75,
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "B",
+      "type": "number"
+    }
+  },
+  "title": "BM25RetrieverConfig",
+  "type": "object"
+}

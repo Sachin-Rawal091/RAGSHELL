@@ -1,0 +1,108 @@
+{
+  "properties": {
+    "technique": {
+      "default": "hyde",
+      "description": "Transform technique: hyde (hypothetical passage), rewrite (search-optimized query), expand (append domain synonyms), or step_back (broader conceptual query)",
+      "enum": [
+        "hyde",
+        "rewrite",
+        "expand",
+        "step_back"
+      ],
+      "title": "Technique",
+      "type": "string"
+    },
+    "execution_mode": {
+      "default": "auto",
+      "description": "Execution mode: 'auto' uses configured LLM/env target or offline heuristics when unconfigured; 'llm' requires usable LLM config; 'heuristic' runs offline only",
+      "enum": [
+        "auto",
+        "llm",
+        "heuristic"
+      ],
+      "title": "Execution Mode",
+      "type": "string"
+    },
+    "provider_profile": {
+      "default": "auto",
+      "description": "Provider profile ('auto' leaves LLM unconfigured unless model or env pair is set, or select a saved Local Ollama / Cloud profile)",
+      "format": "provider_profile",
+      "title": "Provider Profile",
+      "type": "string"
+    },
+    "model": {
+      "default": "",
+      "description": "Chat model identifier for query transformation (blank uses selected profile's default chat model if defined, or offline heuristic in 'auto' mode)",
+      "format": "llm_model",
+      "title": "Model",
+      "type": "string"
+    },
+    "api_base": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional endpoint override (must pass provider origin allowlist)",
+      "title": "Api Base"
+    },
+    "expansion_terms": {
+      "description": "Explicit domain terms/phrases deduplicated and applied by 'expand' in both modes",
+      "items": {
+        "type": "string"
+      },
+      "title": "Expansion Terms",
+      "type": "array"
+    },
+    "temperature": {
+      "default": 0.2,
+      "maximum": 2.0,
+      "minimum": 0.0,
+      "title": "Temperature",
+      "type": "number"
+    },
+    "max_tokens": {
+      "default": 256,
+      "maximum": 2048,
+      "minimum": 16,
+      "title": "Max Tokens",
+      "type": "integer"
+    },
+    "max_output_chars": {
+      "default": 4000,
+      "description": "Upper character bound for validated transformed query output",
+      "maximum": 16000,
+      "minimum": 32,
+      "title": "Max Output Chars",
+      "type": "integer"
+    },
+    "max_retries": {
+      "default": 2,
+      "description": "Retries after initial attempt for transient pre-output LLM errors",
+      "maximum": 5,
+      "minimum": 0,
+      "title": "Max Retries",
+      "type": "integer"
+    },
+    "timeout_seconds": {
+      "default": 60.0,
+      "description": "Single monotonic deadline in seconds covering all attempts and backoff",
+      "maximum": 600.0,
+      "minimum": 1.0,
+      "title": "Timeout Seconds",
+      "type": "number"
+    },
+    "custom_instruction": {
+      "default": "",
+      "description": "Optional trusted workflow-author guidance added inside the system prompt",
+      "title": "Custom Instruction",
+      "type": "string"
+    }
+  },
+  "title": "QueryTransformConfig",
+  "type": "object"
+}

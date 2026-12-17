@@ -1,0 +1,41 @@
+{
+  "description": "Configuration for single file loader node.",
+  "properties": {
+    "file_path": {
+      "default": "./data/document.pdf",
+      "description": "Path to document file",
+      "filters": [
+        {
+          "extensions": [
+            "pdf",
+            "txt",
+            "md",
+            "markdown",
+            "json",
+            "csv"
+          ],
+          "name": "Documents"
+        },
+        {
+          "extensions": [
+            "*"
+          ],
+          "name": "All Files"
+        }
+      ],
+      "format": "file",
+      "title": "File Path",
+      "type": "string"
+    },
+    "max_file_bytes": {
+      "default": 52428800,
+      "description": "Maximum size per file in bytes before failing (default 50 MiB)",
+      "maximum": 524288000,
+      "minimum": 1024,
+      "title": "Max File Bytes",
+      "type": "integer"
+    }
+  },
+  "title": "FileLoaderConfig",
+  "type": "object"
+}

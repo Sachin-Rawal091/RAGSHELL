@@ -1,0 +1,19 @@
+{
+  "properties": {
+    "top_k": {
+      "default": 3,
+      "maximum": 50,
+      "minimum": 1,
+      "title": "Top K",
+      "type": "integer"
+    },
+    "boost_exact_matches": {
+      "default": true,
+      "description": "Boost chunks with exact keyword phrases",
+      "title": "Boost Exact Matches",
+      "type": "boolean"
+    }
+  },
+  "title": "RerankerConfig",
+  "type": "object"
+}

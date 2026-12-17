@@ -1,0 +1,92 @@
+{
+  "description": "Configuration for recursive text chunker (`recursive-v2`).",
+  "properties": {
+    "chunk_size": {
+      "default": 500,
+      "description": "Target maximum chunk size in configured length_unit (characters or tokens)",
+      "maximum": 8000,
+      "minimum": 50,
+      "title": "Chunk Size",
+      "type": "integer"
+    },
+    "chunk_overlap": {
+      "default": 50,
+      "description": "Target overlap between consecutive chunks in configured length_unit",
+      "maximum": 2000,
+      "minimum": 0,
+      "title": "Chunk Overlap",
+      "type": "integer"
+    },
+    "separators": {
+      "default": [
+        "\n\n",
+        "\n",
+        "\u0964 ",
+        "\u0964",
+        "\u3002",
+        "\uff1f",
+        "\uff01",
+        ". ",
+        "? ",
+        "! ",
+        " ",
+        ""
+      ],
+      "description": "Ordered hierarchy of split separators (highest priority first)",
+      "format": "separators_list",
+      "items": {
+        "type": "string"
+      },
+      "title": "Separators",
+      "type": "array"
+    },
+    "keep_separator": {
+      "default": "end",
+      "description": "Where matched separators are retained: 'end' preserves trailing punctuation, 'start' prepends to next chunk, 'none' strips separators while keeping source_spans",
+      "enum": [
+        "end",
+        "start",
+        "none"
+      ],
+      "title": "Keep Separator",
+      "type": "string"
+    },
+    "overlap_mode": {
+      "default": "word_tail",
+      "description": "How overlap is taken when whole split pieces exceed chunk_overlap",
+      "enum": [
+        "piece",
+        "word_tail",
+        "char_tail"
+      ],
+      "title": "Overlap Mode",
+      "type": "string"
+    },
+    "length_unit": {
+      "default": "characters",
+      "description": "Unit used to measure chunk_size, chunk_overlap, and min_chunk_size",
+      "enum": [
+        "characters",
+        "tokens"
+      ],
+      "title": "Length Unit",
+      "type": "string"
+    },
+    "tiktoken_encoding": {
+      "default": "cl100k_base",
+      "description": "tiktoken encoding used only when length_unit='tokens' (independent of the embedding model's tokenizer)",
+      "title": "Tiktoken Encoding",
+      "type": "string"
+    },
+    "min_chunk_size": {
+      "default": 25,
+      "description": "Minimum non-overlapping core size before merging a trailing tail chunk (0 disables; defaults to min(25, chunk_size - 1) when omitted in legacy configs)",
+      "maximum": 2000,
+      "minimum": 0,
+      "title": "Min Chunk Size",
+      "type": "integer"
+    }
+  },
+  "title": "RecursiveChunkerConfig",
+  "type": "object"
+}

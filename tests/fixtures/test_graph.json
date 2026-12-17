@@ -1,0 +1,19 @@
+{
+  "id": "test-rag-flow",
+  "name": "Test RAG Flow",
+  "nodes": [
+    {"id": "q", "type": "query_input", "config": {}},
+    {"id": "ret", "type": "stub_retriever", "config": {}},
+    {"id": "prompt", "type": "stub_prompt", "config": {}},
+    {"id": "llm", "type": "stub_llm", "config": {}},
+    {"id": "out", "type": "output", "config": {}}
+  ],
+  "edges": [
+    {"source_node": "q", "source_port": "query", "target_node": "ret", "target_port": "query"},
+    {"source_node": "q", "source_port": "query", "target_node": "prompt", "target_port": "query"},
+    {"source_node": "ret", "source_port": "context", "target_node": "prompt", "target_port": "context"},
+    {"source_node": "prompt", "source_port": "messages", "target_node": "llm", "target_port": "messages"},
+    {"source_node": "llm", "source_port": "answer", "target_node": "out", "target_port": "answer"}
+  ]
+}
+

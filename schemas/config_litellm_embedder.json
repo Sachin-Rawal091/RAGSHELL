@@ -1,0 +1,68 @@
+{
+  "properties": {
+    "provider_profile": {
+      "default": "auto",
+      "description": "Provider profile ('auto' infers from model prefix & .env, or select a saved Local Ollama / Cloud profile)",
+      "format": "provider_profile",
+      "title": "Provider Profile",
+      "type": "string"
+    },
+    "model": {
+      "default": "ollama/nomic-embed-text",
+      "description": "Embedding model (e.g. ollama/nomic-embed-text, text-embedding-3-small, gemini/gemini-embedding-001, openrouter/openai/text-embedding-3-small)",
+      "format": "embedding_model",
+      "title": "Model",
+      "type": "string"
+    },
+    "api_base": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional endpoint override (e.g. http://127.0.0.1:11434 for Ollama)",
+      "title": "Api Base"
+    },
+    "dimension": {
+      "default": 768,
+      "description": "Vector dimension",
+      "title": "Dimension",
+      "type": "integer"
+    },
+    "chunker_hash": {
+      "default": "",
+      "description": "Content/config hash of upstream chunker if applied",
+      "title": "Chunker Hash",
+      "type": "string"
+    },
+    "timeout_seconds": {
+      "default": 300.0,
+      "description": "Total timeout in seconds for the embedding request",
+      "maximum": 3600.0,
+      "minimum": 0.1,
+      "title": "Timeout Seconds",
+      "type": "number"
+    },
+    "max_input_tokens_override": {
+      "anyOf": [
+        {
+          "maximum": 1000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional user-supplied maximum input tokens per chunk (used strictly as a user limit override; never treated as discovered metadata or used to select a tokenizer)",
+      "title": "Max Input Tokens Override"
+    }
+  },
+  "title": "LiteLLMEmbedderConfig",
+  "type": "object"
+}

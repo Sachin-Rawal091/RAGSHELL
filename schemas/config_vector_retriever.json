@@ -1,0 +1,25 @@
+{
+  "properties": {
+    "uri": {
+      "default": ".ragshell/lancedb",
+      "description": "Vector store path",
+      "title": "Uri",
+      "type": "string"
+    },
+    "table_name": {
+      "default": "default_table",
+      "description": "Table name",
+      "title": "Table Name",
+      "type": "string"
+    },
+    "top_k": {
+      "default": 4,
+      "maximum": 50,
+      "minimum": 1,
+      "title": "Top K",
+      "type": "integer"
+    }
+  },
+  "title": "VectorRetrieverConfig",
+  "type": "object"
+}

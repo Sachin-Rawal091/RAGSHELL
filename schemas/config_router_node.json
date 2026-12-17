@@ -1,0 +1,43 @@
+{
+  "description": "Configuration for ``router_node`` (DAG-only conditional branching).",
+  "properties": {
+    "rule": {
+      "default": "min_context_count",
+      "enum": [
+        "min_context_count",
+        "min_relevance_score",
+        "contains_text",
+        "regex_match",
+        "threshold"
+      ],
+      "title": "Rule",
+      "type": "string"
+    },
+    "min_context_count": {
+      "default": 1,
+      "minimum": 0,
+      "title": "Min Context Count",
+      "type": "integer"
+    },
+    "min_relevance_score": {
+      "default": 0.5,
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Min Relevance Score",
+      "type": "number"
+    },
+    "pattern": {
+      "default": "",
+      "description": "Substring or regex pattern used by contains_text / regex_match rules",
+      "title": "Pattern",
+      "type": "string"
+    },
+    "threshold": {
+      "default": 0.5,
+      "title": "Threshold",
+      "type": "number"
+    }
+  },
+  "title": "RouterNodeConfig",
+  "type": "object"
+}

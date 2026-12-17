@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ragshell-sdk"
+version = "0.1.0"
+description = "Zero-dependency Python adapter SDK for isolating external RAG pipelines as Ragshell nodes"
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ragshell_sdk*"]

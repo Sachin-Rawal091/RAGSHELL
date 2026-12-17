@@ -1,0 +1,5 @@
+# Ignore transient packaging outputs, never the bundled SDK wheel
+*.tmp*
+__pycache__/
+!*.whl
+!.gitignore

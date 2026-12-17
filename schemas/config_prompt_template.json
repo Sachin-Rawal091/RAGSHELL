@@ -1,0 +1,18 @@
+{
+  "properties": {
+    "system_prompt": {
+      "default": "You are a helpful assistant. Use the following context to answer the question:\n{context}",
+      "description": "System prompt format string with optional {context} placeholder",
+      "title": "System Prompt",
+      "type": "string"
+    },
+    "user_template": {
+      "default": "{query}",
+      "description": "User message template with {query} placeholder",
+      "title": "User Template",
+      "type": "string"
+    }
+  },
+  "title": "PromptTemplateConfig",
+  "type": "object"
+}

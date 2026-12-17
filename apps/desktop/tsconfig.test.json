@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "outDir": "node_modules/.cache/ragshell-tests",
+    "rootDir": ".",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true
+  },
+  "include": [
+    "src/main/pathDialog.ts",
+    "src/main/secretStore.ts",
+    "src/main/securityUtils.ts",
+    "src/renderer/utils/edgeUtils.ts",
+    "src/renderer/utils/graphConversion.ts",
+    "src/renderer/utils/ingestionSource.ts",
+    "src/renderer/utils/providerHelpers.ts",
+    "src/renderer/utils/sessionUtils.ts",
+    "src/renderer/types.ts",
+    "tests/**/*.ts"
+  ]
+}

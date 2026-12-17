@@ -1,0 +1,21 @@
+{
+  "properties": {
+    "top_k": {
+      "default": 4,
+      "maximum": 50,
+      "minimum": 1,
+      "title": "Top K",
+      "type": "integer"
+    },
+    "lambda_mult": {
+      "default": 0.5,
+      "description": "1.0 = relevance only, 0.0 = diversity only",
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Lambda Mult",
+      "type": "number"
+    }
+  },
+  "title": "MMRRetrieverConfig",
+  "type": "object"
+}

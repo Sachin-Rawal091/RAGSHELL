@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "skills": {
+    "performance-optimization": {
+      "source": "addyosmani/agent-skills",
+      "sourceType": "github",
+      "skillPath": "skills/performance-optimization/SKILL.md",
+      "computedHash": "9e3b23f27ef5612107f07b734dca41de2322161cb5304e01e8d7b14b073a36fc"
+    },
+    "python-performance-optimization": {
+      "source": "wshobson/agents",
+      "sourceType": "github",
+      "skillPath": "plugins/python-development/skills/python-performance-optimization/SKILL.md",
+      "computedHash": "20a12a1d5254af519a60fce6c61fa1d1d305017afbe2e225ce445ff17d95059b"
+    },
+    "requesting-code-review": {
+      "source": "obra/superpowers",
+      "sourceType": "github",
+      "skillPath": "skills/requesting-code-review/SKILL.md",
+      "computedHash": "acfbd9ddcef34bbf414cba4091f7595688dd0da4ba814a39774d6a6a0e8f870e"
+    },
+    "systematic-debugging": {
+      "source": "obra/superpowers",
+      "sourceType": "github",
+      "skillPath": "skills/systematic-debugging/SKILL.md",
+      "computedHash": "80e8138e22f668def1b86ed40e34036941a49eb7c48e8f55bd6df3b85af0aebb"
+    },
+    "ui-ux-pro-max": {
+      "source": "nextlevelbuilder/ui-ux-pro-max-skill",
+      "sourceType": "github",
+      "skillPath": ".claude/skills/ui-ux-pro-max/SKILL.md",
+      "computedHash": "9fe6b2030fe9fc5df87e1e5a0c1846e6da90946cfd78f7efb1bb42712e5548ed"
+    }
+  }
+}

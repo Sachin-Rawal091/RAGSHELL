@@ -1,0 +1,99 @@
+{
+  "$defs": {
+    "GraphEdge": {
+      "description": "A connection from one output port to one input port.",
+      "properties": {
+        "source_node": {
+          "title": "Source Node",
+          "type": "string"
+        },
+        "source_port": {
+          "title": "Source Port",
+          "type": "string"
+        },
+        "target_node": {
+          "title": "Target Node",
+          "type": "string"
+        },
+        "target_port": {
+          "title": "Target Port",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_node",
+        "source_port",
+        "target_node",
+        "target_port"
+      ],
+      "title": "GraphEdge",
+      "type": "object"
+    },
+    "GraphNode": {
+      "description": "One node instance on the canvas.",
+      "properties": {
+        "id": {
+          "description": "Unique instance id on this canvas",
+          "title": "Id",
+          "type": "string"
+        },
+        "type": {
+          "description": "Node type id (references NodeManifest.id)",
+          "title": "Type",
+          "type": "string"
+        },
+        "config": {
+          "additionalProperties": true,
+          "title": "Config",
+          "type": "object"
+        },
+        "position": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "description": "Canvas position {x, y}",
+          "title": "Position",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ],
+      "title": "GraphNode",
+      "type": "object"
+    }
+  },
+  "description": "The complete canvas graph, serializable as JSON.",
+  "properties": {
+    "id": {
+      "description": "Graph id",
+      "title": "Id",
+      "type": "string"
+    },
+    "name": {
+      "default": "Untitled",
+      "title": "Name",
+      "type": "string"
+    },
+    "nodes": {
+      "items": {
+        "$ref": "#/$defs/GraphNode"
+      },
+      "title": "Nodes",
+      "type": "array"
+    },
+    "edges": {
+      "items": {
+        "$ref": "#/$defs/GraphEdge"
+      },
+      "title": "Edges",
+      "type": "array"
+    }
+  },
+  "required": [
+    "id"
+  ],
+  "title": "GraphDefinition",
+  "type": "object"
+}

@@ -1,0 +1,32 @@
+{
+  "description": "Source document loaded from filesystem or external resource.\n\nCarried across 'Documents' ports from loader nodes to chunker nodes.",
+  "properties": {
+    "id": {
+      "description": "Unique document ID or content hash",
+      "title": "Id",
+      "type": "string"
+    },
+    "text": {
+      "description": "Extracted text content",
+      "title": "Text",
+      "type": "string"
+    },
+    "source": {
+      "description": "Source path, URI, or file name",
+      "title": "Source",
+      "type": "string"
+    },
+    "metadata": {
+      "additionalProperties": true,
+      "title": "Metadata",
+      "type": "object"
+    }
+  },
+  "required": [
+    "id",
+    "text",
+    "source"
+  ],
+  "title": "Document",
+  "type": "object"
+}

@@ -1,0 +1,981 @@
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  protocol,
+  safeStorage,
+  session,
+} from "electron";
+import path from "path";
+import fs from "fs";
+import crypto from "crypto";
+import { spawn, ChildProcess } from "child_process";
+import http from "http";
+import {
+  buildOpenDialogOptions,
+  isAuthorizedIpcSender,
+  resolveProjectRoot,
+  validateSelectPathRequest,
+} from "./pathDialog";
+import {
+  buildContentSecurityPolicy,
+  computeBootHmac,
+  isAllowedNavigationUrl,
+  parseEngineReadyLine,
+  resolveAppProtocolAssetPath,
+  shouldAllowUnloadOnPrevent,
+  verifyBootServerProof,
+} from "./securityUtils";
+import {
+  EncryptedSecretStore,
+  SecretStoreCorruptedError,
+  validateSecretRef,
+} from "./secretStore";
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: "app",
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
+  },
+]);
+
+let mainWindow: BrowserWindow | null = null;
+let engineProcess: ChildProcess | null = null;
+let engineSpawnedWithShell = false;
+let cachedProjectRoot: string | null = null;
+let cachedSecretStore: EncryptedSecretStore | null = null;
+let secretStoreError: string | null = null;
+let isQuitting = false;
+const mainSecret = crypto.randomBytes(24).toString("hex");
+const engineHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 8 });
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+}
+
+function getSecretStore(): EncryptedSecretStore {
+  if (!cachedSecretStore) {
+    const storePath = path.join(app.getPath("userData"), "provider-secrets.enc.json");
+    cachedSecretStore = new EncryptedSecretStore(storePath, safeStorage);
+  }
+  return cachedSecretStore;
+}
+
+function sendEngineHttpJson(
+  method: "GET" | "POST" | "PUT" | "DELETE",
+  route: string,
+  body?: unknown,
+  extraHeaders: Record<string, string> = {},
+  includeAuth = true
+): Promise<{ statusCode: number; data: unknown; rawText: string }> {
+  return new Promise((resolve, reject) => {
+    const payload = body !== undefined ? JSON.stringify(body) : undefined;
+    const headers: Record<string, string | number> = {
+      ...(includeAuth ? { Authorization: `Bearer ${engineToken}` } : {}),
+      ...extraHeaders,
+      ...(payload
+        ? {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(payload),
+          }
+        : {}),
+    };
+    const req = http.request(
+      `${engineUrl}${route}`,
+      {
+        method,
+        headers,
+        agent: engineHttpAgent,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on("end", () => {
+          const rawText = Buffer.concat(chunks).toString("utf8");
+          let data: unknown = undefined;
+          if (rawText.trim()) {
+            try {
+              data = JSON.parse(rawText);
+            } catch {
+              data = rawText;
+            }
+          }
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            data,
+            rawText,
+          });
+        });
+      }
+    );
+    req.on("error", reject);
+    if (payload) {
+      req.write(payload);
+    }
+    req.end();
+  });
+}
+
+async function sendEngineJson(
+  method: "GET" | "POST" | "PUT" | "DELETE",
+  route: string,
+  body?: unknown,
+  extraHeaders: Record<string, string> = {}
+): Promise<unknown> {
+  const res = await sendEngineHttpJson(method, route, body, extraHeaders, true);
+  if (res.statusCode >= 200 && res.statusCode < 300) {
+    return res.data;
+  }
+  throw new Error(`Engine ${method} ${route} returned HTTP ${res.statusCode}: ${res.rawText}`);
+}
+
+async function verifyEngineBootIdentity(bootNonce: string): Promise<void> {
+  const challenge = crypto.randomBytes(16).toString("hex");
+  const clientHmac = computeBootHmac(bootNonce, "client", challenge);
+  const res = await sendEngineHttpJson(
+    "POST",
+    "/boot/verify",
+    { client_challenge: challenge, client_hmac: clientHmac },
+    {},
+    false
+  );
+  if (res.statusCode !== 200 || !res.data || typeof res.data !== "object") {
+    throw new Error(`Engine boot verification failed with HTTP ${res.statusCode}`);
+  }
+  const serverProof = (res.data as { server_proof?: unknown }).server_proof;
+  if (typeof serverProof !== "string" || !verifyBootServerProof(bootNonce, challenge, serverProof)) {
+    throw new Error("Engine boot nonce proof mismatch; refusing to send session token or secrets.");
+  }
+}
+
+async function syncAllSecretsToEngine(): Promise<void> {
+  let secrets: Record<string, string> = {};
+  try {
+    secrets = await getSecretStore().loadAllSecretsAsync();
+    secretStoreError = null;
+  } catch (err) {
+    if (err instanceof SecretStoreCorruptedError) {
+      secretStoreError = err.message;
+      console.error("[Ragshell Main] Encrypted secret store corrupted:", err.message);
+      return;
+    }
+    throw err;
+  }
+  if (Object.keys(secrets).length === 0) {
+    return;
+  }
+  await sendEngineJson("PUT", "/secrets", { secrets });
+}
+
+function getProjectRoot(): string {
+  if (!cachedProjectRoot) {
+    cachedProjectRoot = resolveProjectRoot([app.getAppPath(), __dirname], process.cwd());
+  }
+  return cachedProjectRoot;
+}
+
+let enginePort = 0;
+let engineToken = crypto.randomBytes(24).toString("hex");
+let engineUrl = "http://127.0.0.1:0";
+let engineReadyPromise: Promise<void> | null = null;
+let enginePortReadyPromise: Promise<void> | null = null;
+let resolveEnginePortReady: (() => void) | null = null;
+
+function pollHealth(
+  url: string,
+  token: string,
+  options: { retries?: number; interval?: number; shouldAbort?: () => boolean } = {}
+): Promise<boolean> {
+  const explicitInterval = options.interval;
+  const retries = options.retries ?? (explicitInterval !== undefined ? 60 : 90);
+  const shouldAbort = options.shouldAbort;
+
+  return new Promise((resolve) => {
+    let attempts = 0;
+    const nextDelayMs = () => {
+      if (explicitInterval !== undefined) return explicitInterval;
+      if (attempts <= 20) return 60;
+      if (attempts <= 40) return 150;
+      return 350;
+    };
+    const check = () => {
+      if (shouldAbort?.() || isQuitting) {
+        resolve(false);
+        return;
+      }
+      attempts++;
+      const req = http.get(
+        `${url}/health`,
+        { headers: { Authorization: `Bearer ${token}` }, agent: engineHttpAgent },
+        (res) => {
+          res.resume();
+          if (res.statusCode === 200) {
+            resolve(true);
+          } else if (attempts < retries && !shouldAbort?.() && !isQuitting) {
+            setTimeout(check, nextDelayMs());
+          } else {
+            resolve(false);
+          }
+        }
+      );
+      req.on("error", () => {
+        if (attempts < retries && !shouldAbort?.() && !isQuitting) {
+          setTimeout(check, nextDelayMs());
+        } else {
+          resolve(false);
+        }
+      });
+    };
+    check();
+  });
+}
+
+function startEngine(): Promise<void> {
+  return (async () => {
+    engineToken = crypto.randomBytes(24).toString("hex");
+    const bootNonce = crypto.randomBytes(24).toString("hex");
+
+    const projectRoot = getProjectRoot();
+    const venvWinPython = path.join(projectRoot, ".venv", "Scripts", "python.exe");
+    const venvPosixPython = path.join(projectRoot, ".venv", "bin", "python");
+
+    const sdkCandidates = [
+      process.resourcesPath ? path.join(process.resourcesPath, "assets") : "",
+      process.resourcesPath ? path.join(process.resourcesPath, "sdk-python") : "",
+      path.join(projectRoot, "engine", "assets"),
+      path.join(projectRoot, "sdk-python"),
+    ].filter((cand) => Boolean(cand) && fs.existsSync(cand));
+    const bundledSdkPath = sdkCandidates[0];
+
+    let command: string;
+    let args: string[];
+    let useShell = false;
+
+    const cliArgs = ["serve", "--port", "0", "--require-boot-nonce"];
+    if (fs.existsSync(venvWinPython)) {
+      command = venvWinPython;
+      args = ["-m", "engine.cli", ...cliArgs];
+    } else if (fs.existsSync(venvPosixPython)) {
+      command = venvPosixPython;
+      args = ["-m", "engine.cli", ...cliArgs];
+    } else {
+      command = "uv";
+      args = ["run", "ragshell", ...cliArgs];
+      useShell = process.platform === "win32";
+    }
+
+    engineSpawnedWithShell = useShell;
+
+    await new Promise<void>((resolve, reject) => {
+      let exitedEarly = false;
+      let settled = false;
+      let stdoutBuf = "";
+
+      engineProcess = spawn(command, args, {
+        cwd: projectRoot,
+        shell: useShell,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          PYTHONUNBUFFERED: "1",
+          RAGSHELL_AUTH_TOKEN: engineToken,
+          RAGSHELL_MAIN_SECRET: mainSecret,
+          RAGSHELL_BOOT_NONCE: bootNonce,
+          RAGSHELL_DATA_DIR: app.getPath("userData"),
+          RAGSHELL_LEGACY_DB_PATH: path.join(projectRoot, "ragshell.db"),
+          RAGSHELL_LEGACY_LANCEDB_URI: path.join(projectRoot, ".ragshell", "lancedb"),
+          ...(bundledSdkPath ? { RAGSHELL_SDK_PATH: bundledSdkPath } : {}),
+        },
+      });
+
+      const failStartup = (err: Error) => {
+        if (resolveEnginePortReady) {
+          resolveEnginePortReady();
+          resolveEnginePortReady = null;
+        }
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      };
+
+      const readyTimeout = setTimeout(() => {
+        failStartup(new Error("Timed out waiting for RAGSHELL_ENGINE_READY from Python engine."));
+      }, 25_000);
+
+      engineProcess.stderr?.on("data", (chunk: Buffer | string) => {
+        process.stderr.write(chunk);
+      });
+
+      engineProcess.stdout?.on("data", (chunk: Buffer | string) => {
+        const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        process.stdout.write(text);
+        stdoutBuf += text;
+        let newlineIdx = stdoutBuf.indexOf("\n");
+        while (newlineIdx !== -1) {
+          const line = stdoutBuf.slice(0, newlineIdx).replace(/\r$/, "");
+          stdoutBuf = stdoutBuf.slice(newlineIdx + 1);
+          const ready = parseEngineReadyLine(line);
+          if (ready && enginePort === 0) {
+            clearTimeout(readyTimeout);
+            enginePort = ready.port;
+            engineUrl = `http://127.0.0.1:${enginePort}`;
+            if (resolveEnginePortReady) {
+              resolveEnginePortReady();
+              resolveEnginePortReady = null;
+            }
+            void (async () => {
+              try {
+                // Verify bidirectional boot HMAC BEFORE transmitting Bearer token or secrets!
+                await verifyEngineBootIdentity(bootNonce);
+                const healthy = await pollHealth(engineUrl, engineToken, {
+                  shouldAbort: () => exitedEarly,
+                });
+                if (!healthy) {
+                  throw new Error(`Python engine health endpoint failed on ${engineUrl}`);
+                }
+                try {
+                  await syncAllSecretsToEngine();
+                } catch (err) {
+                  console.warn("Failed to hydrate keychain secrets to engine:", err);
+                }
+                console.log(`Ragshell Python engine verified & healthy on ${engineUrl}`);
+                if (!settled) {
+                  settled = true;
+                  resolve();
+                }
+              } catch (err) {
+                try {
+                  engineProcess?.kill();
+                } catch {
+                  // ignore cleanup errors
+                }
+                failStartup(err instanceof Error ? err : new Error(String(err)));
+              }
+            })();
+          }
+          newlineIdx = stdoutBuf.indexOf("\n");
+        }
+      });
+
+      engineProcess.on("error", (err) => {
+        clearTimeout(readyTimeout);
+        console.error("Failed to spawn engine process:", err);
+        exitedEarly = true;
+        failStartup(err);
+      });
+
+      engineProcess.once("exit", (code) => {
+        clearTimeout(readyTimeout);
+        exitedEarly = true;
+        if (!settled && !isQuitting) {
+          failStartup(
+            new Error(`Python engine process exited prematurely with code ${code ?? "unknown"}`)
+          );
+        }
+      });
+    });
+  })();
+}
+
+function assertAuthorizedIpc(event: Electron.IpcMainInvokeEvent, channel: string): void {
+  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+  if (
+    !isAuthorizedIpcSender(event.sender, mainWindow, devServerUrl) ||
+    !event.senderFrame ||
+    event.senderFrame !== event.sender.mainFrame
+  ) {
+    throw new Error(`Unauthorized IPC sender for ${channel}.`);
+  }
+}
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 1024,
+    minHeight: 700,
+    show: true,
+    backgroundColor: "#0f172a",
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+    },
+    title: "Ragshell",
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+  mainWindow.webContents.on("will-navigate", (event, targetUrl) => {
+    if (!isAllowedNavigationUrl(targetUrl, devServerUrl)) {
+      event.preventDefault();
+    }
+  });
+
+  mainWindow.webContents.on("will-prevent-unload", (event) => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      event.preventDefault();
+      return;
+    }
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: "warning",
+      buttons: ["Close Without Saving", "Stay & Keep Editing"],
+      defaultId: 1,
+      cancelId: 1,
+      title: "Unsaved Workflow Changes",
+      message: "You have unsaved workflow changes.",
+      detail: "Closing now will discard unsaved canvas edits. Do you want to close anyway?",
+    });
+    if (shouldAllowUnloadOnPrevent(choice)) {
+      event.preventDefault();
+    }
+  });
+
+  mainWindow.once("ready-to-show", () => {
+    mainWindow?.show();
+    mainWindow?.focus();
+  });
+
+  mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL) => {
+    console.error(`Renderer failed to load (${errorCode}): ${errorDescription} [${validatedURL}]`);
+  });
+
+  mainWindow.webContents.on("render-process-gone", (_event, details) => {
+    console.error("Renderer process exited:", details.reason, details.exitCode);
+  });
+
+  if (devServerUrl) {
+    mainWindow.loadURL(devServerUrl);
+  } else {
+    mainWindow.loadURL("app://bundle/index.html");
+  }
+
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+  });
+}
+
+app.whenReady().then(() => {
+  if (!gotSingleInstanceLock) {
+    return;
+  }
+
+  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+    callback(false);
+  });
+
+  // Start engine in parallel; resolve index.html CSP once port is announced while HMAC/secrets finish concurrently
+  enginePortReadyPromise = new Promise<void>((res) => {
+    resolveEnginePortReady = res;
+  });
+  engineReadyPromise = startEngine();
+  engineReadyPromise.catch(() => {});
+
+  const distDir = path.resolve(__dirname, "../dist");
+  const indexHtmlPath = path.join(distDir, "index.html");
+  const assetsPrefix = `${path.join(distDir, "assets")}${path.sep}`;
+  const assetCache = new Map<string, { body: Buffer; contentType: string; isAsset: boolean }>();
+  const mimeTypeFor = (filePath: string): string => {
+    switch (path.extname(filePath).toLowerCase()) {
+      case ".html":
+        return "text/html; charset=utf-8";
+      case ".js":
+      case ".mjs":
+        return "application/javascript; charset=utf-8";
+      case ".css":
+        return "text/css; charset=utf-8";
+      case ".json":
+        return "application/json; charset=utf-8";
+      case ".svg":
+        return "image/svg+xml";
+      case ".png":
+        return "image/png";
+      case ".jpg":
+      case ".jpeg":
+        return "image/jpeg";
+      case ".ico":
+        return "image/x-icon";
+      case ".woff2":
+        return "font/woff2";
+      case ".woff":
+        return "font/woff";
+      default:
+        return "application/octet-stream";
+    }
+  };
+
+  protocol.handle("app", async (request) => {
+    const assetPath = resolveAppProtocolAssetPath(request.url, distDir);
+    if (!assetPath) {
+      return new Response("Not Found", { status: 404 });
+    }
+    if (assetPath === indexHtmlPath && enginePortReadyPromise) {
+      await enginePortReadyPromise.catch(() => {});
+    }
+    let cached = assetCache.get(assetPath);
+    if (!cached) {
+      try {
+        const body = await fs.promises.readFile(assetPath);
+        cached = {
+          body,
+          contentType: mimeTypeFor(assetPath),
+          isAsset: assetPath.startsWith(assetsPrefix),
+        };
+        assetCache.set(assetPath, cached);
+      } catch {
+        return new Response("Not Found", { status: 404 });
+      }
+    }
+    const headers = new Headers();
+    headers.set("Content-Type", cached.contentType);
+    headers.set(
+      "Content-Security-Policy",
+      buildContentSecurityPolicy(enginePort > 0 ? enginePort : null)
+    );
+    if (cached.isAsset) {
+      headers.set("Cache-Control", "public, max-age=31536000, immutable");
+    }
+    return new Response(new Uint8Array(cached.body), {
+      status: 200,
+      headers,
+    });
+  });
+
+  const waitForEngineReady = async (): Promise<void> => {
+    if (engineReadyPromise) {
+      await engineReadyPromise;
+    }
+  };
+
+  const resolveParentWindow = (sender: Parameters<typeof BrowserWindow.fromWebContents>[0]): BrowserWindow | null => {
+    const win = BrowserWindow.fromWebContents(sender) ?? mainWindow;
+    return win && !win.isDestroyed() ? win : null;
+  };
+
+  const authorizePathInEngine = async (targetPath: string, kind: "file" | "directory"): Promise<void> => {
+    await waitForEngineReady();
+    await sendEngineJson(
+      "POST",
+      "/internal/paths/authorize",
+      { path: targetPath, kind },
+      { "X-Ragshell-Main-Secret": mainSecret }
+    );
+  };
+
+  const submitWorkerApproveAttempt = async (
+    cleanId: string,
+    allowInstall: boolean,
+    expectedCommandHash: string
+  ) =>
+    sendEngineHttpJson(
+      "POST",
+      `/workers/${encodeURIComponent(cleanId)}/approve`,
+      { install_sdk: allowInstall, expected_command_hash: expectedCommandHash },
+      { "X-Ragshell-Main-Secret": mainSecret },
+      true
+    );
+
+  // Provide engine URL and token to renderer once engine startup finishes
+  ipcMain.handle("get-engine-config", async (event) => {
+    assertAuthorizedIpc(event, "get-engine-config");
+    await waitForEngineReady();
+    return {
+      apiUrl: engineUrl,
+      token: engineToken,
+    };
+  });
+
+  // Shared native OS path picker for directory and file ingestion workflows
+  ipcMain.handle("select-path", async (event, rawOptions) => {
+    assertAuthorizedIpc(event, "select-path");
+
+    const validation = validateSelectPathRequest(rawOptions);
+    if (!validation.ok) {
+      throw new Error(validation.error);
+    }
+
+    const parentWindow = resolveParentWindow(event.sender);
+    if (!parentWindow) {
+      throw new Error("No active application window for native dialog.");
+    }
+
+    const dialogOptions = buildOpenDialogOptions(
+      validation.value,
+      getProjectRoot(),
+      process.platform
+    );
+    const result = await dialog.showOpenDialog(parentWindow, dialogOptions);
+    if (result.canceled || result.filePaths.length === 0) {
+      return null;
+    }
+    const selectedPath = result.filePaths[0];
+    await authorizePathInEngine(
+      selectedPath,
+      validation.value.mode === "file" ? "file" : "directory"
+    );
+    return selectedPath;
+  });
+
+  ipcMain.handle("authorize-typed-path", async (event, rawPayload: unknown) => {
+    assertAuthorizedIpc(event, "authorize-typed-path");
+    if (!rawPayload || typeof rawPayload !== "object") {
+      throw new Error("Invalid authorize-typed-path payload.");
+    }
+    const { targetPath, mode } = rawPayload as { targetPath?: unknown; mode?: unknown };
+    const cleanPath = typeof targetPath === "string" ? targetPath.trim() : "";
+    const kind = mode === "file" ? "file" : "directory";
+    if (!cleanPath) {
+      throw new Error("Path cannot be empty.");
+    }
+    const resolvedPreview = path.isAbsolute(cleanPath)
+      ? path.resolve(cleanPath)
+      : path.resolve(getProjectRoot(), cleanPath);
+
+    const parentWindow = resolveParentWindow(event.sender);
+    if (!parentWindow) {
+      return { approved: false };
+    }
+    const choice = await dialog.showMessageBox(parentWindow, {
+      type: "question",
+      buttons: ["Authorize Path", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      title: "Authorize Typed Filesystem Path",
+      message: `Allow Ragshell loaders to access this local ${kind}?`,
+      detail: `Path: ${resolvedPreview}`,
+    });
+    if (choice.response !== 0) {
+      return { approved: false };
+    }
+    await authorizePathInEngine(resolvedPreview, kind);
+    return { approved: true, pathCanon: resolvedPreview };
+  });
+
+  // Encrypted OS keychain secrets management (safeStorage -> engine RAM)
+  ipcMain.handle("is-keychain-available", async (event) => {
+    assertAuthorizedIpc(event, "is-keychain-available");
+    return {
+      ...(await getSecretStore().getStorageBackendStatusAsync()),
+      corruptedError: secretStoreError,
+    };
+  });
+
+  ipcMain.handle("save-secret", async (event, rawPayload: unknown) => {
+    assertAuthorizedIpc(event, "save-secret");
+    if (!rawPayload || typeof rawPayload !== "object") {
+      throw new Error("Invalid save-secret payload.");
+    }
+    const { secretRef, value } = rawPayload as { secretRef?: unknown; value?: unknown };
+    const cleanRef = validateSecretRef(secretRef);
+    if (typeof value !== "string" || value.trim().length === 0) {
+      throw new Error("API key cannot be empty.");
+    }
+    await getSecretStore().setSecretAsync(cleanRef, value.trim());
+    secretStoreError = null;
+    await waitForEngineReady();
+    await sendEngineJson(
+      "PUT",
+      `/secrets/${encodeURIComponent(cleanRef)}`,
+      { value: value.trim() }
+    );
+    return { ok: true };
+  });
+
+  ipcMain.handle("delete-secret", async (event, rawPayload: unknown) => {
+    assertAuthorizedIpc(event, "delete-secret");
+    if (!rawPayload || typeof rawPayload !== "object") {
+      throw new Error("Invalid delete-secret payload.");
+    }
+    const { secretRef } = rawPayload as { secretRef?: unknown };
+    const cleanRef = validateSecretRef(secretRef);
+    getSecretStore().deleteSecret(cleanRef);
+    await waitForEngineReady();
+    await sendEngineJson("DELETE", `/secrets/${encodeURIComponent(cleanRef)}`);
+    return { ok: true };
+  });
+
+  ipcMain.handle("confirm-workflow-trust", async (event, rawPayload: unknown) => {
+    assertAuthorizedIpc(event, "confirm-workflow-trust");
+    if (!rawPayload || typeof rawPayload !== "object") {
+      throw new Error("Invalid confirm-workflow-trust payload.");
+    }
+    const { workflowId, trustHash } = rawPayload as {
+      workflowId?: unknown;
+      trustHash?: unknown;
+    };
+    const cleanHash = typeof trustHash === "string" ? trustHash.trim().toLowerCase() : "";
+    if (!/^[a-f0-9]{64}$/.test(cleanHash)) {
+      throw new Error("Invalid trustHash supplied for confirmation.");
+    }
+
+    await waitForEngineReady();
+
+    // Fetch authoritative server-computed risks by trustHash (ignore any renderer-supplied risk text)
+    const previewRes = await sendEngineHttpJson(
+      "GET",
+      `/internal/trust-previews/${encodeURIComponent(cleanHash)}`,
+      undefined,
+      { "X-Ragshell-Main-Secret": mainSecret },
+      true
+    );
+    if (previewRes.statusCode !== 200 || !previewRes.data || typeof previewRes.data !== "object") {
+      throw new Error("Workflow trust preview was not issued by the engine; confirmation refused.");
+    }
+    const previewObj = previewRes.data as {
+      workflow_id?: unknown;
+      risks?: unknown;
+    };
+    const riskList = Array.isArray(previewObj.risks) ? previewObj.risks : [];
+    const lines = riskList.slice(0, 8).map((r) => {
+      const obj = (r && typeof r === "object" ? r : {}) as Record<string, unknown>;
+      return `• ${String(obj.node_id ?? "?")} (${String(obj.node_type ?? "?")}): ${String(
+        obj.reason ?? "privileged operation"
+      )}${obj.target ? ` -> ${String(obj.target)}` : ""}`;
+    });
+
+    const parentWindow = resolveParentWindow(event.sender);
+    if (!parentWindow) {
+      return { approved: false };
+    }
+
+    const choice = await dialog.showMessageBox(parentWindow, {
+      type: "warning",
+      buttons: ["Trust & Run", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      title: "Confirm Privileged Workflow Execution",
+      message: "This workflow includes privileged operations that can access local files, execute code, or contact custom endpoints.",
+      detail: [
+        lines.length > 0 ? lines.join("\n") : "• Privileged operations detected.",
+        riskList.length > 8 ? `...and ${riskList.length - 8} more item(s).` : "",
+        `Trust hash: ${cleanHash.slice(0, 16)}...`,
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+    });
+
+    if (choice.response !== 0) {
+      return { approved: false };
+    }
+
+    await sendEngineJson(
+      "POST",
+      "/internal/trust-hashes",
+      { trust_hash: cleanHash },
+      { "X-Ragshell-Main-Secret": mainSecret }
+    );
+
+    const effWfId =
+      typeof previewObj.workflow_id === "string" && previewObj.workflow_id.trim()
+        ? previewObj.workflow_id.trim()
+        : typeof workflowId === "string" && workflowId.trim()
+        ? workflowId.trim()
+        : "";
+    if (effWfId) {
+      try {
+        await sendEngineJson(
+          "POST",
+          `/internal/workflows/${encodeURIComponent(effWfId)}/trust`,
+          { expected_trust_hash: cleanHash },
+          { "X-Ragshell-Main-Secret": mainSecret }
+        );
+      } catch {
+        // Ignore if workflowId is ephemeral / unsaved on server
+      }
+    }
+
+    return { approved: true };
+  });
+
+  ipcMain.handle("approve-worker", async (event, rawPayload: unknown) => {
+    assertAuthorizedIpc(event, "approve-worker");
+    if (!rawPayload || typeof rawPayload !== "object") {
+      throw new Error("Invalid approve-worker payload.");
+    }
+    const { workerId, installSdk } = rawPayload as { workerId?: unknown; installSdk?: unknown };
+    const cleanId = typeof workerId === "string" ? workerId.trim() : "";
+    if (!cleanId) {
+      throw new Error("workerId is required.");
+    }
+    await waitForEngineReady();
+
+    const workersRes = await sendEngineHttpJson("GET", "/workers", undefined, {}, true);
+    const workersList = Array.isArray(workersRes.data)
+      ? (workersRes.data as Array<Record<string, unknown>>)
+      : [];
+    const targetWorker = workersList.find((w) => w.worker_id === cleanId);
+    if (!targetWorker) {
+      throw new Error(`Wrapped worker "${cleanId}" not found.`);
+    }
+
+    const parentWindow = resolveParentWindow(event.sender);
+    if (!parentWindow) {
+      throw new Error("No active application window for worker approval dialog.");
+    }
+
+    const cmdStr = Array.isArray(targetWorker.command)
+      ? (targetWorker.command as unknown[]).map(String).join(" ")
+      : "(custom command)";
+    const secretRefs = Array.isArray(targetWorker.secret_refs)
+      ? (targetWorker.secret_refs as unknown[]).map(String)
+      : [];
+    const envPass = Array.isArray(targetWorker.env_passthrough)
+      ? (targetWorker.env_passthrough as unknown[]).map(String)
+      : [];
+    const previewCommandHash = String(targetWorker.command_hash ?? "").trim().toLowerCase();
+    if (!previewCommandHash) {
+      throw new Error(`Wrapped worker "${cleanId}" lacks a verifiable command_hash.`);
+    }
+    const previewChoice = await dialog.showMessageBox(parentWindow, {
+      type: "warning",
+      buttons: ["Approve & Launch Worker", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      title: `Approve External Worker (${cleanId})`,
+      message: "Review the exact command and environment permissions before spawning external repo code.",
+      detail: [
+        `Command: ${cmdStr}`,
+        `Working Dir: ${String(targetWorker.cwd ?? targetWorker.repo_path ?? "(default)")}`,
+        `Secret Refs: ${secretRefs.length > 0 ? secretRefs.join(", ") : "(none)"}`,
+        `Env Passthrough: ${envPass.length > 0 ? envPass.join(", ") : "(none)"}`,
+        `Proxy Env: ${targetWorker.allow_proxy_env ? "Enabled" : "Disabled"}`,
+        `Command Hash: ${previewCommandHash.slice(0, 16)}...`,
+      ].join("\n"),
+    });
+    if (previewChoice.response !== 0) {
+      throw new Error("Worker approval canceled.");
+    }
+
+    let allowInstall = Boolean(installSdk);
+    let approveRes = await submitWorkerApproveAttempt(cleanId, allowInstall, previewCommandHash);
+
+    if (
+      approveRes.statusCode === 409 &&
+      approveRes.data &&
+      typeof approveRes.data === "object" &&
+      (approveRes.data as { code?: unknown }).code === "SDK_NOT_INSTALLED"
+    ) {
+      const consent = approveRes.data as {
+        python_executable?: string;
+        install_command?: string[];
+      };
+      const sdkChoice = await dialog.showMessageBox(parentWindow, {
+        type: "question",
+        buttons: ["Install Prebuilt SDK Wheel & Start", "Cancel"],
+        defaultId: 1,
+        cancelId: 1,
+        title: "Install Bundled Ragshell SDK",
+        message: `ragshell-sdk is not installed in ${consent.python_executable ?? "target venv"}.`,
+        detail: `Command: ${(consent.install_command || []).join(" ")}`,
+      });
+      if (sdkChoice.response !== 0) {
+        throw new Error("SDK wheel installation canceled.");
+      }
+      allowInstall = true;
+      approveRes = await submitWorkerApproveAttempt(cleanId, allowInstall, previewCommandHash);
+    }
+
+    if (approveRes.statusCode < 200 || approveRes.statusCode >= 300) {
+      throw new Error(`Engine POST /workers/${cleanId}/approve returned HTTP ${approveRes.statusCode}: ${approveRes.rawText}`);
+    }
+    return approveRes.data;
+  });
+
+  ipcMain.handle("scaffold-worker", async (event, rawPayload: unknown) => {
+    assertAuthorizedIpc(event, "scaffold-worker");
+    if (!rawPayload || typeof rawPayload !== "object") {
+      throw new Error("Invalid scaffold-worker payload.");
+    }
+    const { repo_path, filename, node_id } = rawPayload as {
+      repo_path?: unknown;
+      filename?: unknown;
+      node_id?: unknown;
+    };
+    const repoPathStr = typeof repo_path === "string" ? repo_path.trim() : "";
+    const fileStr = typeof filename === "string" && filename.trim() ? filename.trim() : "ragshell_node.py";
+    if (!repoPathStr) {
+      throw new Error("repo_path is required for scaffolding.");
+    }
+    const parentWindow = resolveParentWindow(event.sender);
+    if (!parentWindow) {
+      throw new Error("No active application window for scaffold confirmation.");
+    }
+    const choice = await dialog.showMessageBox(parentWindow, {
+      type: "question",
+      buttons: ["Create Entrypoint", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      title: "Scaffold Starter Worker File",
+      message: `Create starter adapter script "${fileStr}" inside target repository?`,
+      detail: `Target folder: ${repoPathStr}\n(Existing files will never be overwritten.)`,
+    });
+    if (choice.response !== 0) {
+      throw new Error("Scaffold canceled.");
+    }
+    await waitForEngineReady();
+    return await sendEngineJson(
+      "POST",
+      "/workers/scaffold",
+      {
+        repo_path: repoPathStr,
+        filename: fileStr,
+        node_id: typeof node_id === "string" ? node_id : undefined,
+        overwrite: false,
+      },
+      { "X-Ragshell-Main-Secret": mainSecret }
+    );
+  });
+
+  createWindow();
+
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on("window-all-closed", () => {
+  if (process.platform !== "darwin") {
+    app.quit();
+  }
+});
+
+app.on("will-quit", () => {
+  isQuitting = true;
+  engineHttpAgent.destroy();
+  if (engineProcess) {
+    console.log("Terminating Python engine process...");
+    const pid = engineProcess.pid;
+    if (process.platform === "win32" && pid) {
+      // Kill the full Windows process tree (whether shell-spawned or venv python) so wrapped workers never orphan.
+      spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        detached: true,
+      });
+    } else if (engineSpawnedWithShell && pid) {
+      engineProcess.kill("SIGTERM");
+    } else {
+      engineProcess.kill();
+    }
+    engineProcess = null;
+  }
+});

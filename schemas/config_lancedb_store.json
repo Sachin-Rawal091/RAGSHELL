@@ -1,0 +1,25 @@
+{
+  "properties": {
+    "uri": {
+      "default": ".ragshell/lancedb",
+      "description": "Local folder for LanceDB data",
+      "title": "Uri",
+      "type": "string"
+    },
+    "table_name": {
+      "default": "default_table",
+      "description": "Table name for vector storage",
+      "title": "Table Name",
+      "type": "string"
+    },
+    "top_k": {
+      "default": 4,
+      "maximum": 50,
+      "minimum": 1,
+      "title": "Top K",
+      "type": "integer"
+    }
+  },
+  "title": "LanceDBStoreConfig",
+  "type": "object"
+}

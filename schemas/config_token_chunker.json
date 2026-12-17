@@ -1,0 +1,48 @@
+{
+  "description": "Configuration for token-based chunker (`token-v2`).",
+  "properties": {
+    "chunk_size": {
+      "default": 250,
+      "description": "Target maximum chunk size in tokens",
+      "maximum": 4000,
+      "minimum": 20,
+      "title": "Chunk Size",
+      "type": "integer"
+    },
+    "chunk_overlap": {
+      "default": 25,
+      "description": "Token overlap between consecutive chunks",
+      "maximum": 1000,
+      "minimum": 0,
+      "title": "Chunk Overlap",
+      "type": "integer"
+    },
+    "tiktoken_encoding": {
+      "default": "cl100k_base",
+      "description": "tiktoken encoding used to measure chunk tokens (independent of the embedding model's tokenizer)",
+      "title": "Tiktoken Encoding",
+      "type": "string"
+    },
+    "overlap_mode": {
+      "default": "word_tail",
+      "description": "How overlap is taken when whole split pieces exceed chunk_overlap",
+      "enum": [
+        "piece",
+        "word_tail",
+        "char_tail"
+      ],
+      "title": "Overlap Mode",
+      "type": "string"
+    },
+    "min_chunk_size": {
+      "default": 25,
+      "description": "Minimum non-overlapping core token count before merging a trailing tail chunk (0 disables; defaults to min(25, chunk_size - 1) when omitted in legacy configs)",
+      "maximum": 1000,
+      "minimum": 0,
+      "title": "Min Chunk Size",
+      "type": "integer"
+    }
+  },
+  "title": "TokenChunkerConfig",
+  "type": "object"
+}

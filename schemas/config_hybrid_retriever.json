@@ -1,0 +1,35 @@
+{
+  "properties": {
+    "top_k": {
+      "default": 4,
+      "maximum": 50,
+      "minimum": 1,
+      "title": "Top K",
+      "type": "integer"
+    },
+    "rrf_k": {
+      "default": 60,
+      "description": "RRF smoothing constant",
+      "maximum": 200,
+      "minimum": 1,
+      "title": "Rrf K",
+      "type": "integer"
+    },
+    "dense_weight": {
+      "default": 0.5,
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Dense Weight",
+      "type": "number"
+    },
+    "sparse_weight": {
+      "default": 0.5,
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Sparse Weight",
+      "type": "number"
+    }
+  },
+  "title": "HybridRetrieverConfig",
+  "type": "object"
+}

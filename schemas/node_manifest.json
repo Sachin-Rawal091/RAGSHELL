@@ -1,0 +1,125 @@
+{
+  "$defs": {
+    "NodeCategory": {
+      "enum": [
+        "loader",
+        "chunker",
+        "embedder",
+        "store",
+        "retriever",
+        "llm",
+        "prompt",
+        "io",
+        "wrapper"
+      ],
+      "title": "NodeCategory",
+      "type": "string"
+    },
+    "PortDef": {
+      "description": "One named, typed port on a node.",
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "type": {
+          "$ref": "#/$defs/PortType"
+        },
+        "required": {
+          "default": true,
+          "title": "Required",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "type"
+      ],
+      "title": "PortDef",
+      "type": "object"
+    },
+    "PortType": {
+      "description": "Every allowed port type on the canvas.",
+      "enum": [
+        "Query",
+        "Documents",
+        "Chunks",
+        "Embeddings",
+        "Context",
+        "Messages",
+        "Answer",
+        "Image",
+        "Audio",
+        "Video",
+        "Frames",
+        "Transcript"
+      ],
+      "title": "PortType",
+      "type": "string"
+    }
+  },
+  "description": "The static declaration of a node type.\n\n``config_schema`` is the JSON Schema exported from the node's\nPydantic config model.  The UI renders dynamic forms from it.",
+  "properties": {
+    "id": {
+      "description": "Unique node type id",
+      "title": "Id",
+      "type": "string"
+    },
+    "category": {
+      "$ref": "#/$defs/NodeCategory"
+    },
+    "inputs": {
+      "items": {
+        "$ref": "#/$defs/PortDef"
+      },
+      "title": "Inputs",
+      "type": "array"
+    },
+    "outputs": {
+      "items": {
+        "$ref": "#/$defs/PortDef"
+      },
+      "title": "Outputs",
+      "type": "array"
+    },
+    "config_schema": {
+      "additionalProperties": true,
+      "description": "JSON Schema from the node's Pydantic config model",
+      "title": "Config Schema",
+      "type": "object"
+    },
+    "capabilities": {
+      "description": "Tags: streaming, json-mode, tool-calling, vision, etc.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Capabilities",
+      "type": "array"
+    },
+    "cacheable": {
+      "default": true,
+      "description": "Whether node outputs may be cached across runs cleanly",
+      "title": "Cacheable",
+      "type": "boolean"
+    },
+    "code_hash": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional source/code version hash included in cache keys for external nodes",
+      "title": "Code Hash"
+    }
+  },
+  "required": [
+    "id",
+    "category"
+  ],
+  "title": "NodeManifest",
+  "type": "object"
+}

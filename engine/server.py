@@ -1,0 +1,2339 @@
+"""FastAPI Engine Server — API endpoints, WebSocket event streaming, and token security.
+
+Hard rule 9: The engine binds to 127.0.0.1 on a random port and requires
+the per-launch token from Electron main.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import os
+import secrets
+import sys
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from fastapi import (
+    Body,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Request,
+    Security,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
+from fastapi.responses import JSONResponse, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
+
+from engine.env_loader import get_loaded_env_file, load_project_env
+from engine.events import RunEvent
+from engine.executor import Executor
+from engine.graph import GraphDefinition, compute_downstream_nodes
+from engine.logging_config import register_runtime_secret_provider
+from engine.manifest import NodeManifest
+from engine.paths import (
+    DEFAULT_LANCEDB_SENTINEL,
+    migrate_legacy_data_if_needed,
+    resolve_runtime_paths,
+)
+from engine.providers import (
+    BUILTIN_PROFILE_DEFAULTS,
+    PROVIDER_SPECS,
+    _collect_litellm_catalog_models,
+    _get_stored_or_builtin_profile,
+    _validate_provider_api_base,
+    default_secret_ref,
+    get_env_api_key,
+    get_provider_catalog,
+    list_effective_profiles,
+    probe_provider_models,
+)
+from engine.registry import NodeRegistry
+from engine.sdk_installer import (
+    compute_worker_command_hash,
+    detect_repo_python,
+    format_sdk_install_command,
+    install_bundled_sdk,
+    probe_sdk_on_disk,
+    scaffold_worker_file,
+)
+from engine.security import (
+    TRUSTED,
+    UNTRUSTED,
+    assert_directory_confined,
+    collect_authorized_roots,
+    compute_workflow_trust_hash,
+    find_graph_security_risks,
+    is_path_within_roots,
+    normalize_origin,
+    reject_reparse_or_symlink,
+    validate_resource_id,
+)
+from engine.store import RunStore
+from engine.templates import ALL_TEMPLATES
+from engine.worker import WorkerManager
+from engine.wrapper import BoundedNodeCache
+from nodes import register_stub_nodes
+
+logger = logging.getLogger(__name__)
+
+
+class WorkflowPayload(BaseModel):
+    name: str
+    graph: dict[str, Any]
+    mode: str = "query"
+    imported: bool = False
+
+
+class WorkflowRenamePayload(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+
+
+class TrustHashPayload(BaseModel):
+    trust_hash: str
+
+
+class TrustWorkflowConfirmPayload(BaseModel):
+    expected_trust_hash: str | None = None
+
+
+class PathAuthorizePayload(BaseModel):
+    path: str
+    kind: str = "directory"
+
+
+class RunRequest(BaseModel):
+    graph: GraphDefinition
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    workflow_id: str | None = None
+    run_id: str | None = None
+    wait: bool = True
+    from_node_id: str | None = None
+    bypass_cache: bool = False
+
+
+def compute_run_request_fingerprint(payload: RunRequest) -> str:
+    """Compute canonical SHA-256 fingerprint for idempotent POST /runs validation."""
+    graph_data = payload.graph.model_dump(mode="json")
+    nodes = sorted(
+        graph_data.get("nodes", []),
+        key=lambda n: str(n.get("id", "")),
+    )
+    edges = sorted(
+        graph_data.get("edges", []),
+        key=lambda e: (
+            str(e.get("source_node", "")),
+            str(e.get("source_port", "")),
+            str(e.get("target_node", "")),
+            str(e.get("target_port", "")),
+        ),
+    )
+    canonical = {
+        "graph": {
+            "id": graph_data.get("id"),
+            "name": graph_data.get("name"),
+            "nodes": nodes,
+            "edges": edges,
+        },
+        "inputs": payload.inputs,
+        "workflow_id": payload.workflow_id,
+        "from_node_id": payload.from_node_id,
+        "bypass_cache": bool(payload.bypass_cache),
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+_UNCACHEABLE_NODE_TYPES = frozenset({"folder_loader", "file_loader", "lancedb_store"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+
+
+def _extract_host_without_port(host_header: str | None) -> str:
+    """Extract normalized hostname from an HTTP Host header, rejecting malformed suffixes."""
+    raw = (host_header or "").strip().lower()
+    if not raw or any(ch.isspace() for ch in raw) or "@" in raw or "/" in raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return ""
+        rest = raw[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return ""
+        return raw[: end + 1]
+    if ":" in raw:
+        host, port_part = raw.rsplit(":", 1)
+        if not port_part.isdigit():
+            return ""
+        return host
+    return raw
+
+
+def _is_loopback_origin(origin_header: str | None) -> bool:
+    """Validate optional Origin header on WebSockets to block cross-site/rebinding calls."""
+    if not origin_header:
+        return True
+    low = origin_header.strip().lower()
+    if low == "null" or low.startswith("file://"):
+        return False
+    if low == "app://bundle" or low.startswith("app://bundle/"):
+        return True
+    try:
+        parsed = urlsplit(low)
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    hostname = (parsed.hostname or "").lower()
+    return hostname in ("127.0.0.1", "localhost", "::1")
+
+
+class ProviderProfilePayload(BaseModel):
+    provider: str
+    base_url: str | None = None
+    secret_ref: str | None = None
+
+
+class ProviderTestRequest(BaseModel):
+    provider: str
+    base_url: str | None = None
+    profile_id: str | None = None
+    api_key: str | None = None
+
+
+class SecretPayload(BaseModel):
+    value: str
+
+
+class SecretBatchPayload(BaseModel):
+    secrets: dict[str, str] = Field(default_factory=dict)
+
+
+class VariantPayload(BaseModel):
+    name: str
+    overrides: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+class CompareRequest(BaseModel):
+    graph: GraphDefinition
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    workflow_id: str | None = None
+    variant_a_id: str | None = None
+    variant_a_name: str = "Variant A"
+    variant_a_overrides: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    variant_b_id: str | None = None
+    variant_b_name: str = "Variant B"
+    variant_b_overrides: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    compare_group_id: str | None = None
+    run_a_id: str | None = None
+    run_b_id: str | None = None
+    bypass_cache: bool = False
+    execution_order: str = "ab"
+    wait: bool = False
+
+
+class WorkerScaffoldRequest(BaseModel):
+    repo_path: str
+    filename: str = "ragshell_node.py"
+    node_id: str | None = None
+    overwrite: bool = False
+
+
+class WorkerRegisterRequest(BaseModel):
+    repo_path: str
+    worker_id: str | None = None
+    name: str | None = None
+    entrypoint: str | None = None
+    command: list[str] | None = None
+    python_path: str | None = None
+    cwd: str | None = None
+    secret_refs: list[str] = Field(default_factory=list)
+    env_passthrough: list[str] = Field(default_factory=list)
+    allow_proxy_env: bool = False
+    install_sdk: bool = False
+    cacheable: bool | None = None
+    startup_timeout: float = 15.0
+
+
+class WorkerApprovePayload(BaseModel):
+    install_sdk: bool = False
+    startup_timeout: float = 15.0
+    expected_command_hash: str | None = None
+
+
+class BootVerifyPayload(BaseModel):
+    client_challenge: str
+    client_hmac: str
+
+
+class WsTicketRequest(BaseModel):
+    run_id: str
+
+
+class RunPurgeRequest(BaseModel):
+    dry_run: bool = True
+    older_than_days: float | None = None
+    keep_latest: int | None = None
+    status: str | None = None
+
+
+def create_app(
+    store: RunStore | None = None,
+    registry: NodeRegistry | None = None,
+    auth_token: str | None = None,
+    default_lancedb_uri: str | None = None,
+    allow_test_hosts: bool | None = None,
+    allowed_hosts: set[str] | list[str] | None = None,
+    main_secret: str | None = None,
+    boot_nonce: str | None = None,
+    require_boot_nonce: bool = False,
+    docs_enabled: bool | None = None,
+) -> FastAPI:
+    """Create and configure the FastAPI engine application."""
+    runtime_paths = resolve_runtime_paths()
+    if store is None:
+        if not os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get(
+            "RAGSHELL_SKIP_LEGACY_MIGRATION"
+        ):
+            migrate_legacy_data_if_needed(
+                target_db_path=runtime_paths.db_path,
+                target_lancedb_uri=runtime_paths.lancedb_uri,
+            )
+        if str(runtime_paths.db_path) != ":memory:":
+            runtime_paths.db_path.parent.mkdir(parents=True, exist_ok=True)
+        resolved_lancedb_uri = default_lancedb_uri or str(runtime_paths.lancedb_uri)
+        store = RunStore(runtime_paths.db_path, default_lancedb_uri=resolved_lancedb_uri)
+    else:
+        env_lance = (os.environ.get("RAGSHELL_LANCEDB_URI") or "").strip()
+        if default_lancedb_uri is not None:
+            resolved_lancedb_uri = default_lancedb_uri
+        elif env_lance:
+            resolved_lancedb_uri = env_lance
+        elif (os.environ.get("RAGSHELL_DATA_DIR") or "").strip():
+            resolved_lancedb_uri = str(runtime_paths.lancedb_uri)
+        else:
+            resolved_lancedb_uri = DEFAULT_LANCEDB_SENTINEL
+
+    if registry is None:
+        registry = NodeRegistry()
+        register_stub_nodes(registry)
+
+    # Resolve security token
+    token = auth_token or os.environ.get("RAGSHELL_AUTH_TOKEN")
+    if not token:
+        token = secrets.token_urlsafe(32)
+
+    @asynccontextmanager
+    async def _lifespan(app_instance: FastAPI):
+        try:
+            yield
+        finally:
+            app_instance.state.worker_manager.stop_all()
+            unregister = getattr(app_instance.state, "unregister_log_secret_provider", None)
+            if callable(unregister):
+                unregister()
+
+    effective_boot_nonce = (
+        boot_nonce
+        if boot_nonce is not None
+        else (os.environ.get("RAGSHELL_BOOT_NONCE") or "").strip()
+    ) or None
+    if require_boot_nonce and not effective_boot_nonce:
+        raise ValueError("require_boot_nonce=True requires a non-empty boot_nonce.")
+
+    enable_docs = (
+        docs_enabled
+        if docs_enabled is not None
+        else (os.environ.get("RAGSHELL_ENABLE_DOCS") == "1")
+    )
+    app = FastAPI(
+        title="Ragshell Engine",
+        version="0.1.0",
+        lifespan=_lifespan,
+        docs_url="/docs" if enable_docs else None,
+        redoc_url="/redoc" if enable_docs else None,
+        openapi_url="/openapi.json" if enable_docs else None,
+    )
+    security = HTTPBearer(auto_error=False)
+    resolved_hosts = set(allowed_hosts) if allowed_hosts is not None else set(_LOOPBACK_HOSTS)
+    enable_test_hosts = (
+        allow_test_hosts
+        if allow_test_hosts is not None
+        else bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    )
+    if enable_test_hosts and allowed_hosts is None:
+        resolved_hosts.add("testserver")
+    allowed_hosts = resolved_hosts
+
+    @app.middleware("http")
+    async def enforce_loopback_host(request: Request, call_next: Any) -> Any:
+        raw_host = request.headers.get("host")
+        host = _extract_host_without_port(raw_host)
+        if raw_host is not None and host not in allowed_hosts:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": f"Disallowed Host header: {raw_host!r}"},
+            )
+        if raw_host is None:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": "Missing Host header"},
+            )
+
+        origin = request.headers.get("origin")
+        if origin is not None:
+            if not _is_loopback_origin(origin):
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={"detail": f"Disallowed Origin header: {origin!r}"},
+                )
+            if request.method == "OPTIONS":
+                return Response(
+                    status_code=status.HTTP_204_NO_CONTENT,
+                    headers={
+                        "Access-Control-Allow-Origin": origin,
+                        "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+                        "Access-Control-Allow-Headers": "Authorization, Content-Type",
+                        "Access-Control-Max-Age": "600",
+                        "Vary": "Origin",
+                    },
+                )
+
+        response = await call_next(request)
+        if origin is not None:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Vary"] = "Origin"
+        return response
+
+    async def verify_token(
+        credentials: HTTPAuthorizationCredentials | None = Security(security),
+    ) -> str:
+        if not credentials or credentials.scheme.lower() != "bearer":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing or invalid authentication scheme",
+            )
+        if not secrets.compare_digest(credentials.credentials, token):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid per-launch authentication token",
+            )
+        return credentials.credentials
+
+    async def verify_main_secret(request: Request) -> None:
+        presented = request.headers.get("x-ragshell-main-secret") or ""
+        if not presented or not secrets.compare_digest(presented, app.state.main_secret):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Privileged confirmation requires Electron Main secret.",
+            )
+
+    def _validate_id_or_400(raw_id: str, *, label: str) -> str:
+        try:
+            return validate_resource_id(raw_id, label=label)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    def _assert_authorized_dir_or_4xx(raw_path: str) -> tuple[Path, list[Path]]:
+        roots = collect_authorized_roots(app.state.store, include_workspace_data=False)
+        try:
+            return assert_directory_confined(raw_path, authorized_roots=roots), roots
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    def _get_event_stream_lock(run_id: str) -> threading.Lock:
+        with app.state.event_locks_guard:
+            lock = app.state.event_locks.get(run_id)
+            if lock is None:
+                lock = threading.Lock()
+                app.state.event_locks[run_id] = lock
+            return lock
+
+    def _active_protected_run_ids() -> set[str]:
+        protected = {rid for rid, t in app.state.active_tasks.items() if not t.done()}
+        for cg_id, meta in app.state.compare_groups.items():
+            cg_task = app.state.compare_tasks.get(cg_id)
+            if (cg_task is not None and not cg_task.done()) or meta.get("status") == "running":
+                for rid in (meta.get("run_a_id"), meta.get("run_b_id")):
+                    if rid:
+                        protected.add(str(rid))
+        for rid, queues in app.state.active_event_queues.items():
+            if queues:
+                protected.add(rid)
+        return protected
+
+    def _cleanup_run_stream_state(run_id: str) -> None:
+        app.state.event_history.pop(run_id, None)
+        app.state.event_seq.pop(run_id, None)
+        app.state.event_oldest_seq.pop(run_id, None)
+        app.state.run_fingerprints.pop(run_id, None)
+        with app.state.event_locks_guard:
+            if not app.state.active_event_queues.get(run_id):
+                app.state.event_locks.pop(run_id, None)
+
+    def _init_event_history(*run_ids: str) -> None:
+        protected = set(run_ids) | _active_protected_run_ids()
+        for rid in run_ids:
+            with _get_event_stream_lock(rid):
+                app.state.event_history[rid] = []
+                app.state.event_seq[rid] = 0
+                app.state.event_oldest_seq[rid] = 1
+        if len(app.state.event_history) > 50:
+            for oldest_key in list(app.state.event_history.keys()):
+                if len(app.state.event_history) <= 50:
+                    break
+                if oldest_key in protected:
+                    continue
+                _cleanup_run_stream_state(oldest_key)
+
+    def _remember_trusted_hash(digest: str) -> None:
+        if len(app.state.trusted_inline_hashes) >= 256:
+            app.state.trusted_inline_hashes.clear()
+        app.state.trusted_inline_hashes.add(digest)
+
+    def _current_worker_maps() -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+        workers = app.state.store.list_wrapped_workers()
+        by_id = {str(w["id"]): w for w in workers}
+        hashes = {str(w["id"]): str(w.get("command_hash") or "") for w in workers}
+        return by_id, hashes
+
+    def _check_graph_trust_or_403(
+        graph_obj: Any, *, workflow_id: str | None = None
+    ) -> JSONResponse | None:
+        worker_recs, worker_hashes = _current_worker_maps()
+        graph_hash = compute_workflow_trust_hash(graph_obj, worker_command_hashes=worker_hashes)
+
+        saved_untrusted = False
+        is_trusted = graph_hash in app.state.trusted_inline_hashes
+        if not is_trusted and workflow_id:
+            wf = app.state.store.get_workflow_trust_meta(workflow_id)
+            if wf and wf.get("trust_level") == TRUSTED and wf.get("trust_hash") == graph_hash:
+                is_trusted = True
+            elif wf and wf.get("trust_level") != TRUSTED:
+                saved_untrusted = True
+
+        if is_trusted:
+            return None
+
+        risks = find_graph_security_risks(
+            graph_obj,
+            builtin_node_ids=app.state.builtin_node_ids,
+            worker_records=worker_recs,
+            store=app.state.store,
+            default_lancedb_uri=app.state.default_lancedb_uri,
+            saved_untrusted=saved_untrusted,
+        )
+        if not risks:
+            return None
+
+        app.state.pending_trust_previews[graph_hash] = {
+            "trust_hash": graph_hash,
+            "workflow_id": workflow_id,
+            "risks": risks,
+        }
+        app.state.pending_trust_previews.move_to_end(graph_hash)
+        while len(app.state.pending_trust_previews) > 100:
+            app.state.pending_trust_previews.popitem(last=False)
+
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={
+                "code": "WORKFLOW_UNTRUSTED",
+                "detail": (
+                    "This workflow contains privileged operations and requires explicit trust "
+                    "confirmation before execution."
+                ),
+                "workflow_id": workflow_id,
+                "trust_hash": graph_hash,
+                "risks": risks,
+            },
+        )
+
+    # Load .env before initializing app state so env vars are available immediately
+    load_project_env()
+
+    # Store state on app
+    recovered_count = store.recover_stale_runs()
+    if recovered_count:
+        logger.warning(
+            "Recovered %d stale running/pending run(s) -> interrupted.", recovered_count
+        )
+    store.apply_retention_policy()
+    app.state.store = store
+    app.state.registry = registry
+    app.state.builtin_node_ids = frozenset(m.id for m in registry.all_manifests())
+    app.state.token = token
+    app.state.boot_nonce = effective_boot_nonce
+    app.state.main_secret = (
+        main_secret
+        or (os.environ.get("RAGSHELL_MAIN_SECRET") or "").strip()
+        or secrets.token_hex(32)
+    )
+    app.state.trusted_inline_hashes: set[str] = set()
+    app.state.pending_trust_previews: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    app.state.ws_tickets: OrderedDict[str, tuple[str, float]] = OrderedDict()
+    app.state.worker_manager = WorkerManager()
+    app.state.default_lancedb_uri = resolved_lancedb_uri
+    app.state.runtime_secrets: dict[str, str] = {}
+    app.state.unregister_log_secret_provider = register_runtime_secret_provider(
+        app.state.runtime_secrets.values
+    )
+    app.state.node_cache: BoundedNodeCache = BoundedNodeCache()
+    app.state.node_cache_timings: dict[str, float] = {}
+    app.state.allowed_hosts = allowed_hosts
+    app.state.active_event_queues: dict[
+        str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RunEvent]]]
+    ] = {}
+    app.state.event_history: dict[str, list[RunEvent]] = {}
+    app.state.event_locks: dict[str, threading.Lock] = {}
+    app.state.event_locks_guard = threading.Lock()
+    app.state.event_seq: dict[str, int] = {}
+    app.state.event_oldest_seq: dict[str, int] = {}
+    app.state.run_create_lock = asyncio.Lock()
+    app.state.run_fingerprints: OrderedDict[str, str] = OrderedDict()
+    app.state.active_tasks: dict[str, asyncio.Task[Any]] = {}
+    app.state.compare_tasks: dict[str, asyncio.Task[Any]] = {}
+    app.state.compare_groups: dict[str, dict[str, Any]] = {}
+    app.state.cancelled_compares: set[str] = set()
+
+    def _resolve_worker_secret_env(secret_refs: list[str]) -> dict[str, str]:
+        resolved: dict[str, str] = {}
+        for ref in secret_refs:
+            raw_ref = str(ref).strip()
+            if not raw_ref:
+                continue
+            if ":" in raw_ref and not raw_ref.startswith(("provider:", "provider_key:")):
+                env_name, secret_key = raw_ref.split(":", 1)
+                env_name = env_name.strip()
+                secret_key = secret_key.strip()
+            else:
+                secret_key = raw_ref
+                env_name = raw_ref.split(":")[-1].strip().upper()
+                if raw_ref.isidentifier():
+                    env_name = raw_ref
+            val = app.state.runtime_secrets.get(secret_key) or os.environ.get(secret_key)
+            if val:
+                resolved[env_name] = val
+                if raw_ref.isidentifier():
+                    resolved[raw_ref] = val
+        return resolved
+
+    def _make_wrapped_worker_run_fn(target_worker_id: str):
+        async def _run_wrapped(
+            inputs: dict[str, Any], config: dict[str, Any], ctx: Any
+        ) -> dict[str, Any]:
+            rec = app.state.store.get_wrapped_worker(target_worker_id)
+            if not rec:
+                raise RuntimeError(f"Wrapped worker '{target_worker_id}' is not registered")
+
+            live_hash = compute_worker_command_hash(
+                rec["command"],
+                rec.get("cwd"),
+                rec.get("secret_refs") or [],
+                env_passthrough=rec.get("env_passthrough") or [],
+                allow_proxy_env=bool(rec.get("allow_proxy_env", False)),
+            )
+            approved_hash = rec.get("approved_hash")
+            if not approved_hash or live_hash != approved_hash:
+                raise PermissionError(
+                    f"Wrapped worker '{target_worker_id}' command requires approval before "
+                    f"execution: {rec['command']}"
+                )
+
+            wm: WorkerManager = app.state.worker_manager
+            existing = wm.get_worker(target_worker_id)
+            if existing is None or existing.process.poll() is not None:
+                extra_env = _resolve_worker_secret_env(rec.get("secret_refs") or [])
+                inst = await wm.start_worker(
+                    target_worker_id,
+                    rec["command"],
+                    cwd=rec.get("cwd"),
+                    extra_env=extra_env,
+                    env_passthrough=rec.get("env_passthrough") or [],
+                    allow_proxy_env=bool(rec.get("allow_proxy_env", False)),
+                )
+                if inst.manifest is not None:
+                    updated_manifest = inst.manifest.model_copy(
+                        update={
+                            "id": target_worker_id,
+                            "cacheable": bool(rec.get("cacheable", False)),
+                        }
+                    )
+                    updated_manifest_dict = updated_manifest.model_dump(mode="json")
+                    if updated_manifest_dict != rec.get("manifest"):
+                        app.state.store.save_wrapped_worker(
+                            worker_id=target_worker_id,
+                            name=rec["name"],
+                            repo_path=rec["repo_path"],
+                            command=rec["command"],
+                            cwd=rec.get("cwd"),
+                            secret_refs=rec.get("secret_refs") or [],
+                            env_passthrough=rec.get("env_passthrough") or [],
+                            allow_proxy_env=bool(rec.get("allow_proxy_env", False)),
+                            manifest=updated_manifest_dict,
+                            command_hash=rec["command_hash"],
+                            approved_hash=rec.get("approved_hash"),
+                            cacheable=bool(rec.get("cacheable", False)),
+                        )
+                    app.state.registry.register(
+                        updated_manifest,
+                        _make_wrapped_worker_run_fn(target_worker_id),
+                        overwrite=True,
+                    )
+
+            return await wm.call_worker(
+                target_worker_id,
+                inputs=inputs,
+                config=config,
+                run_id=ctx.run_id,
+                node_id=ctx.node_id,
+                emit=ctx.emit,
+            )
+
+        return _run_wrapped
+
+    # Load ONLY previously approved persisted wrapped workers cleanly at boot (P4-D5 + H-05)
+    for persisted_worker in app.state.store.list_wrapped_workers():
+        wid = persisted_worker["id"]
+        if wid in app.state.builtin_node_ids:
+            continue
+        approved_hash = persisted_worker.get("approved_hash")
+        cmd_hash = persisted_worker.get("command_hash")
+        manifest_raw = persisted_worker.get("manifest")
+        if not approved_hash or not cmd_hash or approved_hash != cmd_hash or not manifest_raw:
+            continue
+        try:
+            mf_dict = dict(manifest_raw)
+            mf_dict["cacheable"] = bool(persisted_worker.get("cacheable", False))
+            mf = NodeManifest(**mf_dict)
+            app.state.registry.register(mf, _make_wrapped_worker_run_fn(wid), overwrite=True)
+        except Exception:
+            pass
+
+    # --- Endpoints -----------------------------------------------------------
+
+    @app.post("/boot/verify")
+    async def verify_boot_challenge(payload: BootVerifyPayload) -> dict[str, str]:
+        nonce = app.state.boot_nonce
+        if not nonce:
+            raise HTTPException(status_code=404, detail="Boot challenge is not enabled.")
+        clean_chal = (payload.client_challenge or "").strip()
+        if not clean_chal or len(clean_chal) > 256:
+            raise HTTPException(status_code=400, detail="Invalid client_challenge")
+        expected_client = hmac.new(
+            nonce.encode("utf-8"),
+            f"client:{clean_chal}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest((payload.client_hmac or "").strip().lower(), expected_client):
+            raise HTTPException(status_code=403, detail="Invalid boot nonce proof")
+        server_proof = hmac.new(
+            nonce.encode("utf-8"),
+            f"server:{clean_chal}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        return {"status": "verified", "server_proof": server_proof}
+
+    @app.post("/ws-ticket", dependencies=[Depends(verify_token)])
+    async def issue_ws_ticket(payload: WsTicketRequest) -> dict[str, Any]:
+        clean_run_id = _validate_id_or_400(payload.run_id, label="run_id")
+
+        now = time.monotonic()
+        tickets: OrderedDict[str, tuple[str, float]] = app.state.ws_tickets
+        for k in [tk for tk, (_rid, exp) in tickets.items() if exp <= now]:
+            tickets.pop(k, None)
+        while len(tickets) >= 128:
+            tickets.popitem(last=False)
+
+        ticket = secrets.token_urlsafe(32)
+        tickets[ticket] = (clean_run_id, now + 30.0)
+        return {"ticket": ticket, "run_id": clean_run_id, "expires_in": 30}
+
+    @app.get("/health", dependencies=[Depends(verify_token)])
+    async def get_health() -> dict[str, str]:
+        return {"status": "ok", "version": "0.1.0"}
+
+    @app.get("/nodes", response_model=list[NodeManifest], dependencies=[Depends(verify_token)])
+    async def list_nodes() -> list[NodeManifest]:
+        return app.state.registry.all_manifests()
+
+    # -- Indices & Fingerprints (D10, Hard Rule 7) -----------------------------
+
+    def _hydrate_all_indices_sync(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        from nodes.vector_store import list_tables_for_uri
+
+        tables_by_uri: dict[str, set[str] | None] = {}
+        hydrated_list: list[dict[str, Any]] = []
+        for rec in records:
+            hydrated = dict(rec)
+            target_uri = str(hydrated.get("uri") or app.state.default_lancedb_uri or "")
+            if not target_uri:
+                hydrated["status"] = "missing"
+                hydrated_list.append(hydrated)
+                continue
+            if target_uri not in tables_by_uri:
+                if not Path(target_uri).is_dir():
+                    tables_by_uri[target_uri] = None
+                else:
+                    try:
+                        tables_by_uri[target_uri] = list_tables_for_uri(target_uri)
+                    except Exception:
+                        tables_by_uri[target_uri] = None
+            table_names = tables_by_uri[target_uri]
+            if table_names is None or str(hydrated["collection_name"]) not in table_names:
+                hydrated["status"] = "missing"
+            hydrated_list.append(hydrated)
+        return hydrated_list
+
+    def _hydrate_index_status(rec: dict[str, Any]) -> dict[str, Any]:
+        return _hydrate_all_indices_sync([rec])[0]
+
+    @app.get("/indices", dependencies=[Depends(verify_token)])
+    async def list_indices() -> list[dict[str, Any]]:
+        records = await asyncio.to_thread(app.state.store.list_index_records)
+        return await asyncio.to_thread(_hydrate_all_indices_sync, records)
+
+    @app.get("/indices/{collection_name}", dependencies=[Depends(verify_token)])
+    async def get_index(collection_name: str) -> dict[str, Any]:
+        clean_name = _validate_id_or_400(collection_name, label="collection_name")
+        rec = app.state.store.get_index_record(clean_name)
+        if not rec:
+            raise HTTPException(status_code=404, detail="Index not found")
+        return await asyncio.to_thread(_hydrate_index_status, rec)
+
+    @app.delete("/indices/{collection_name}", dependencies=[Depends(verify_token)])
+    async def delete_index(collection_name: str) -> dict[str, Any]:
+        from nodes.vector_store import LanceDBStore
+
+        clean_name = _validate_id_or_400(collection_name, label="collection_name")
+
+        existing = app.state.store.get_index_record(clean_name)
+        target_uri = (
+            existing.get("uri")
+            if existing and existing.get("uri")
+            else app.state.default_lancedb_uri
+        )
+        deleted_record = app.state.store.delete_index_record(clean_name)
+        dropped_table = False
+        if target_uri and Path(str(target_uri)).is_dir():
+            dropped_table = await LanceDBStore(
+                uri=str(target_uri), table_name=clean_name
+            ).drop_table()
+        app.state.node_cache.clear()
+        app.state.node_cache_timings.clear()
+        return {
+            "success": bool(deleted_record or dropped_table),
+            "collection_name": clean_name,
+        }
+
+    # -- Main-Only Path Authorization (Batch 1b) -------------------------------
+
+    @app.get("/paths/authorized", dependencies=[Depends(verify_token)])
+    async def list_authorized_paths() -> list[dict[str, Any]]:
+        return app.state.store.list_authorized_paths()
+
+    @app.post(
+        "/internal/paths/authorize",
+        dependencies=[Depends(verify_token), Depends(verify_main_secret)],
+    )
+    async def authorize_path_internal(payload: PathAuthorizePayload) -> dict[str, Any]:
+        raw = (payload.path or "").strip()
+        if not raw:
+            raise HTTPException(status_code=400, detail="Path cannot be empty")
+        if payload.kind not in ("directory", "file"):
+            raise HTTPException(status_code=400, detail="kind must be 'directory' or 'file'")
+        cand = Path(raw).expanduser()
+        cand_abs = Path(os.path.abspath(str(cand)))
+        try:
+            reject_reparse_or_symlink(cand_abs)
+        except PermissionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        canon = str(cand_abs.resolve(strict=False))
+        return app.state.store.save_authorized_path(canon, kind=payload.kind)
+
+    # -- Workers (D6, Hard Rule 9, Phase 4 Milestone 2a) -----------------------
+
+    @app.get("/workers", dependencies=[Depends(verify_token)])
+    async def list_workers() -> list[dict[str, Any]]:
+        live_by_id = {w["worker_id"]: w for w in app.state.worker_manager.list_workers()}
+        persisted = app.state.store.list_wrapped_workers()
+        result: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for rec in persisted:
+            wid = rec["id"]
+            seen.add(wid)
+            live = live_by_id.get(wid)
+            approved = bool(rec.get("approved_hash")) and (
+                rec.get("approved_hash") == rec.get("command_hash")
+            )
+            result.append(
+                {
+                    "worker_id": wid,
+                    "name": rec["name"],
+                    "repo_path": rec["repo_path"],
+                    "command": rec["command"],
+                    "cwd": rec.get("cwd"),
+                    "secret_refs": rec.get("secret_refs") or [],
+                    "env_passthrough": rec.get("env_passthrough") or [],
+                    "allow_proxy_env": bool(rec.get("allow_proxy_env", False)),
+                    "manifest": rec["manifest"],
+                    "cacheable": bool(rec.get("cacheable", False)),
+                    "command_hash": rec["command_hash"],
+                    "approved_hash": rec.get("approved_hash"),
+                    "approved": approved,
+                    "alive": bool(live and live["alive"]),
+                    "port": live["port"] if live else None,
+                    "base_url": live["base_url"] if live else None,
+                    "log_count": live["log_count"] if live else 0,
+                    "updated_at": rec["updated_at"],
+                }
+            )
+        for wid, live in live_by_id.items():
+            if wid not in seen:
+                result.append({**live, "approved": True})
+        return result
+
+    @app.post(
+        "/workers/scaffold",
+        dependencies=[Depends(verify_token), Depends(verify_main_secret)],
+    )
+    async def scaffold_worker(payload: WorkerScaffoldRequest) -> dict[str, Any]:
+        if payload.overwrite:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Overwriting existing worker entrypoints via API is disabled "
+                    "(overwrite=False)."
+                ),
+            )
+        repo_dir, _ = _assert_authorized_dir_or_4xx(payload.repo_path)
+        try:
+            target, created = scaffold_worker_file(
+                repo_dir,
+                filename=payload.filename,
+                node_id=payload.node_id,
+                overwrite=False,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"file_path": str(target), "filename": target.name, "created": created}
+
+    def _derive_provisional_worker_id(
+        requested_id: str | None, name: str | None, repo_dir: Path, entry_path: Path | None
+    ) -> str:
+        if requested_id:
+            return validate_resource_id(requested_id.strip(), label="worker_id")
+        raw = (
+            name or repo_dir.name or (entry_path.stem if entry_path else "wrapped_worker")
+        ).strip()
+        slug = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in raw.lower()).strip("_")
+        return validate_resource_id(slug or "wrapped_worker", label="worker_id")
+
+    @app.post("/workers/register", dependencies=[Depends(verify_token)])
+    async def register_worker(payload: WorkerRegisterRequest) -> Any:
+        repo_dir, roots = _assert_authorized_dir_or_4xx(payload.repo_path)
+
+        if payload.worker_id is not None and not payload.worker_id.strip():
+            raise HTTPException(status_code=400, detail="worker_id cannot be blank")
+
+        cwd_candidate = Path(payload.cwd).expanduser().resolve() if payload.cwd else repo_dir
+        try:
+            reject_reparse_or_symlink(cwd_candidate, check_ancestors_within=roots)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        if (
+            not is_path_within_roots(cwd_candidate, [*roots, repo_dir])
+            or not cwd_candidate.is_dir()
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Worker cwd is invalid or outside authorized roots: {cwd_candidate}",
+            )
+        cwd = str(cwd_candidate)
+
+        entry_path: Path | None = None
+        py_exe: Path | None = None
+        sdk_installed = True
+        install_command: list[str] | None = None
+
+        if payload.command:
+            command = [str(part) for part in payload.command]
+        else:
+            if payload.python_path:
+                py_exe = Path(payload.python_path).expanduser().resolve()
+                try:
+                    reject_reparse_or_symlink(py_exe, check_ancestors_within=roots)
+                except PermissionError as exc:
+                    raise HTTPException(status_code=403, detail=str(exc))
+                if not py_exe.is_file():
+                    raise HTTPException(
+                        status_code=400, detail=f"Python interpreter not found: {py_exe}"
+                    )
+            else:
+                detected = detect_repo_python(repo_dir)
+                if detected is None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"No virtual environment (.venv/venv) found in {repo_dir}. "
+                            "Specify python_path or custom command."
+                        ),
+                    )
+                py_exe = detected
+
+            entry_rel = payload.entrypoint or "ragshell_node.py"
+            entry_raw = Path(entry_rel)
+            entry_path = (
+                (repo_dir / entry_raw).resolve()
+                if not entry_raw.is_absolute()
+                else entry_raw.resolve()
+            )
+            try:
+                reject_reparse_or_symlink(entry_path, check_ancestors_within=[repo_dir, *roots])
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
+            if (
+                not is_path_within_roots(entry_path, [repo_dir, *roots])
+                or not entry_path.is_file()
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Worker entrypoint script not found: {entry_path}",
+                )
+
+            # Non-executing on-disk check (no python subprocess / no sitecustomize execution!)
+            sdk_installed = probe_sdk_on_disk(py_exe)
+            if not sdk_installed:
+                install_command = format_sdk_install_command(py_exe)
+            command = [str(py_exe), str(entry_path), "--port", "0"]
+
+        try:
+            worker_id = _derive_provisional_worker_id(
+                payload.worker_id, payload.name, repo_dir, entry_path
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if worker_id in app.state.builtin_node_ids:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Worker id '{worker_id}' conflicts with built-in core node",
+            )
+
+        cmd_hash = compute_worker_command_hash(
+            command,
+            cwd,
+            payload.secret_refs,
+            env_passthrough=payload.env_passthrough,
+            allow_proxy_env=payload.allow_proxy_env,
+        )
+        eff_cacheable = bool(payload.cacheable) if payload.cacheable is not None else False
+
+        # Step 1 intentionally saves unapproved (approved_hash=None) WITHOUT spawning Popen
+        record = app.state.store.save_wrapped_worker(
+            worker_id=worker_id,
+            name=(payload.name or worker_id.replace("_", " ")).strip(),
+            repo_path=str(repo_dir),
+            command=command,
+            cwd=cwd,
+            secret_refs=list(payload.secret_refs),
+            env_passthrough=list(payload.env_passthrough),
+            allow_proxy_env=bool(payload.allow_proxy_env),
+            manifest={},
+            command_hash=cmd_hash,
+            approved_hash=None,
+            cacheable=eff_cacheable,
+        )
+        app.state.worker_manager.stop_worker(worker_id)
+        app.state.registry.unregister(worker_id)
+
+        return {
+            "worker_id": worker_id,
+            "name": record["name"],
+            "status": "pending_approval",
+            "repo_path": record["repo_path"],
+            "command": record["command"],
+            "cwd": record["cwd"],
+            "secret_refs": record["secret_refs"],
+            "env_passthrough": record["env_passthrough"],
+            "allow_proxy_env": record["allow_proxy_env"],
+            "command_hash": cmd_hash,
+            "approved_hash": None,
+            "approved": False,
+            "sdk_installed": sdk_installed,
+            "python_executable": str(py_exe) if py_exe else None,
+            "install_command": install_command,
+            "manifest": None,
+            "cacheable": eff_cacheable,
+        }
+
+    @app.post(
+        "/workers/{worker_id}/approve",
+        dependencies=[Depends(verify_token), Depends(verify_main_secret)],
+    )
+    async def approve_worker(
+        worker_id: str,
+        payload: WorkerApprovePayload = Body(default_factory=WorkerApprovePayload),
+    ) -> Any:
+        rec = app.state.store.get_wrapped_worker(worker_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail="Wrapped worker not found")
+
+        roots = collect_authorized_roots(app.state.store, include_workspace_data=False)
+        try:
+            assert_directory_confined(rec["repo_path"], authorized_roots=roots)
+        except (PermissionError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+
+        if payload.expected_command_hash is not None:
+            expected = payload.expected_command_hash.strip().lower()
+            actual = str(rec["command_hash"] or "").strip().lower()
+            if not expected or not secrets.compare_digest(expected, actual):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Worker configuration changed after review preview; "
+                        "refresh and re-approve."
+                    ),
+                )
+
+        cmd = list(rec["command"])
+        if len(cmd) >= 3 and cmd[2] == "--port" and not probe_sdk_on_disk(Path(cmd[0])):
+            py_exe = Path(cmd[0])
+            entry_file = Path(cmd[1])
+            uses_local_sdk = False
+            try:
+                src_text = entry_file.read_text(encoding="utf-8", errors="ignore")
+                uses_local_sdk = "sys.path" in src_text and "SDK_ROOT" in src_text
+            except OSError:
+                uses_local_sdk = False
+            if not uses_local_sdk and py_exe.resolve() != Path(sys.executable).resolve():
+                if not payload.install_sdk:
+                    return JSONResponse(
+                        status_code=status.HTTP_409_CONFLICT,
+                        content={
+                            "code": "SDK_NOT_INSTALLED",
+                            "detail": (
+                                f"ragshell-sdk is not installed in {py_exe}. "
+                                "Confirm SDK wheel installation before approving this worker."
+                            ),
+                            "python_executable": str(py_exe),
+                            "install_command": format_sdk_install_command(py_exe),
+                        },
+                    )
+                ok, install_msg = install_bundled_sdk(py_exe)
+                if not ok:
+                    raise HTTPException(status_code=400, detail=install_msg)
+
+        cmd_hash = rec["command_hash"]
+        app.state.worker_manager.stop_worker(worker_id)
+        extra_env = _resolve_worker_secret_env(rec.get("secret_refs") or [])
+
+        try:
+            inst = await app.state.worker_manager.start_worker(
+                worker_id,
+                cmd,
+                cwd=rec.get("cwd"),
+                extra_env=extra_env,
+                env_passthrough=rec.get("env_passthrough") or [],
+                allow_proxy_env=bool(rec.get("allow_proxy_env", False)),
+                startup_timeout=max(2.0, min(60.0, payload.startup_timeout)),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        if inst.manifest is None:
+            app.state.worker_manager.stop_worker(worker_id)
+            raise HTTPException(status_code=400, detail="Worker did not return a valid manifest")
+
+        had_manifest = bool(rec.get("manifest"))
+        final_id = (
+            worker_id
+            if had_manifest
+            else (inst.manifest.id.strip() if inst.manifest.id else worker_id)
+        )
+        if final_id in app.state.builtin_node_ids:
+            app.state.worker_manager.stop_worker(worker_id)
+            raise HTTPException(
+                status_code=400,
+                detail=f"Worker id '{final_id}' conflicts with built-in core node",
+            )
+
+        if final_id != worker_id:
+            moved = app.state.worker_manager._workers.pop(worker_id, None)
+            if moved is not None:
+                moved.worker_id = final_id
+                old_target = app.state.worker_manager._workers.get(final_id)
+                if old_target and old_target is not moved:
+                    app.state.worker_manager.stop_worker(final_id)
+                app.state.worker_manager._workers[final_id] = moved
+            app.state.store.delete_wrapped_worker(worker_id)
+
+        eff_cacheable = bool(rec.get("cacheable", False)) or bool(inst.manifest.cacheable)
+        final_manifest = inst.manifest.model_copy(
+            update={"id": final_id, "cacheable": eff_cacheable}
+        )
+        saved = app.state.store.save_wrapped_worker(
+            worker_id=final_id,
+            name=rec["name"],
+            repo_path=rec["repo_path"],
+            command=cmd,
+            cwd=rec.get("cwd"),
+            secret_refs=list(rec.get("secret_refs") or []),
+            env_passthrough=list(rec.get("env_passthrough") or []),
+            allow_proxy_env=bool(rec.get("allow_proxy_env", False)),
+            manifest=final_manifest.model_dump(mode="json"),
+            command_hash=cmd_hash,
+            approved_hash=cmd_hash,
+            cacheable=eff_cacheable,
+        )
+        app.state.registry.register(
+            final_manifest,
+            _make_wrapped_worker_run_fn(final_id),
+            overwrite=True,
+        )
+        return {
+            "status": "approved",
+            "worker_id": final_id,
+            "name": saved["name"],
+            "port": inst.port,
+            "base_url": inst.base_url,
+            "command": saved["command"],
+            "cwd": saved["cwd"],
+            "secret_refs": saved["secret_refs"],
+            "env_passthrough": saved["env_passthrough"],
+            "allow_proxy_env": saved["allow_proxy_env"],
+            "command_hash": cmd_hash,
+            "approved_hash": cmd_hash,
+            "approved": True,
+            "alive": True,
+            "manifest": saved["manifest"],
+            "cacheable": eff_cacheable,
+        }
+
+    @app.get("/workers/{worker_id}/logs", dependencies=[Depends(verify_token)])
+    async def get_worker_logs(worker_id: str) -> dict[str, Any]:
+        rec = app.state.store.get_wrapped_worker(worker_id)
+        live = app.state.worker_manager.get_worker(worker_id)
+        if not rec and not live:
+            raise HTTPException(status_code=404, detail="Wrapped worker not found")
+        return {
+            "worker_id": worker_id,
+            "alive": bool(live and live.process.poll() is None),
+            "logs": app.state.worker_manager.get_logs(worker_id),
+        }
+
+    @app.delete("/workers/{worker_id}", dependencies=[Depends(verify_token)])
+    async def delete_worker(worker_id: str) -> dict[str, str]:
+        app.state.worker_manager.stop_worker(worker_id)
+        deleted_db = app.state.store.delete_wrapped_worker(worker_id)
+        removed_reg = app.state.registry.unregister(worker_id)
+        if not deleted_db and not removed_reg:
+            raise HTTPException(status_code=404, detail="Wrapped worker not found")
+        app.state.node_cache.clear()
+        app.state.node_cache_timings.clear()
+        return {"status": "deleted", "worker_id": worker_id}
+
+    # -- Templates (Phase 3) ---------------------------------------------------
+
+    @app.get("/templates", dependencies=[Depends(verify_token)])
+    async def list_templates() -> list[dict[str, Any]]:
+        return [
+            {
+                "id": t["id"],
+                "name": t["name"],
+                "description": t["description"],
+                "category": t["category"],
+            }
+            for t in ALL_TEMPLATES.values()
+        ]
+
+    @app.get("/templates/{template_id}", dependencies=[Depends(verify_token)])
+    async def get_template(template_id: str) -> dict[str, Any]:
+        if template_id not in ALL_TEMPLATES:
+            raise HTTPException(status_code=404, detail="Template not found")
+        item = ALL_TEMPLATES[template_id]
+        return {
+            "id": item["id"],
+            "name": item["name"],
+            "description": item["description"],
+            "category": item["category"],
+            "graph": item["graph"].model_dump(mode="json"),
+        }
+
+    # -- Workflows -------------------------------------------------------------
+
+    @app.get("/workflows", dependencies=[Depends(verify_token)])
+    async def list_workflows() -> list[dict[str, Any]]:
+        return app.state.store.list_workflows()
+
+    @app.get("/workflows/{workflow_id}", dependencies=[Depends(verify_token)])
+    async def get_workflow(workflow_id: str) -> dict[str, Any]:
+        wf = app.state.store.get_workflow(workflow_id)
+        if not wf:
+            raise HTTPException(status_code=404, detail="Workflow not found")
+        return wf
+
+    @app.put("/workflows/{workflow_id}", dependencies=[Depends(verify_token)])
+    async def save_workflow(workflow_id: str, payload: WorkflowPayload) -> dict[str, Any]:
+        try:
+            validate_resource_id(workflow_id, label="workflow_id")
+            graph_def = GraphDefinition.model_validate(payload.graph)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid workflow payload: {exc}")
+
+        if len(graph_def.nodes) > 200 or len(graph_def.edges) > 1000:
+            raise HTTPException(
+                status_code=400,
+                detail="Workflow exceeds structural bounds (max 200 nodes, 1000 edges).",
+            )
+
+        worker_recs, worker_hashes = _current_worker_maps()
+        new_hash = compute_workflow_trust_hash(payload.graph, worker_command_hashes=worker_hashes)
+        existing = app.state.store.get_workflow(workflow_id)
+        if payload.imported:
+            eff_trust = UNTRUSTED
+        elif new_hash in app.state.trusted_inline_hashes:
+            eff_trust = TRUSTED
+        elif existing is not None:
+            eff_trust = (
+                TRUSTED
+                if (
+                    existing.get("trust_level") == TRUSTED
+                    and existing.get("trust_hash") == new_hash
+                )
+                else UNTRUSTED
+            )
+        else:
+            risks = find_graph_security_risks(
+                payload.graph,
+                builtin_node_ids=app.state.builtin_node_ids,
+                worker_records=worker_recs,
+                store=app.state.store,
+                default_lancedb_uri=app.state.default_lancedb_uri,
+            )
+            eff_trust = UNTRUSTED if risks else TRUSTED
+
+        saved = app.state.store.save_workflow(
+            workflow_id=workflow_id,
+            name=payload.name,
+            graph=payload.graph,
+            mode=payload.mode,
+            trust_level=eff_trust,
+            trust_hash=new_hash,
+        )
+        return {"status": "saved", **saved}
+
+    @app.get(
+        "/internal/trust-previews/{trust_hash}",
+        dependencies=[Depends(verify_token), Depends(verify_main_secret)],
+    )
+    async def get_trust_preview_internal(trust_hash: str) -> dict[str, Any]:
+        clean = trust_hash.strip().lower()
+        preview = app.state.pending_trust_previews.get(clean)
+        if preview is None:
+            raise HTTPException(status_code=404, detail="Trust preview not found or expired")
+        return preview
+
+    @app.post(
+        "/internal/workflows/{workflow_id}/trust",
+        dependencies=[Depends(verify_token), Depends(verify_main_secret)],
+    )
+    async def trust_workflow_internal(
+        workflow_id: str,
+        payload: TrustWorkflowConfirmPayload = Body(default_factory=TrustWorkflowConfirmPayload),
+    ) -> dict[str, Any]:
+        wf = app.state.store.get_workflow(workflow_id)
+        if not wf:
+            raise HTTPException(status_code=404, detail="Workflow not found")
+        _, worker_hashes = _current_worker_maps()
+        digest = compute_workflow_trust_hash(wf["graph"], worker_command_hashes=worker_hashes)
+        if payload.expected_trust_hash is not None:
+            expected = payload.expected_trust_hash.strip().lower()
+            if not expected or not secrets.compare_digest(expected, digest.lower()):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Workflow graph changed after trust review; re-confirm before execution."
+                    ),
+                )
+        app.state.store.set_workflow_trust(workflow_id, TRUSTED, digest)
+        _remember_trusted_hash(digest)
+        return {
+            "status": "trusted",
+            "id": workflow_id,
+            "trust_level": TRUSTED,
+            "trust_hash": digest,
+        }
+
+    @app.post(
+        "/internal/trust-hashes",
+        dependencies=[Depends(verify_token), Depends(verify_main_secret)],
+    )
+    async def trust_hash_internal(payload: TrustHashPayload) -> dict[str, Any]:
+        clean_hash = payload.trust_hash.strip()
+        if len(clean_hash) != 64:
+            raise HTTPException(status_code=400, detail="Invalid SHA-256 trust_hash")
+        _remember_trusted_hash(clean_hash)
+        return {"status": "trusted", "trust_hash": clean_hash}
+
+    @app.patch("/workflows/{workflow_id}", dependencies=[Depends(verify_token)])
+    async def rename_workflow(workflow_id: str, payload: WorkflowRenamePayload) -> dict[str, Any]:
+        clean_id = _validate_id_or_400(workflow_id, label="workflow_id")
+        try:
+            renamed = app.state.store.rename_workflow(clean_id, payload.name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if not renamed:
+            raise HTTPException(status_code=404, detail="Workflow not found")
+        return {"status": "renamed", **renamed}
+
+    @app.delete("/workflows/{workflow_id}", dependencies=[Depends(verify_token)])
+    async def delete_workflow(workflow_id: str) -> dict[str, str]:
+        if not app.state.store.delete_workflow(workflow_id):
+            raise HTTPException(status_code=404, detail="Workflow not found")
+        return {"status": "deleted", "id": workflow_id}
+
+    # -- Provider Profiles, Secrets & Discovery --------------------------------
+
+    @app.get("/providers/catalog", dependencies=[Depends(verify_token)])
+    async def provider_catalog() -> dict[str, Any]:
+        catalog = await asyncio.to_thread(get_provider_catalog)
+        return {
+            "catalog": catalog,
+            "profiles": list_effective_profiles(app.state.store, app.state.runtime_secrets),
+            "env_file": get_loaded_env_file(),
+        }
+
+    @app.post("/providers/reload-env", dependencies=[Depends(verify_token)])
+    async def reload_env_file() -> dict[str, Any]:
+        load_project_env(override_dotenv_keys=True)
+        return {
+            "env_file": get_loaded_env_file(),
+            "profiles": list_effective_profiles(app.state.store, app.state.runtime_secrets),
+        }
+
+    @app.put("/secrets", dependencies=[Depends(verify_token)])
+    async def set_runtime_secrets_batch(payload: SecretBatchPayload) -> dict[str, int]:
+        count = 0
+        for ref, val in payload.secrets.items():
+            clean_ref = ref.strip()
+            if clean_ref and val:
+                app.state.runtime_secrets[clean_ref] = val
+                count += 1
+        return {"stored": count}
+
+    @app.put("/secrets/{secret_ref:path}", dependencies=[Depends(verify_token)])
+    async def set_runtime_secret(secret_ref: str, payload: SecretPayload) -> dict[str, str]:
+        clean_ref = secret_ref.strip()
+        if not clean_ref:
+            raise HTTPException(status_code=400, detail="Invalid secret_ref")
+        if payload.value:
+            app.state.runtime_secrets[clean_ref] = payload.value
+        else:
+            app.state.runtime_secrets.pop(clean_ref, None)
+        return {"status": "stored", "secret_ref": clean_ref}
+
+    @app.delete("/secrets/{secret_ref:path}", dependencies=[Depends(verify_token)])
+    async def delete_runtime_secret(secret_ref: str) -> dict[str, str]:
+        clean_ref = secret_ref.strip()
+        app.state.runtime_secrets.pop(clean_ref, None)
+        return {"status": "deleted", "secret_ref": clean_ref}
+
+    @app.get("/providers", dependencies=[Depends(verify_token)])
+    async def list_providers() -> list[dict[str, Any]]:
+        return list_effective_profiles(app.state.store, app.state.runtime_secrets)
+
+    @app.get("/providers/{profile_id}", dependencies=[Depends(verify_token)])
+    async def get_provider(profile_id: str) -> dict[str, Any]:
+        clean_id = _validate_id_or_400(profile_id, label="profile_id")
+        matches = [
+            p
+            for p in list_effective_profiles(app.state.store, app.state.runtime_secrets)
+            if p["id"] == clean_id
+        ]
+        if not matches:
+            raise HTTPException(status_code=404, detail="Provider profile not found")
+        return matches[0]
+
+    @app.put("/providers/{profile_id}", dependencies=[Depends(verify_token)])
+    async def save_provider(profile_id: str, payload: ProviderProfilePayload) -> dict[str, str]:
+        clean_id = _validate_id_or_400(profile_id, label="profile_id")
+
+        clean_base = (payload.base_url or "").strip() or None
+        if clean_base is not None:
+            try:
+                _validate_provider_api_base(clean_base)
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+
+        existing = _get_stored_or_builtin_profile(clean_id, app.state.store)
+        canonical_ref = (existing.get("secret_ref") if existing else None) or default_secret_ref(
+            clean_id
+        )
+        req_ref = (payload.secret_ref or "").strip() or None
+        if req_ref is not None and req_ref != canonical_ref:
+            raise HTTPException(
+                status_code=403,
+                detail="Cannot alias secret_ref from another provider profile.",
+            )
+
+        spec = PROVIDER_SPECS.get(payload.provider.lower())
+        secret_ref = req_ref
+        if secret_ref is None and spec and spec.kind != "local":
+            secret_ref = default_secret_ref(clean_id)
+        app.state.store.save_provider_profile(
+            profile_id=clean_id,
+            provider=payload.provider,
+            base_url=clean_base,
+            secret_ref=secret_ref,
+        )
+        return {"status": "saved", "id": clean_id}
+
+    @app.delete("/providers/{profile_id}", dependencies=[Depends(verify_token)])
+    async def delete_provider(profile_id: str) -> dict[str, str]:
+        clean_id = _validate_id_or_400(profile_id, label="profile_id")
+        deleted = app.state.store.delete_provider_profile(clean_id)
+        if not deleted and clean_id not in BUILTIN_PROFILE_DEFAULTS:
+            raise HTTPException(status_code=404, detail="Provider profile not found")
+        app.state.runtime_secrets.pop(default_secret_ref(clean_id), None)
+        return {"status": "deleted", "id": clean_id}
+
+    @app.get("/providers/{profile_id}/models", dependencies=[Depends(verify_token)])
+    async def discover_models(profile_id: str) -> dict[str, Any]:
+        clean_id = _validate_id_or_400(profile_id, label="profile_id")
+        profile = _get_stored_or_builtin_profile(clean_id, app.state.store)
+        if not profile:
+            raise HTTPException(status_code=404, detail="Provider profile not found")
+
+        provider = str(profile.get("provider", "")).lower()
+        base_url = profile.get("base_url")
+        secret_ref = profile.get("secret_ref") or default_secret_ref(clean_id)
+        api_key = app.state.runtime_secrets.get(secret_ref) or get_env_api_key(provider)
+
+        probe = await probe_provider_models(
+            provider=provider,
+            base_url=base_url,
+            api_key=api_key,
+        )
+        spec = PROVIDER_SPECS.get(provider)
+        if probe["ok"]:
+            live_chat = probe.get("chat_models") or []
+            live_emb = probe.get("embedding_models") or []
+            if (live_chat or not (spec and spec.supports_chat)) and (
+                live_emb or not (spec and spec.supports_embeddings)
+            ):
+                return {
+                    "profile_id": profile_id,
+                    "models": probe["models"],
+                    "chat_models": live_chat,
+                    "embedding_models": live_emb,
+                    "source": "live",
+                }
+            fallback_chat, fallback_emb = (
+                await asyncio.to_thread(_collect_litellm_catalog_models, spec)
+                if spec
+                else ([], [])
+            )
+            return {
+                "profile_id": profile_id,
+                "models": probe["models"],
+                "chat_models": live_chat if live_chat else fallback_chat,
+                "embedding_models": live_emb if live_emb else fallback_emb,
+                "source": "live",
+            }
+        fallback_chat, fallback_emb = (
+            await asyncio.to_thread(_collect_litellm_catalog_models, spec)
+            if spec
+            else ([], [])
+        )
+        return {
+            "profile_id": profile_id,
+            "models": [],
+            "chat_models": fallback_chat,
+            "embedding_models": fallback_emb,
+            "source": "catalog",
+            "error": probe["message"],
+        }
+
+    @app.post("/providers/test", dependencies=[Depends(verify_token)])
+    async def test_provider(payload: ProviderTestRequest) -> dict[str, Any]:
+        provider = payload.provider.lower()
+        profile = (
+            _get_stored_or_builtin_profile(payload.profile_id, app.state.store)
+            if payload.profile_id
+            else None
+        )
+
+        base_url = (payload.base_url or "").strip() or (
+            profile.get("base_url") if profile else None
+        )
+        spec = PROVIDER_SPECS.get(provider)
+        eff_probe_base = base_url or (spec.default_base_url if spec else None)
+        if eff_probe_base:
+            try:
+                _validate_provider_api_base(eff_probe_base)
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+
+        secret_ref = (profile.get("secret_ref") if profile else None) or (
+            default_secret_ref(payload.profile_id) if payload.profile_id else None
+        )
+        explicit_key = (payload.api_key or "").strip()
+        stored_or_env_key = (
+            app.state.runtime_secrets.get(secret_ref) if secret_ref else None
+        ) or get_env_api_key(provider)
+        if not explicit_key and stored_or_env_key and base_url:
+            approved_probe_origins: set[tuple[str, str, int]] = set()
+            for candidate_url in (
+                profile.get("base_url") if profile else None,
+                spec.default_base_url if spec else None,
+            ):
+                ori = normalize_origin(candidate_url)
+                if ori:
+                    approved_probe_origins.add(ori)
+            requested_origin = normalize_origin(base_url)
+            if requested_origin is None or requested_origin not in approved_probe_origins:
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "Refusing to probe an unapproved base_url with stored or .env credentials."
+                    ),
+                )
+
+        api_key = explicit_key or stored_or_env_key
+
+        probe = await probe_provider_models(
+            provider=provider,
+            base_url=base_url,
+            api_key=api_key,
+            timeout=5.0,
+        )
+        return {
+            "status": "ok" if probe["ok"] else "error",
+            "code": probe["code"],
+            "message": probe["message"],
+            "models": probe["models"],
+        }
+
+    # -- Runs & Execution ------------------------------------------------------
+
+    def _broadcast_event(run_id: str, event: RunEvent) -> None:
+        try:
+            current_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+
+        with _get_event_stream_lock(run_id):
+            next_seq = app.state.event_seq.get(run_id, 0) + 1
+            app.state.event_seq[run_id] = next_seq
+            stamped = event.model_copy(update={"seq": next_seq})
+            history = app.state.event_history.setdefault(run_id, [])
+            if run_id not in app.state.event_oldest_seq:
+                app.state.event_oldest_seq[run_id] = next_seq
+            history.append(stamped)
+            if len(history) > 1000:
+                overflow = len(history) - 1000
+                del history[:overflow]
+                app.state.event_oldest_seq[run_id] = (
+                    history[0].seq if history and history[0].seq is not None else next_seq + 1
+                )
+            subscribers = list(app.state.active_event_queues.get(run_id, []))
+
+        for sub_loop, q in subscribers:
+            try:
+                if current_loop is sub_loop:
+                    q.put_nowait(stamped)
+                else:
+                    sub_loop.call_soon_threadsafe(q.put_nowait, stamped)
+            except Exception:
+                pass
+
+    @app.post("/runs", dependencies=[Depends(verify_token)])
+    async def start_run(payload: RunRequest) -> dict[str, Any]:
+        from engine.validation import GraphValidationError, validate_graph
+
+        try:
+            validate_graph(payload.graph, app.state.registry)
+        except GraphValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        untrusted_resp = _check_graph_trust_or_403(payload.graph, workflow_id=payload.workflow_id)
+        if untrusted_resp is not None:
+            return untrusted_resp  # type: ignore[return-value]
+
+        bypass_nodes: set[str] = set()
+        if payload.from_node_id:
+            try:
+                bypass_nodes = compute_downstream_nodes(payload.graph, payload.from_node_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        elif payload.bypass_cache:
+            bypass_nodes = {n.id for n in payload.graph.nodes}
+
+        run_id = (
+            _validate_id_or_400(payload.run_id, label="run_id")
+            if payload.run_id is not None
+            else uuid.uuid4().hex
+        )
+        req_fingerprint = compute_run_request_fingerprint(payload)
+
+        existing_task_to_wait: asyncio.Task[Any] | None = None
+        existing_db_status: str | None = None
+        is_duplicate = False
+
+        async with app.state.run_create_lock:
+            existing_fp = app.state.run_fingerprints.get(run_id)
+            existing_task = app.state.active_tasks.get(run_id)
+            existing_row = app.state.store.get_run(run_id)
+            known_fp = existing_fp or (
+                existing_row.get("request_fingerprint") if existing_row else None
+            )
+
+            if existing_fp is not None or existing_task is not None or existing_row is not None:
+                if known_fp != req_fingerprint:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"run_id '{run_id}' already exists with different execution payload."
+                        ),
+                    )
+                is_duplicate = True
+                existing_task_to_wait = existing_task
+                if existing_row:
+                    existing_db_status = str(existing_row.get("status") or "finished")
+                elif existing_task is not None and not existing_task.done():
+                    existing_db_status = "running"
+                else:
+                    existing_db_status = "finished"
+            else:
+                # Writing to LanceDB invalidates cached retriever/embedder expectations
+                mutates_index = any(n.type == "lancedb_store" for n in payload.graph.nodes)
+                if mutates_index:
+                    app.state.node_cache.clear()
+                    app.state.node_cache_timings.clear()
+
+                executor = Executor(
+                    graph=payload.graph,
+                    registry=app.state.registry,
+                    store=app.state.store,
+                    cache=app.state.node_cache,
+                    cache_timings=app.state.node_cache_timings,
+                    runtime_secrets=app.state.runtime_secrets,
+                    bypass_cache_nodes=bypass_nodes,
+                    uncacheable_node_types=set(_UNCACHEABLE_NODE_TYPES),
+                    workflow_id=payload.workflow_id,
+                    request_fingerprint=req_fingerprint,
+                    default_lancedb_uri=app.state.default_lancedb_uri,
+                )
+                app.state.run_fingerprints[run_id] = req_fingerprint
+                while len(app.state.run_fingerprints) > 500:
+                    oldest_fp_id = next(iter(app.state.run_fingerprints))
+                    if oldest_fp_id == run_id or oldest_fp_id in app.state.active_tasks:
+                        break
+                    app.state.run_fingerprints.pop(oldest_fp_id, None)
+                _init_event_history(run_id)
+
+                def _emit(event: RunEvent) -> None:
+                    _broadcast_event(run_id, event)
+
+                async def _execute_task() -> dict[str, Any]:
+                    try:
+                        return await executor.acompile_and_run(
+                            payload.inputs, run_id=run_id, emit=_emit
+                        )
+                    finally:
+                        app.state.active_tasks.pop(run_id, None)
+
+                task = asyncio.create_task(_execute_task())
+                app.state.active_tasks[run_id] = task
+
+        if is_duplicate:
+            if not payload.wait:
+                if existing_task_to_wait is not None and not existing_task_to_wait.done():
+                    return {"run_id": run_id, "status": "running"}
+                return {"run_id": run_id, "status": existing_db_status or "finished"}
+            if existing_task_to_wait is not None:
+                try:
+                    result = await existing_task_to_wait
+                    return {"run_id": run_id, "status": "finished", "result": result}
+                except asyncio.CancelledError:
+                    raise HTTPException(status_code=499, detail="Run cancelled")
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=str(exc))
+            if existing_db_status == "cancelled":
+                raise HTTPException(status_code=499, detail="Run cancelled")
+            if existing_db_status == "error":
+                raise HTTPException(status_code=400, detail="Run failed")
+            return {"run_id": run_id, "status": existing_db_status or "finished"}
+
+        if not payload.wait:
+            # Consume background task exceptions so asyncio does not warn on fire-and-forget runs;
+            # errors are already recorded in RunStore and broadcast via WebSocket RunEvents.
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            return {
+                "run_id": run_id,
+                "status": "running",
+            }
+
+        try:
+            result = await task
+            return {
+                "run_id": run_id,
+                "status": "finished",
+                "result": result,
+            }
+        except asyncio.CancelledError:
+            raise HTTPException(status_code=499, detail="Run cancelled")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/runs", dependencies=[Depends(verify_token)])
+    async def list_runs(limit: int = 100, status: str | None = None) -> list[dict[str, Any]]:
+        return app.state.store.list_runs(limit=limit, status=status)
+
+    @app.post("/runs/purge", dependencies=[Depends(verify_token)])
+    async def purge_runs(payload: RunPurgeRequest) -> dict[str, Any]:
+        active_ids = {rid for rid, t in app.state.active_tasks.items() if not t.done()}
+        for cg_id, cg_task in app.state.compare_tasks.items():
+            if not cg_task.done():
+                meta = app.state.compare_groups.get(cg_id) or {}
+                for rid in (meta.get("run_a_id"), meta.get("run_b_id")):
+                    if rid:
+                        active_ids.add(str(rid))
+        result = app.state.store.purge_runs(
+            older_than_days=payload.older_than_days,
+            keep_latest=payload.keep_latest,
+            status=payload.status,
+            exclude_run_ids=active_ids,
+            dry_run=payload.dry_run,
+        )
+        if not payload.dry_run and result.get("deleted_run_ids"):
+            deleted_set = set(result["deleted_run_ids"])
+            for cg_id, meta in list(app.state.compare_groups.items()):
+                if meta.get("run_a_id") in deleted_set or meta.get("run_b_id") in deleted_set:
+                    app.state.compare_groups.pop(cg_id, None)
+                    app.state.cancelled_compares.discard(cg_id)
+            for rid in deleted_set:
+                _cleanup_run_stream_state(rid)
+        return result
+
+    @app.delete("/runs/{run_id}", dependencies=[Depends(verify_token)])
+    async def delete_run(run_id: str) -> dict[str, Any]:
+        active_task = app.state.active_tasks.get(run_id)
+        if active_task and not active_task.done():
+            raise HTTPException(status_code=409, detail="Cannot delete an active run.")
+        res = app.state.store.delete_run(run_id)
+        if not res["deleted"]:
+            raise HTTPException(status_code=404, detail="Run not found")
+        cg_id = res.get("compare_group_id")
+        if cg_id:
+            app.state.compare_groups.pop(cg_id, None)
+            app.state.cancelled_compares.discard(cg_id)
+        for rid in res["run_ids"]:
+            _cleanup_run_stream_state(rid)
+        return {"status": "deleted", **res}
+
+    @app.get("/runs/{run_id}", dependencies=[Depends(verify_token)])
+    async def get_run(run_id: str) -> dict[str, Any]:
+        existing_lock = app.state.event_locks.get(run_id)
+        if existing_lock is not None:
+            with existing_lock:
+                latest_seq = app.state.event_seq.get(run_id, 0)
+                oldest_available = (
+                    app.state.event_oldest_seq.get(run_id) if latest_seq > 0 else None
+                )
+        else:
+            latest_seq = app.state.event_seq.get(run_id, 0)
+            oldest_available = app.state.event_oldest_seq.get(run_id) if latest_seq > 0 else None
+        event_stream = {
+            "latest_seq": latest_seq,
+            "oldest_available_seq": oldest_available,
+        }
+        run_record = app.state.store.get_run(run_id)
+        if not run_record:
+            node_runs = app.state.store.get_node_runs(run_id)
+            if not node_runs:
+                raise HTTPException(status_code=404, detail="Run not found")
+            return {
+                "run": {"id": run_id, "status": "completed"},
+                "node_runs": node_runs,
+                "event_stream": event_stream,
+            }
+
+        node_runs = app.state.store.get_node_runs(run_id)
+        return {"run": run_record, "node_runs": node_runs, "event_stream": event_stream}
+
+    @app.post("/runs/{run_id}/cancel", dependencies=[Depends(verify_token)])
+    async def cancel_run(run_id: str) -> dict[str, str]:
+        task = app.state.active_tasks.get(run_id)
+        if task and not task.done():
+            task.cancel()
+            return {"status": "cancelled", "run_id": run_id}
+        return {"status": "not_running", "run_id": run_id}
+
+    # -- Variants & Side-by-Side Compare (Phase 4 Milestone 1) -----------------
+
+    @app.get("/workflows/{workflow_id}/variants", dependencies=[Depends(verify_token)])
+    async def list_workflow_variants(workflow_id: str) -> list[dict[str, Any]]:
+        return app.state.store.list_variants(workflow_id=workflow_id)
+
+    @app.put(
+        "/workflows/{workflow_id}/variants/{variant_id}", dependencies=[Depends(verify_token)]
+    )
+    async def upsert_workflow_variant(
+        workflow_id: str, variant_id: str, payload: VariantPayload
+    ) -> dict[str, Any]:
+        return app.state.store.save_variant(
+            variant_id=variant_id,
+            name=payload.name,
+            overrides=payload.overrides,
+            workflow_id=workflow_id,
+        )
+
+    @app.delete(
+        "/workflows/{workflow_id}/variants/{variant_id}", dependencies=[Depends(verify_token)]
+    )
+    async def delete_workflow_variant(workflow_id: str, variant_id: str) -> dict[str, str]:
+        deleted = app.state.store.delete_variant(variant_id, workflow_id=workflow_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Variant not found")
+        return {"status": "deleted", "id": variant_id, "workflow_id": workflow_id}
+
+    def _mark_compare_cancelled(compare_group_id: str) -> None:
+        app.state.cancelled_compares.add(compare_group_id)
+        while len(app.state.cancelled_compares) > 200:
+            app.state.cancelled_compares.pop()
+
+    def _resolve_compare_run_pair(
+        compare_group_id: str,
+        runs: list[dict[str, Any]],
+        meta: dict[str, Any] | None,
+    ) -> tuple[str | None, str | None]:
+        if meta:
+            return meta.get("run_a_id"), meta.get("run_b_id")
+        run_a_id: str | None = None
+        run_b_id: str | None = None
+        for r in runs:
+            rid = str(r.get("id") or "")
+            vid = str(r.get("variant_id") or "")
+            if run_a_id is None and (
+                rid == f"{compare_group_id}_a" or rid.endswith("_a") or vid == "variant_a"
+            ):
+                run_a_id = rid
+            elif run_b_id is None and (
+                rid == f"{compare_group_id}_b" or rid.endswith("_b") or vid == "variant_b"
+            ):
+                run_b_id = rid
+        remaining = [
+            str(r.get("id") or "")
+            for r in runs
+            if str(r.get("id") or "") not in (run_a_id, run_b_id)
+        ]
+        if run_a_id is None and remaining:
+            run_a_id = remaining.pop(0)
+        if run_b_id is None and remaining:
+            run_b_id = remaining.pop(0)
+        return run_a_id, run_b_id
+
+    def _build_compare_response(compare_group_id: str) -> dict[str, Any]:
+        from engine.compare import compute_compare_diff
+
+        meta = app.state.compare_groups.get(compare_group_id)
+        runs = app.state.store.get_runs_by_compare_group(compare_group_id)
+        if meta is None and not runs:
+            raise HTTPException(status_code=404, detail="Compare group not found")
+
+        by_id = {r["id"]: r for r in runs}
+        run_a_id, run_b_id = _resolve_compare_run_pair(compare_group_id, runs, meta)
+        run_a = by_id.get(run_a_id) if run_a_id else None
+        run_b = by_id.get(run_b_id) if run_b_id else None
+        node_runs_a = app.state.store.get_node_runs(run_a_id) if run_a_id else []
+        node_runs_b = app.state.store.get_node_runs(run_b_id) if run_b_id else []
+        trace_a = meta.get("trace_a") if (meta and meta.get("trace_a")) else None
+        trace_b = meta.get("trace_b") if (meta and meta.get("trace_b")) else None
+        diff = compute_compare_diff(
+            run_a,
+            trace_a if trace_a is not None else node_runs_a,
+            run_b,
+            trace_b if trace_b is not None else node_runs_b,
+        )
+
+        task = app.state.compare_tasks.get(compare_group_id)
+        any_error = (run_a and run_a.get("status") == "error") or (
+            run_b and run_b.get("status") == "error"
+        )
+        if compare_group_id in app.state.cancelled_compares:
+            group_status = "cancelled"
+        elif task and not task.done():
+            group_status = "running"
+        elif (meta and meta.get("status") == "error") or any_error:
+            group_status = "error"
+        elif meta and meta.get("status"):
+            group_status = str(meta["status"])
+        elif (run_a and run_a.get("status") == "cancelled") or (
+            run_b and run_b.get("status") == "cancelled"
+        ):
+            group_status = "cancelled"
+        else:
+            group_status = "finished"
+
+        return {
+            "compare_group_id": compare_group_id,
+            "status": group_status,
+            "warnings": meta["warnings"] if meta else [],
+            "variant_a_name": meta.get("variant_a_name", "Variant A") if meta else "Variant A",
+            "variant_b_name": meta.get("variant_b_name", "Variant B") if meta else "Variant B",
+            "execution_order": meta.get("execution_order", "ab") if meta else "ab",
+            "run_a_id": run_a_id,
+            "run_b_id": run_b_id,
+            "run_a": run_a,
+            "run_b": run_b,
+            "node_runs_a": node_runs_a,
+            "node_runs_b": node_runs_b,
+            "diff": diff,
+        }
+
+    @app.post("/compare", dependencies=[Depends(verify_token)])
+    async def start_compare(payload: CompareRequest) -> dict[str, Any]:
+        from engine.compare import (
+            VariantValidationError,
+            _deep_merge_dicts,
+            apply_variant_config,
+            check_compare_index_warnings,
+        )
+        from engine.validation import GraphValidationError, validate_graph
+
+        raw_order = (payload.execution_order or "ab").strip().lower()
+        if raw_order not in ("ab", "ba"):
+            raise HTTPException(status_code=400, detail="execution_order must be 'ab' or 'ba'")
+
+        def _resolve_variant_overrides(
+            variant_id: str | None,
+            inline_overrides: dict[str, dict[str, Any]] | None,
+            label: str,
+        ) -> dict[str, dict[str, Any]]:
+            merged: dict[str, dict[str, Any]] = {}
+            if variant_id:
+                saved = app.state.store.get_variant(variant_id)
+                if not saved:
+                    raise HTTPException(status_code=404, detail=f"{label} not found")
+                merged = _deep_merge_dicts(merged, saved.get("overrides", {}))
+            if inline_overrides:
+                merged = _deep_merge_dicts(merged, inline_overrides)
+            return merged
+
+        overrides_a = _resolve_variant_overrides(
+            payload.variant_a_id, payload.variant_a_overrides, "Variant A"
+        )
+        overrides_b = _resolve_variant_overrides(
+            payload.variant_b_id, payload.variant_b_overrides, "Variant B"
+        )
+
+        try:
+            graph_a = apply_variant_config(payload.graph, overrides_a, app.state.registry)
+            graph_b = apply_variant_config(payload.graph, overrides_b, app.state.registry)
+            validate_graph(graph_a, app.state.registry)
+            validate_graph(graph_b, app.state.registry)
+        except (VariantValidationError, GraphValidationError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        for cmp_graph in (graph_a, graph_b):
+            untrusted_resp = _check_graph_trust_or_403(cmp_graph, workflow_id=payload.workflow_id)
+            if untrusted_resp is not None:
+                return untrusted_resp  # type: ignore[return-value]
+
+        warnings = check_compare_index_warnings(graph_a, graph_b, app.state.store)
+        compare_group_id = (
+            _validate_id_or_400(payload.compare_group_id, label="compare_group_id")
+            if payload.compare_group_id is not None
+            else f"cmp_{uuid.uuid4().hex[:12]}"
+        )
+        run_a_id = (
+            _validate_id_or_400(payload.run_a_id, label="run_a_id")
+            if payload.run_a_id is not None
+            else f"{compare_group_id}_a"
+        )
+        run_b_id = (
+            _validate_id_or_400(payload.run_b_id, label="run_b_id")
+            if payload.run_b_id is not None
+            else f"{compare_group_id}_b"
+        )
+
+        _init_event_history(run_a_id, run_b_id)
+
+        exec_order = raw_order
+        app.state.compare_groups[compare_group_id] = {
+            "compare_group_id": compare_group_id,
+            "run_a_id": run_a_id,
+            "run_b_id": run_b_id,
+            "variant_a_name": payload.variant_a_name,
+            "variant_b_name": payload.variant_b_name,
+            "execution_order": exec_order,
+            "warnings": warnings,
+            "status": "running",
+            "trace_a": [],
+            "trace_b": [],
+        }
+        while len(app.state.compare_groups) > 50:
+            oldest_cmp = next(iter(app.state.compare_groups))
+            if oldest_cmp != compare_group_id:
+                app.state.compare_groups.pop(oldest_cmp, None)
+            else:
+                break
+
+        bypass_a = {n.id for n in graph_a.nodes} if payload.bypass_cache else set()
+        bypass_b = {n.id for n in graph_b.nodes} if payload.bypass_cache else set()
+        run_cache = BoundedNodeCache() if payload.bypass_cache else app.state.node_cache
+        run_cache_timings = {} if payload.bypass_cache else app.state.node_cache_timings
+
+        async def _run_variant(
+            variant_graph: GraphDefinition,
+            v_run_id: str,
+            v_id: str,
+            bypass_nodes: set[str],
+            trace_sink: list[dict[str, Any]],
+        ) -> None:
+            executor = Executor(
+                graph=variant_graph,
+                registry=app.state.registry,
+                store=app.state.store,
+                cache=run_cache,
+                cache_timings=run_cache_timings,
+                runtime_secrets=app.state.runtime_secrets,
+                bypass_cache_nodes=bypass_nodes,
+                uncacheable_node_types=set(_UNCACHEABLE_NODE_TYPES),
+                variant_id=v_id,
+                compare_group_id=compare_group_id,
+                workflow_id=payload.workflow_id,
+                default_lancedb_uri=app.state.default_lancedb_uri,
+                trace_collector=trace_sink,
+            )
+
+            def _emit(ev: RunEvent) -> None:
+                _broadcast_event(v_run_id, ev)
+
+            await executor.acompile_and_run(payload.inputs, run_id=v_run_id, emit=_emit)
+
+        cmp_meta = app.state.compare_groups[compare_group_id]
+        trace_a_sink: list[dict[str, Any]] = cmp_meta["trace_a"]
+        trace_b_sink: list[dict[str, Any]] = cmp_meta["trace_b"]
+        first_spec = (
+            (graph_b, run_b_id, payload.variant_b_id or "variant_b", bypass_b, trace_b_sink)
+            if exec_order == "ba"
+            else (graph_a, run_a_id, payload.variant_a_id or "variant_a", bypass_a, trace_a_sink)
+        )
+        second_spec = (
+            (graph_a, run_a_id, payload.variant_a_id or "variant_a", bypass_a, trace_a_sink)
+            if exec_order == "ba"
+            else (graph_b, run_b_id, payload.variant_b_id or "variant_b", bypass_b, trace_b_sink)
+        )
+
+        async def _execute_compare() -> None:
+            meta = app.state.compare_groups[compare_group_id]
+            had_error = False
+            try:
+                task_1 = asyncio.create_task(_run_variant(*first_spec))
+                app.state.active_tasks[first_spec[1]] = task_1
+                try:
+                    await task_1
+                except Exception:
+                    if compare_group_id in app.state.cancelled_compares or task_1.cancelled():
+                        raise
+                    had_error = True
+                finally:
+                    app.state.active_tasks.pop(first_spec[1], None)
+
+                if compare_group_id in app.state.cancelled_compares:
+                    meta["status"] = "cancelled"
+                    return
+
+                task_2 = asyncio.create_task(_run_variant(*second_spec))
+                app.state.active_tasks[second_spec[1]] = task_2
+                try:
+                    await task_2
+                except Exception:
+                    if compare_group_id in app.state.cancelled_compares or task_2.cancelled():
+                        raise
+                    had_error = True
+                finally:
+                    app.state.active_tasks.pop(second_spec[1], None)
+
+                if compare_group_id in app.state.cancelled_compares:
+                    meta["status"] = "cancelled"
+                elif had_error:
+                    meta["status"] = "error"
+                else:
+                    meta["status"] = "finished"
+            except asyncio.CancelledError:
+                meta["status"] = "cancelled"
+                raise
+            finally:
+                app.state.compare_tasks.pop(compare_group_id, None)
+
+        compare_task = asyncio.create_task(_execute_compare())
+        app.state.compare_tasks[compare_group_id] = compare_task
+
+        if not payload.wait:
+            compare_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            return {
+                "compare_group_id": compare_group_id,
+                "run_a_id": run_a_id,
+                "run_b_id": run_b_id,
+                "variant_a_name": payload.variant_a_name,
+                "variant_b_name": payload.variant_b_name,
+                "execution_order": exec_order,
+                "status": "running",
+                "warnings": warnings,
+            }
+
+        try:
+            await compare_task
+        except asyncio.CancelledError:
+            raise HTTPException(status_code=499, detail="Compare cancelled")
+        return _build_compare_response(compare_group_id)
+
+    @app.get("/compare/{compare_group_id}", dependencies=[Depends(verify_token)])
+    async def get_compare_group(compare_group_id: str) -> dict[str, Any]:
+        return _build_compare_response(compare_group_id)
+
+    @app.post("/compare/{compare_group_id}/cancel", dependencies=[Depends(verify_token)])
+    async def cancel_compare_group(compare_group_id: str) -> dict[str, str]:
+        meta = app.state.compare_groups.get(compare_group_id)
+        if not meta and not app.state.store.get_runs_by_compare_group(compare_group_id):
+            raise HTTPException(status_code=404, detail="Compare group not found")
+
+        _mark_compare_cancelled(compare_group_id)
+        if meta:
+            meta["status"] = "cancelled"
+            for rid in (meta.get("run_a_id"), meta.get("run_b_id")):
+                if rid:
+                    sub = app.state.active_tasks.get(rid)
+                    if sub and not sub.done():
+                        sub.cancel()
+
+        task = app.state.compare_tasks.get(compare_group_id)
+        if task and not task.done():
+            task.cancel()
+        return {"status": "cancelled", "compare_group_id": compare_group_id}
+
+    # -- WebSocket Event Streaming ---------------------------------------------
+
+    @app.websocket("/runs/{run_id}/events")
+    async def run_events_ws(
+        websocket: WebSocket,
+        run_id: str,
+        ws_ticket: str | None = None,
+        since_seq: int | None = None,
+    ):
+        raw_ws_host = websocket.headers.get("host")
+        ws_host = _extract_host_without_port(raw_ws_host)
+        if not raw_ws_host or ws_host not in app.state.allowed_hosts:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+        if not _is_loopback_origin(websocket.headers.get("origin")):
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+
+        authenticated = False
+        auth_header = websocket.headers.get("authorization")
+        if auth_header and auth_header.startswith("Bearer "):
+            presented_bearer = auth_header[7:]
+            authenticated = secrets.compare_digest(presented_bearer, app.state.token)
+        elif ws_ticket:
+            entry = app.state.ws_tickets.pop(ws_ticket, None)
+            if entry is not None:
+                bound_run_id, expires_at = entry
+                if expires_at > time.monotonic() and secrets.compare_digest(bound_run_id, run_id):
+                    authenticated = True
+
+        if not authenticated:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+
+        await websocket.accept()
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[RunEvent] = asyncio.Queue()
+        subscriber = (loop, queue)
+        effective_since = max(0, since_seq) if since_seq is not None else 0
+
+        stream_lock = _get_event_stream_lock(run_id)
+        with stream_lock:
+            app.state.active_event_queues.setdefault(run_id, []).append(subscriber)
+            buffered = list(app.state.event_history.get(run_id, []))
+            current_seq = app.state.event_seq.get(run_id, 0)
+            oldest_seq = app.state.event_oldest_seq.get(run_id, 1)
+            history_in_memory = run_id in app.state.event_history
+
+        db_exists = (
+            app.state.store.get_run(run_id) is not None if not history_in_memory else False
+        )
+        has_unsequenced = any(ev.seq is None for ev in buffered)
+        history_lost = (not history_in_memory) and db_exists
+        replay_complete = (
+            not history_lost
+            and not has_unsequenced
+            and (oldest_seq <= effective_since + 1)
+        )
+        replay_notice = {
+            "type": "replay_status",
+            "run_id": run_id,
+            "replay_complete": replay_complete,
+            "oldest_available_seq": oldest_seq if current_seq > 0 else None,
+            "latest_seq": current_seq,
+        }
+
+        try:
+            await websocket.send_text(json.dumps(replay_notice))
+            last_sent_seq = effective_since
+            for event in buffered:
+                if event.seq is not None and event.seq <= last_sent_seq:
+                    continue
+                if event.seq is not None and event.seq > last_sent_seq:
+                    last_sent_seq = event.seq
+                await websocket.send_text(event.model_dump_json())
+
+            while True:
+                event = await queue.get()
+                if event.seq is not None and event.seq <= last_sent_seq:
+                    continue
+                if event.seq is not None and event.seq > last_sent_seq:
+                    last_sent_seq = event.seq
+                await websocket.send_text(event.model_dump_json())
+        except WebSocketDisconnect:
+            pass
+        finally:
+            queues = app.state.active_event_queues.get(run_id)
+            if queues and subscriber in queues:
+                queues.remove(subscriber)
+                if not queues:
+                    app.state.active_event_queues.pop(run_id, None)
+                    with app.state.event_locks_guard:
+                        if (
+                            run_id not in app.state.event_history
+                            and run_id not in app.state.active_tasks
+                        ):
+                            app.state.event_locks.pop(run_id, None)
+
+    return app

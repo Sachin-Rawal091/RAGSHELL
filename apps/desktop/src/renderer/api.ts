@@ -1,0 +1,595 @@
+import {
+  CompareGroupDetail,
+  CompareStartResponse,
+  GraphDefinition,
+  NodeManifest,
+  ProviderCatalogResponse,
+  ProviderModelsResponse,
+  ProviderProfileRecord,
+  ProviderTestResult,
+  ReplayStatusEvent,
+  RunDetailsResponse,
+  RunEvent,
+  RunPurgeResponse,
+  SavedWorkflowRecord,
+  SdkConsentDetails,
+  SelectPathOptions,
+  SubscribeRunEventsOptions,
+  VariantRecord,
+  WorkerLogsResponse,
+  WorkflowSummary,
+  WorkflowTemplateDetail,
+  WorkflowTemplateSummary,
+  WrappedWorkerRecord,
+} from "./types";
+
+declare global {
+  interface Window {
+    ragshellApi?: {
+      getEngineConfig: () => Promise<{ apiUrl: string; token: string }>;
+      selectPath?: (options: SelectPathOptions) => Promise<string | null>;
+      authorizeTypedPath?: (payload: {
+        targetPath: string;
+        mode: "directory" | "file";
+      }) => Promise<{ approved: boolean; pathCanon?: string }>;
+      isKeychainAvailable?: () => Promise<{
+        available: boolean;
+        backend?: string | null;
+        isWeakFallback?: boolean;
+        corruptedError?: string | null;
+      }>;
+      saveSecret?: (secretRef: string, value: string) => Promise<{ ok: boolean }>;
+      deleteSecret?: (secretRef: string) => Promise<{ ok: boolean }>;
+      confirmWorkflowTrust?: (payload: {
+        workflowId?: string | null;
+        trustHash: string;
+      }) => Promise<{ approved: boolean }>;
+      approveWorker?: (payload: { workerId: string; installSdk?: boolean }) => Promise<unknown>;
+      scaffoldWorker?: (payload: {
+        repo_path: string;
+        filename?: string;
+        node_id?: string;
+      }) => Promise<{ file_path: string; filename: string; created?: boolean }>;
+    };
+  }
+}
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  payload?: Record<string, unknown>;
+
+  constructor(status: number, message: string, payload?: Record<string, unknown>) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.payload = payload;
+    if (payload && typeof payload.code === "string") {
+      this.code = payload.code;
+    }
+  }
+}
+
+/**
+ * Open a native OS directory or file dialog via Electron main IPC.
+ * Returns null if canceled by the user.
+ */
+export async function selectLocalPath(options: SelectPathOptions): Promise<string | null> {
+  if (!window.ragshellApi?.selectPath) {
+    console.warn("Native path dialog is unavailable outside the Electron desktop shell.");
+    return null;
+  }
+  return window.ragshellApi.selectPath(options);
+}
+
+export async function authorizeTypedLocalPath(
+  targetPath: string,
+  mode: "directory" | "file"
+): Promise<{ approved: boolean; pathCanon?: string }> {
+  if (!window.ragshellApi?.authorizeTypedPath) {
+    return { approved: false };
+  }
+  return window.ragshellApi.authorizeTypedPath({ targetPath, mode });
+}
+
+let cachedConfig: { apiUrl: string; token: string } | null = null;
+
+export async function getEngineConfig(): Promise<{ apiUrl: string; token: string }> {
+  if (cachedConfig) return cachedConfig;
+  if (window.ragshellApi) {
+    cachedConfig = await window.ragshellApi.getEngineConfig();
+    return cachedConfig;
+  }
+  const devEnv = (import.meta as unknown as { env?: Record<string, string | boolean | undefined> }).env;
+  if (devEnv?.DEV && typeof devEnv.VITE_DEV_ENGINE_TOKEN === "string" && devEnv.VITE_DEV_ENGINE_TOKEN) {
+    return {
+      apiUrl:
+        typeof devEnv.VITE_DEV_ENGINE_URL === "string" && devEnv.VITE_DEV_ENGINE_URL
+          ? devEnv.VITE_DEV_ENGINE_URL
+          : "http://127.0.0.1:8000",
+      token: devEnv.VITE_DEV_ENGINE_TOKEN,
+    };
+  }
+  throw new Error("Ragshell engine IPC bridge is unavailable outside the Electron desktop shell.");
+}
+
+async function request(endpoint: string, options: RequestInit = {}): Promise<any> {
+  const { apiUrl, token } = await getEngineConfig();
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${token}`,
+    ...(options.headers || {}),
+  };
+  const response = await fetch(`${apiUrl}${endpoint}`, {
+    ...options,
+    headers,
+  });
+  if (!response.ok) {
+    const errorText = await response.text();
+    let parsed: Record<string, unknown> | undefined;
+    try {
+      const candidate = JSON.parse(errorText);
+      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+        parsed = candidate as Record<string, unknown>;
+      }
+    } catch {
+      parsed = undefined;
+    }
+    throw new ApiError(response.status, `API Error ${response.status}: ${errorText}`, parsed);
+  }
+  return response.json();
+}
+
+export async function executeWithTrustPrompt<T>(fn: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (
+        err instanceof ApiError &&
+        err.status === 403 &&
+        err.code === "WORKFLOW_UNTRUSTED" &&
+        window.ragshellApi?.confirmWorkflowTrust &&
+        typeof err.payload?.trust_hash === "string"
+      ) {
+        const res = await window.ragshellApi.confirmWorkflowTrust({
+          workflowId: typeof err.payload.workflow_id === "string" ? err.payload.workflow_id : null,
+          trustHash: err.payload.trust_hash,
+        });
+        if (res.approved) {
+          continue;
+        }
+        throw new Error("Execution canceled: privileged workflow was not approved.");
+      }
+      throw err;
+    }
+  }
+  throw new Error("Workflow trust confirmation failed.");
+}
+
+export async function fetchNodes(): Promise<NodeManifest[]> {
+  return request("/nodes");
+}
+
+export async function listWorkflows(): Promise<WorkflowSummary[]> {
+  return request("/workflows");
+}
+
+export async function getWorkflow(id: string): Promise<SavedWorkflowRecord> {
+  return request(`/workflows/${encodeURIComponent(id)}`);
+}
+
+export async function saveWorkflow(
+  id: string,
+  name: string,
+  graph: GraphDefinition,
+  mode = "query"
+): Promise<{ status: string; id: string }> {
+  return request(`/workflows/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify({ name, graph, mode }),
+  });
+}
+
+export async function renameWorkflow(
+  id: string,
+  name: string
+): Promise<{ status: string } & WorkflowSummary> {
+  return request(`/workflows/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ name }),
+  });
+}
+
+export async function deleteWorkflow(id: string): Promise<{ status: string; id: string }> {
+  return request(`/workflows/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function fetchTemplates(): Promise<WorkflowTemplateSummary[]> {
+  return request("/templates");
+}
+
+export async function fetchTemplate(id: string): Promise<WorkflowTemplateDetail> {
+  return request(`/templates/${encodeURIComponent(id)}`);
+}
+
+export async function fetchIndices(): Promise<any[]> {
+  return request("/indices");
+}
+
+export async function deleteIndex(collectionName: string): Promise<any> {
+  return request(`/indices/${encodeURIComponent(collectionName)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function fetchProviderCatalog(): Promise<ProviderCatalogResponse> {
+  return request("/providers/catalog");
+}
+
+export async function saveProviderProfile(
+  profileId: string,
+  payload: { provider: string; base_url?: string | null; secret_ref?: string | null }
+): Promise<{ status: string; id: string }> {
+  return request(`/providers/${encodeURIComponent(profileId)}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteProviderProfile(
+  profileId: string
+): Promise<{ status: string; id: string }> {
+  return request(`/providers/${encodeURIComponent(profileId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function discoverProviderModels(
+  profileId: string
+): Promise<ProviderModelsResponse> {
+  return request(`/providers/${encodeURIComponent(profileId)}/models`);
+}
+
+export async function testProviderConnection(payload: {
+  provider: string;
+  base_url?: string | null;
+  profile_id?: string | null;
+  api_key?: string | null;
+}): Promise<ProviderTestResult> {
+  return request("/providers/test", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function reloadEnvFile(): Promise<{
+  env_file: string | null;
+  profiles: ProviderProfileRecord[];
+}> {
+  return request("/providers/reload-env", {
+    method: "POST",
+  });
+}
+
+function rethrowSecretIpcError(err: unknown): never {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/No handler registered/i.test(msg)) {
+    throw new Error(
+      "Ragshell desktop main process needs a restart to load Keychain IPC handlers. Fully close the window and run 'npm start' again (or use .env)."
+    );
+  }
+  throw err instanceof Error ? err : new Error(msg);
+}
+
+export async function isKeychainAvailable(): Promise<{
+  available: boolean;
+  backend?: string | null;
+  isWeakFallback?: boolean;
+  corruptedError?: string | null;
+  needsRestart?: boolean;
+}> {
+  if (!window.ragshellApi?.isKeychainAvailable) {
+    return { available: false };
+  }
+  try {
+    const res = await window.ragshellApi.isKeychainAvailable();
+    return {
+      available: Boolean(res?.available),
+      backend: res?.backend ?? null,
+      isWeakFallback: Boolean(res?.isWeakFallback),
+      corruptedError: res?.corruptedError ?? null,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      available: false,
+      needsRestart: /No handler registered/i.test(msg),
+    };
+  }
+}
+
+async function invokeKeychainSecretOp<T>(fn: (() => Promise<T>) | undefined): Promise<void> {
+  if (!fn) {
+    throw new Error("Keychain secret storage is unavailable outside the Electron desktop shell.");
+  }
+  try {
+    await fn();
+  } catch (err) {
+    rethrowSecretIpcError(err);
+  }
+}
+
+export async function saveProviderSecret(secretRef: string, value: string): Promise<void> {
+  const saveSecret = window.ragshellApi?.saveSecret;
+  await invokeKeychainSecretOp(saveSecret ? () => saveSecret(secretRef, value) : undefined);
+}
+
+export async function deleteProviderSecret(secretRef: string): Promise<void> {
+  const deleteSecret = window.ragshellApi?.deleteSecret;
+  await invokeKeychainSecretOp(deleteSecret ? () => deleteSecret(secretRef) : undefined);
+}
+
+export async function purgeRuns(payload: {
+  dry_run?: boolean;
+  older_than_days?: number;
+  keep_latest?: number;
+  status?: string;
+}): Promise<RunPurgeResponse> {
+  return request("/runs/purge", {
+    method: "POST",
+    body: JSON.stringify({ dry_run: true, ...payload }),
+  });
+}
+
+export async function startRun(
+  graph: GraphDefinition,
+  inputs: Record<string, any>,
+  options: {
+    workflowId?: string;
+    runId?: string;
+    wait?: boolean;
+    fromNodeId?: string;
+    bypassCache?: boolean;
+  } = {}
+): Promise<{ run_id: string; status?: string; result?: any }> {
+  return request("/runs", {
+    method: "POST",
+    body: JSON.stringify({
+      graph,
+      inputs,
+      workflow_id: options.workflowId,
+      run_id: options.runId,
+      wait: options.wait ?? false,
+      from_node_id: options.fromNodeId,
+      bypass_cache: options.bypassCache ?? false,
+    }),
+  });
+}
+
+export async function cancelRun(runId: string): Promise<{ status: string; run_id: string }> {
+  return request(`/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: "POST",
+  });
+}
+
+export async function getRunDetails(runId: string): Promise<RunDetailsResponse> {
+  return request(`/runs/${encodeURIComponent(runId)}`);
+}
+
+export type { SubscribeRunEventsOptions };
+
+export async function subscribeToRunEvents(
+  runId: string,
+  onEvent: (event: RunEvent) => void,
+  onError?: (err: any) => void,
+  options?: SubscribeRunEventsOptions
+): Promise<WebSocket> {
+  const { apiUrl } = await getEngineConfig();
+  const ticketRes = (await request("/ws-ticket", {
+    method: "POST",
+    body: JSON.stringify({ run_id: runId }),
+  })) as { ticket: string };
+  const wsUrl = apiUrl.replace(/^http/, "ws");
+  const sinceParam =
+    typeof options?.sinceSeq === "number" && options.sinceSeq > 0
+      ? `&since_seq=${Math.floor(options.sinceSeq)}`
+      : "";
+  const ws = new WebSocket(
+    `${wsUrl}/runs/${encodeURIComponent(runId)}/events?ws_ticket=${encodeURIComponent(
+      ticketRes.ticket
+    )}${sinceParam}`
+  );
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finishOpen = () => {
+      if (!settled) {
+        settled = true;
+        resolve(ws);
+      }
+    };
+
+    const timer = setTimeout(finishOpen, 1500);
+
+    ws.onopen = () => {
+      clearTimeout(timer);
+      finishOpen();
+    };
+
+    ws.onmessage = (msg) => {
+      try {
+        const data = JSON.parse(msg.data);
+        if (data && data.type === "replay_status") {
+          options?.onReplayStatus?.(data as ReplayStatusEvent);
+          return;
+        }
+        onEvent(data);
+      } catch (e) {
+        console.error("Failed to parse WebSocket run event:", e);
+      }
+    };
+
+    ws.onerror = (err) => {
+      clearTimeout(timer);
+      if (onError) onError(err);
+      finishOpen();
+    };
+
+    ws.onclose = (evt) => {
+      clearTimeout(timer);
+      options?.onClose?.({
+        code: evt.code,
+        reason: evt.reason,
+        wasClean: evt.wasClean,
+      });
+      finishOpen();
+    };
+  });
+}
+
+// -- Variants & Compare Mode (Phase 4 Milestone 1) ----------------------------
+
+export async function listWorkflowVariants(workflowId: string): Promise<VariantRecord[]> {
+  return request(`/workflows/${encodeURIComponent(workflowId)}/variants`);
+}
+
+export async function saveWorkflowVariant(
+  workflowId: string,
+  variantId: string,
+  payload: { name: string; overrides: Record<string, Record<string, unknown>> },
+): Promise<VariantRecord> {
+  return request(
+    `/workflows/${encodeURIComponent(workflowId)}/variants/${encodeURIComponent(variantId)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function deleteWorkflowVariant(
+  workflowId: string,
+  variantId: string,
+): Promise<{ status: string }> {
+  return request(
+    `/workflows/${encodeURIComponent(workflowId)}/variants/${encodeURIComponent(variantId)}`,
+    {
+      method: "DELETE",
+    },
+  );
+}
+
+export async function startCompare(payload: {
+  graph: GraphDefinition;
+  inputs: Record<string, unknown>;
+  workflow_id?: string | null;
+  variant_a_id?: string | null;
+  variant_a_name?: string;
+  variant_a_overrides?: Record<string, Record<string, unknown>>;
+  variant_b_id?: string | null;
+  variant_b_name?: string;
+  variant_b_overrides?: Record<string, Record<string, unknown>>;
+  bypass_cache?: boolean;
+  execution_order?: "ab" | "ba";
+  wait?: boolean;
+}): Promise<CompareStartResponse> {
+  return request("/compare", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getCompareGroup(compareGroupId: string): Promise<CompareGroupDetail> {
+  return request(`/compare/${encodeURIComponent(compareGroupId)}`);
+}
+
+export async function cancelCompareGroup(
+  compareGroupId: string,
+): Promise<{ status: string; compare_group_id: string }> {
+  return request(`/compare/${encodeURIComponent(compareGroupId)}/cancel`, {
+    method: "POST",
+  });
+}
+
+// -- Wrapped External Python Repo Workers (Phase 4 Milestones 2a & 2b) -------
+
+export async function fetchWorkers(): Promise<WrappedWorkerRecord[]> {
+  return request("/workers");
+}
+
+export async function scaffoldWorker(payload: {
+  repo_path: string;
+  filename?: string;
+  node_id?: string;
+}): Promise<{ file_path: string; filename: string; created?: boolean }> {
+  if (!window.ragshellApi?.scaffoldWorker) {
+    throw new Error("Worker scaffolding requires the Electron desktop shell confirmation bridge.");
+  }
+  return window.ragshellApi.scaffoldWorker(payload);
+}
+
+export type RegisterWorkerResult =
+  | { ok: true; worker: WrappedWorkerRecord }
+  | { ok: false; consent: SdkConsentDetails };
+
+export async function registerWorker(payload: {
+  repo_path: string;
+  worker_id?: string;
+  name?: string;
+  entrypoint?: string;
+  command?: string[];
+  python_path?: string;
+  cwd?: string;
+  secret_refs?: string[];
+  env_passthrough?: string[];
+  allow_proxy_env?: boolean;
+  install_sdk?: boolean;
+  cacheable?: boolean;
+}): Promise<RegisterWorkerResult> {
+  try {
+    const worker = (await request("/workers/register", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    })) as WrappedWorkerRecord;
+    return { ok: true, worker };
+  } catch (err) {
+    if (
+      err instanceof ApiError &&
+      err.status === 409 &&
+      err.payload &&
+      err.payload.code === "SDK_NOT_INSTALLED"
+    ) {
+      return { ok: false, consent: err.payload as unknown as SdkConsentDetails };
+    }
+    throw err;
+  }
+}
+
+export async function approveWorker(
+  workerId: string,
+  installSdk = false,
+): Promise<WrappedWorkerRecord> {
+  if (!window.ragshellApi?.approveWorker) {
+    throw new Error("Worker approval requires the Electron desktop shell confirmation bridge.");
+  }
+  return (await window.ragshellApi.approveWorker({
+    workerId,
+    installSdk,
+  })) as WrappedWorkerRecord;
+}
+
+export async function fetchWorkerLogs(workerId: string): Promise<WorkerLogsResponse> {
+  return request(`/workers/${encodeURIComponent(workerId)}/logs`);
+}
+
+export async function deleteWorker(
+  workerId: string,
+): Promise<{ status: string; worker_id: string }> {
+  return request(`/workers/${encodeURIComponent(workerId)}`, {
+    method: "DELETE",
+  });
+}
+

@@ -1,0 +1,82 @@
+{
+  "properties": {
+    "provider_profile": {
+      "default": "auto",
+      "description": "Provider profile ('auto' infers from model prefix & .env, or select a saved Local Ollama / Cloud profile)",
+      "format": "provider_profile",
+      "title": "Provider Profile",
+      "type": "string"
+    },
+    "model": {
+      "default": "ollama/llama3.1:8b",
+      "description": "Model identifier (e.g. ollama/llama3.1:8b, gemini/gemini-3.5-flash-lite, groq/llama-3.3-70b-versatile, gpt-5.4-mini, anthropic/claude-sonnet-4-6, openrouter/openai/gpt-5.4-mini)",
+      "format": "llm_model",
+      "title": "Model",
+      "type": "string"
+    },
+    "api_base": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional endpoint override (e.g. http://127.0.0.1:11434 for Ollama)",
+      "title": "Api Base"
+    },
+    "temperature": {
+      "default": 0.2,
+      "maximum": 2.0,
+      "minimum": 0.0,
+      "title": "Temperature",
+      "type": "number"
+    },
+    "max_tokens": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Max Tokens"
+    },
+    "streaming": {
+      "default": true,
+      "description": "Stream tokens to UI in real time",
+      "title": "Streaming",
+      "type": "boolean"
+    },
+    "timeout_seconds": {
+      "default": 300.0,
+      "description": "Total timeout in seconds (supports slow local Ollama & reasoning models)",
+      "maximum": 3600.0,
+      "minimum": 0.1,
+      "title": "Timeout Seconds",
+      "type": "number"
+    },
+    "idle_timeout_seconds": {
+      "default": 60.0,
+      "description": "Max idle gap in seconds between streamed chunks",
+      "maximum": 600.0,
+      "minimum": 0.1,
+      "title": "Idle Timeout Seconds",
+      "type": "number"
+    },
+    "max_retries": {
+      "default": 2,
+      "description": "Retries after initial attempt for transient pre-output 429/503/network errors",
+      "maximum": 5,
+      "minimum": 0,
+      "title": "Max Retries",
+      "type": "integer"
+    }
+  },
+  "title": "LiteLLMConfig",
+  "type": "object"
+}

@@ -1,0 +1,40 @@
+{
+  "$defs": {
+    "Modality": {
+      "enum": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "title": "Modality",
+      "type": "string"
+    }
+  },
+  "description": "Compares (modality, embedder_model, dimension, chunker_hash).\n\nA mismatch between ingestion-time and query-time fingerprints\nblocks the run with a re-index action.",
+  "properties": {
+    "modality": {
+      "$ref": "#/$defs/Modality"
+    },
+    "embedder_model": {
+      "title": "Embedder Model",
+      "type": "string"
+    },
+    "dimension": {
+      "title": "Dimension",
+      "type": "integer"
+    },
+    "chunker_hash": {
+      "title": "Chunker Hash",
+      "type": "string"
+    }
+  },
+  "required": [
+    "modality",
+    "embedder_model",
+    "dimension",
+    "chunker_hash"
+  ],
+  "title": "EmbeddingFingerprint",
+  "type": "object"
+}

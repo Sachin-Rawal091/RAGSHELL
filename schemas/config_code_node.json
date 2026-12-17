@@ -1,0 +1,30 @@
+{
+  "description": "Configuration for ``code_node``.",
+  "properties": {
+    "code": {
+      "default": "def run(inputs: dict, config: dict) -> dict:\n    \"\"\"Transform pipeline inputs and return a dict keyed by output port names.\"\"\"\n    query = inputs.get(\"query\", \"\")\n    return {\"answer\": f\"Processed: {query}\"}\n",
+      "description": "Python snippet defining run(inputs, config) -> dict (trusted code only)",
+      "format": "code_python",
+      "title": "Code",
+      "type": "string"
+    },
+    "timeout_seconds": {
+      "default": 5.0,
+      "description": "Maximum execution wall time in seconds before process-tree termination",
+      "maximum": 60.0,
+      "minimum": 0.5,
+      "title": "Timeout Seconds",
+      "type": "number"
+    },
+    "max_output_bytes": {
+      "default": 5242880,
+      "description": "Maximum serialized JSON output size in bytes (default 5 MiB)",
+      "maximum": 10485760,
+      "minimum": 1024,
+      "title": "Max Output Bytes",
+      "type": "integer"
+    }
+  },
+  "title": "CodeNodeConfig",
+  "type": "object"
+}

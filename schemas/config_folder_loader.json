@@ -1,0 +1,58 @@
+{
+  "description": "Configuration for folder loader node.",
+  "properties": {
+    "folder_path": {
+      "default": "./data",
+      "description": "Path to folder containing documents",
+      "format": "directory",
+      "title": "Folder Path",
+      "type": "string"
+    },
+    "glob_pattern": {
+      "default": "*",
+      "description": "Glob pattern to match files",
+      "title": "Glob Pattern",
+      "type": "string"
+    },
+    "recursive": {
+      "default": true,
+      "description": "Whether to scan recursively",
+      "title": "Recursive",
+      "type": "boolean"
+    },
+    "include_extensions": {
+      "default": [
+        ".pdf",
+        ".txt",
+        ".md",
+        ".markdown",
+        ".json",
+        ".csv"
+      ],
+      "description": "Allowed file extensions",
+      "items": {
+        "type": "string"
+      },
+      "title": "Include Extensions",
+      "type": "array"
+    },
+    "max_file_bytes": {
+      "default": 52428800,
+      "description": "Maximum size per file in bytes before failing (default 50 MiB)",
+      "maximum": 524288000,
+      "minimum": 1024,
+      "title": "Max File Bytes",
+      "type": "integer"
+    },
+    "max_files": {
+      "default": 500,
+      "description": "Maximum matching files processed per folder load",
+      "maximum": 10000,
+      "minimum": 1,
+      "title": "Max Files",
+      "type": "integer"
+    }
+  },
+  "title": "FolderLoaderConfig",
+  "type": "object"
+}

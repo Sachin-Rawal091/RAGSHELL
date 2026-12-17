@@ -1,0 +1,29 @@
+{
+  "name": "ragshell-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "build:electron": "node scripts/build-electron.js",
+    "test": "tsc -p tsconfig.test.json && node --test node_modules/.cache/ragshell-tests/tests/browseAndIngestion.test.js node_modules/.cache/ragshell-tests/tests/securityHardening.test.js node_modules/.cache/ragshell-tests/tests/edgeUtils.test.js node_modules/.cache/ragshell-tests/tests/secretStore.test.js node_modules/.cache/ragshell-tests/tests/graphConversion.test.js node_modules/.cache/ragshell-tests/tests/compareUtils.test.js node_modules/.cache/ragshell-tests/tests/historyUtils.test.js node_modules/.cache/ragshell-tests/tests/reviewFixes.test.js node_modules/.cache/ragshell-tests/tests/chatUtils.test.js node_modules/.cache/ragshell-tests/tests/sessionUtils.test.js node_modules/.cache/ragshell-tests/tests/chunkerUi.test.js node_modules/.cache/ragshell-tests/tests/modeRunState.test.js node_modules/.cache/ragshell-tests/tests/runController.test.js",
+    "start": "node scripts/start.js"
+  },
+  "dependencies": {
+    "@xyflow/react": "^12.4.2",
+    "lucide-react": "^0.475.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.1",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^45.7.0",
+    "esbuild": "^0.25.12",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  }
+}

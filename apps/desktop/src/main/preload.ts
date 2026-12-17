@@ -1,0 +1,47 @@
+import { contextBridge, ipcRenderer } from "electron";
+import type { SelectPathOptions } from "./pathDialog";
+
+export type { DialogFilter, SelectPathMode, SelectPathOptions } from "./pathDialog";
+
+export interface RagshellApi {
+  getEngineConfig: () => Promise<{ apiUrl: string; token: string }>;
+  selectPath: (options: SelectPathOptions) => Promise<string | null>;
+  authorizeTypedPath: (payload: {
+    targetPath: string;
+    mode: "directory" | "file";
+  }) => Promise<{ approved: boolean; pathCanon?: string }>;
+  isKeychainAvailable: () => Promise<{
+    available: boolean;
+    backend?: string | null;
+    isWeakFallback?: boolean;
+    corruptedError?: string | null;
+  }>;
+  saveSecret: (secretRef: string, value: string) => Promise<{ ok: boolean }>;
+  deleteSecret: (secretRef: string) => Promise<{ ok: boolean }>;
+  confirmWorkflowTrust: (payload: {
+    workflowId?: string | null;
+    trustHash: string;
+  }) => Promise<{ approved: boolean }>;
+  approveWorker: (payload: { workerId: string; installSdk?: boolean }) => Promise<unknown>;
+  scaffoldWorker: (payload: {
+    repo_path: string;
+    filename?: string;
+    node_id?: string;
+  }) => Promise<{ file_path: string; filename: string; created?: boolean }>;
+}
+
+const api: RagshellApi = {
+  getEngineConfig: () => ipcRenderer.invoke("get-engine-config"),
+  selectPath: (options: SelectPathOptions) => ipcRenderer.invoke("select-path", options),
+  authorizeTypedPath: (payload) => ipcRenderer.invoke("authorize-typed-path", payload),
+  isKeychainAvailable: () => ipcRenderer.invoke("is-keychain-available"),
+  saveSecret: (secretRef: string, value: string) =>
+    ipcRenderer.invoke("save-secret", { secretRef, value }),
+  deleteSecret: (secretRef: string) =>
+    ipcRenderer.invoke("delete-secret", { secretRef }),
+  confirmWorkflowTrust: (payload) => ipcRenderer.invoke("confirm-workflow-trust", payload),
+  approveWorker: (payload) => ipcRenderer.invoke("approve-worker", payload),
+  scaffoldWorker: (payload) => ipcRenderer.invoke("scaffold-worker", payload),
+};
+
+contextBridge.exposeInMainWorld("ragshellApi", api);
