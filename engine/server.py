@@ -286,6 +286,8 @@ class JudgeGrantRequest(BaseModel):
     model: str
     api_base: str | None = None
     ttl_seconds: int = Field(default=900, ge=30, le=1800)
+    workflow_a_ref: str | None = None
+    workflow_b_ref: str | None = None
 
 
 class ComparisonPreviewRequest(BaseModel):
@@ -1916,6 +1918,22 @@ def create_app(
     # -- Workflow Comparisons & External Judge Grants --------------------------
 
     @app.post(
+        "/internal/judge-grants/inspect",
+        dependencies=[Depends(verify_token), Depends(verify_main_secret)],
+    )
+    async def inspect_judge_grant_requirement(payload: JudgeGrantRequest) -> dict[str, Any]:
+        req_cfg = JudgeConfigSpec(
+            enabled=True,
+            provider_profile=payload.provider_profile,
+            model=payload.model,
+            api_base=payload.api_base,
+        )
+        try:
+            return inspect_judge_requirement(req_cfg, app.state.store)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post(
         "/internal/judge-grants",
         dependencies=[Depends(verify_token), Depends(verify_main_secret)],
     )
@@ -1937,6 +1955,8 @@ def create_app(
             "provider": info.get("provider"),
             "model": info.get("resolved_model"),
             "resolved_origin": info.get("resolved_origin"),
+            "workflow_a_ref": payload.workflow_a_ref,
+            "workflow_b_ref": payload.workflow_b_ref,
             "requires_external_consent": bool(info.get("requires_external_consent")),
             "data_categories": list(info.get("data_categories") or []),
             "expires_at_mono": time.monotonic() + float(payload.ttl_seconds),
@@ -1967,10 +1987,32 @@ def create_app(
             trials_by_case.setdefault(str(tr["case_id"]), []).append(tr)
         for c in cases:
             c["trials"] = trials_by_case.get(str(c["id"]), [])
+
+        stored_sv = str(row.get("scoring_version") or "")
+        stored_av = str(row.get("alignment_version") or "")
+        ver_warnings: list[str] = []
+        if stored_sv != SCORING_VERSION:
+            ver_warnings.append(
+                f"Comparison used scoring version '{stored_sv}' "
+                f"(current engine is '{SCORING_VERSION}')."
+            )
+        if stored_av != ALIGNMENT_VERSION:
+            ver_warnings.append(
+                f"Comparison used alignment version '{stored_av}' "
+                f"(current engine is '{ALIGNMENT_VERSION}')."
+            )
         return {
             **row,
             "cases": cases,
             "swaps": swaps,
+            "version_compatibility": {
+                "compatible": len(ver_warnings) == 0,
+                "scoring_version": stored_sv,
+                "current_scoring_version": SCORING_VERSION,
+                "alignment_version": stored_av,
+                "current_alignment_version": ALIGNMENT_VERSION,
+                "warnings": ver_warnings,
+            },
         }
 
     @app.post("/comparisons/preview", dependencies=[Depends(verify_token)])
@@ -2060,6 +2102,8 @@ def create_app(
                 payload.judge_config,
                 store=app.state.store,
                 judge_grants=app.state.judge_grants,
+                workflow_a_ref=wf_a["ref"],
+                workflow_b_ref=wf_b["ref"],
             )
         except JudgeAuthorizationError as exc:
             return JSONResponse(

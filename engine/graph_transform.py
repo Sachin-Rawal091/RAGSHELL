@@ -583,11 +583,13 @@ def check_graph_index_compatibility(
     retrievers = [
         n
         for n in graph.nodes
-        if n.type == "vector_retriever" and not bool(n.config.get("__bypass__", False))
+        if n.type in ("vector_retriever", "lancedb_store")
+        and not bool(n.config.get("__bypass__", False))
     ]
 
     for ret in retrievers:
-        table = str((ret.config or {}).get("table_name") or "chunks")
+        default_tbl = "default_table" if ret.type == "lancedb_store" else "chunks"
+        table = str((ret.config or {}).get("table_name") or default_tbl)
         rec = store.get_index_record(table) if hasattr(store, "get_index_record") else None
         if rec is None:
             continue

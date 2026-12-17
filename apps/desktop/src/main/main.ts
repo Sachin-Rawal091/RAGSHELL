@@ -812,26 +812,72 @@ app.whenReady().then(() => {
     if (!rawPayload || typeof rawPayload !== "object") {
       throw new Error("Invalid confirm-judge-transfer payload.");
     }
-    const { provider_profile, model, api_base, ttl_seconds } = rawPayload as {
-      provider_profile?: unknown;
-      model?: unknown;
-      api_base?: unknown;
-      ttl_seconds?: unknown;
-    };
+    const { provider_profile, model, api_base, ttl_seconds, workflow_a_ref, workflow_b_ref } =
+      rawPayload as {
+        provider_profile?: unknown;
+        model?: unknown;
+        api_base?: unknown;
+        ttl_seconds?: unknown;
+        workflow_a_ref?: unknown;
+        workflow_b_ref?: unknown;
+      };
     const modelStr = typeof model === "string" ? model.trim() : "";
     if (!modelStr) {
       throw new Error("Judge model is required.");
     }
     const profileStr = typeof provider_profile === "string" && provider_profile.trim() ? provider_profile.trim() : "auto";
+    const apiBaseStr = typeof api_base === "string" && api_base.trim() ? api_base.trim() : null;
+    const wfAStr = typeof workflow_a_ref === "string" && workflow_a_ref.trim() ? workflow_a_ref.trim() : null;
+    const wfBStr = typeof workflow_b_ref === "string" && workflow_b_ref.trim() ? workflow_b_ref.trim() : null;
     const ttl =
       typeof ttl_seconds === "number" && Number.isFinite(ttl_seconds)
         ? Math.min(1800, Math.max(30, Math.round(ttl_seconds)))
         : 900;
 
+    await waitForEngineReady();
+    const inspectRaw = await sendEngineJson(
+      "POST",
+      "/internal/judge-grants/inspect",
+      {
+        provider_profile: profileStr,
+        model: modelStr,
+        api_base: apiBaseStr,
+        ttl_seconds: ttl,
+      },
+      { "X-Ragshell-Main-Secret": mainSecret }
+    );
+    const inspected = (inspectRaw && typeof inspectRaw === "object" ? inspectRaw : {}) as Record<
+      string,
+      unknown
+    >;
+    if (!inspected.requires_external_consent) {
+      return {
+        approved: true,
+        provider: typeof inspected.provider === "string" ? inspected.provider : undefined,
+        model: typeof inspected.resolved_model === "string" ? inspected.resolved_model : modelStr,
+        resolved_origin: typeof inspected.resolved_origin === "string" ? inspected.resolved_origin : null,
+        requires_external_consent: false,
+      };
+    }
+
     const parentWindow = resolveParentWindow(event.sender);
     if (!parentWindow) {
       return { approved: false };
     }
+
+    const resolvedOriginStr =
+      typeof inspected.resolved_origin === "string" && inspected.resolved_origin
+        ? inspected.resolved_origin
+        : apiBaseStr || "Provider default HTTPS endpoint";
+    const resolvedProviderStr =
+      typeof inspected.provider === "string" && inspected.provider ? inspected.provider : profileStr;
+    const resolvedModelStr =
+      typeof inspected.resolved_model === "string" && inspected.resolved_model
+        ? inspected.resolved_model
+        : modelStr;
+    const categories = Array.isArray(inspected.data_categories)
+      ? (inspected.data_categories as unknown[]).map(String).join(", ")
+      : "queries, retrieved context, workflow outputs";
 
     const choice = await dialog.showMessageBox(parentWindow, {
       type: "warning",
@@ -842,26 +888,30 @@ app.whenReady().then(() => {
       message:
         "Sending comparison test data to an external LLM Judge transmits local data outside this machine.",
       detail: [
-        `Provider Profile: ${profileStr}`,
-        `Judge Model: ${modelStr}`,
-        api_base ? `Custom Endpoint: ${String(api_base)}` : "Endpoint: Provider default HTTPS endpoint",
-        "Data categories transmitted: user test queries, retrieved document context snippets, and both workflow outputs.",
-        "Credentials and API keys are never included in the Judge payload.",
-      ].join("\n\n"),
+        `Provider Profile: ${profileStr} (${resolvedProviderStr})`,
+        `Resolved Endpoint Origin: ${resolvedOriginStr}`,
+        `Judge Model: ${resolvedModelStr}`,
+        wfAStr || wfBStr ? `Scoped Workflows: ${wfAStr || "(selected)"} vs ${wfBStr || "(selected)"}` : null,
+        `Data Categories Transmitted: ${categories}`,
+        `Grant Lifetime: ${Math.round(ttl / 60)} min · Credentials and API keys are never included.`,
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
     });
     if (choice.response !== 0) {
       return { approved: false };
     }
 
-    await waitForEngineReady();
     const res = await sendEngineJson(
       "POST",
       "/internal/judge-grants",
       {
         provider_profile: profileStr,
         model: modelStr,
-        api_base: typeof api_base === "string" && api_base.trim() ? api_base.trim() : null,
+        api_base: apiBaseStr,
         ttl_seconds: ttl,
+        workflow_a_ref: wfAStr,
+        workflow_b_ref: wfBStr,
       },
       { "X-Ragshell-Main-Secret": mainSecret }
     );

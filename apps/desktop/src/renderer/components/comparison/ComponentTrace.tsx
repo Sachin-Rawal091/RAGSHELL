@@ -73,9 +73,24 @@ export const ComponentTrace: React.FC<ComponentTraceProps> = ({ label, traces })
                 </div>
               )}
               {isOpen && (
-                <pre className="rs-cmp-pre">
-                  {JSON.stringify(tr.outputs_preview ?? null, null, 2)}
-                </pre>
+                <div style={{ borderTop: "1px solid var(--rs-border)" }}>
+                  {tr.inputs_preview !== undefined && (
+                    <>
+                      <div style={{ padding: "4px 10px 2px", fontSize: "10px", fontWeight: 600, color: "var(--rs-fg-muted)", textTransform: "uppercase" }}>
+                        Inputs (bounded)
+                      </div>
+                      <pre className="rs-cmp-pre" style={{ borderTop: "none" }}>
+                        {JSON.stringify(tr.inputs_preview ?? null, null, 2)}
+                      </pre>
+                    </>
+                  )}
+                  <div style={{ padding: "4px 10px 2px", fontSize: "10px", fontWeight: 600, color: "var(--rs-fg-muted)", textTransform: "uppercase" }}>
+                    Outputs (bounded)
+                  </div>
+                  <pre className="rs-cmp-pre" style={{ borderTop: "none" }}>
+                    {JSON.stringify(tr.outputs_preview ?? null, null, 2)}
+                  </pre>
+                </div>
               )}
             </div>
           );

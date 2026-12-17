@@ -148,7 +148,15 @@ test("deriveDecisionNarrative excludes ambiguous components from attribution sum
     status: "finished",
     has_side_effects: false,
     created_at: "2026-12-17T00:00:00Z",
-    cases: [],
+    cases: [
+      {
+        id: "c1",
+        comparison_id: "cmp_test1",
+        case_index: 0,
+        query: "Explain RAG",
+        status: "finished",
+      },
+    ],
     swaps: [
       {
         id: "swp_ambig",
@@ -210,5 +218,5 @@ test("deriveDecisionNarrative excludes ambiguous components from attribution sum
   const narrative = deriveDecisionNarrative(mockComparison);
   assert.match(narrative.headline, /Candidate B led by \+20\.0 pts/);
   assert.equal(narrative.attributions.length, 1);
-  assert.match(narrative.attributions[0], /llm_1/);
+  assert.match(narrative.attributions[0], /On Case #1, .*llm_1/);
 });

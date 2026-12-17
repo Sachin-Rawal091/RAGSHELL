@@ -611,10 +611,11 @@ def align_workflows(
                 if i2 == i:
                     continue
                 s_rev = pure_scores[i2][j]
-                if (
-                    s_rev >= _MIN_ALIGNMENT_THRESHOLD or cand_a.type == na.type
-                ) and s_rev > runner_up:
-                    runner_up = s_rev
+                if s_rev >= _MIN_ALIGNMENT_THRESHOLD or cand_a.type == na.type:
+                    if cand_a.id not in alt_ids:
+                        alt_ids.append(cand_a.id)
+                    if s_rev > runner_up:
+                        runner_up = s_rev
 
             has_alts = len(alt_ids) > 0
             margin = conf - runner_up

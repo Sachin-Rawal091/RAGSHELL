@@ -483,6 +483,8 @@ def validate_judge_grant(
     *,
     store: RunStore,
     judge_grants: OrderedDict[str, dict[str, Any]],
+    workflow_a_ref: str | None = None,
+    workflow_b_ref: str | None = None,
 ) -> dict[str, Any]:
     """Enforce backend-scoped grant when sending queries/context/outputs to external Judge."""
     info = inspect_judge_requirement(judge_config, store)
@@ -505,6 +507,16 @@ def validate_judge_grant(
         "resolved_origin"
     ):
         raise JudgeAuthorizationError("Judge grant endpoint origin mismatch.", info=info)
+    if (
+        grant.get("workflow_a_ref")
+        and workflow_a_ref
+        and grant["workflow_a_ref"] != workflow_a_ref
+    ) or (
+        grant.get("workflow_b_ref")
+        and workflow_b_ref
+        and grant["workflow_b_ref"] != workflow_b_ref
+    ):
+        raise JudgeAuthorizationError("Judge grant workflow scope mismatch.", info=info)
     return info
 
 
@@ -553,6 +565,12 @@ def build_bounded_trace_previews(
     """Build size-bounded, secret-redacted per-component intermediate trace summaries."""
     previews: list[dict[str, Any]] = []
     for nr in node_traces:
+        ins = nr.get("inputs")
+        if isinstance(ins, str):
+            try:
+                ins = json.loads(ins)
+            except Exception:
+                ins = {"raw": ins}
         outs = nr.get("outputs")
         if isinstance(outs, str):
             try:
@@ -580,6 +598,7 @@ def build_bounded_trace_previews(
                 "request_count": nr.get("request_count", 0),
                 "cached_original_cost_usd": nr.get("cached_original_cost_usd"),
                 "cached_original_cost_source": nr.get("cached_original_cost_source"),
+                "inputs_preview": _bound_preview_value(ins, runtime_secrets=runtime_secrets),
                 "outputs_preview": _bound_preview_value(outs, runtime_secrets=runtime_secrets),
             }
         )
@@ -659,7 +678,7 @@ async def _execute_single_graph_trial(
         "run_id": run_id,
         "outcome": outcome,
         "elapsed_ms": elapsed_ms,
-        "wall_ms": telemetry.get("wall_ms") or elapsed_ms,
+        "wall_ms": telemetry["wall_ms"] if telemetry.get("wall_ms") is not None else elapsed_ms,
         "answer": answer,
         "chunks": chunks,
         "telemetry": telemetry,
@@ -673,10 +692,14 @@ def _aggregate_side_operational(trials: list[dict[str, Any]]) -> dict[str, Any]:
     if not trials:
         return {
             "succeeded": False,
+            "partial_success": False,
             "median_wall_ms": None,
             "cache_hits": 0,
             "actual_cost_usd": None,
             "cost_completeness": "unavailable",
+            "cached_original_cost_usd": 0.0,
+            "estimated_uncached_cost_usd": None,
+            "failing_nodes": [],
         }
 
     wins = [t for t in trials if t["outcome"] == "finished"]
@@ -684,16 +707,32 @@ def _aggregate_side_operational(trials: list[dict[str, Any]]) -> dict[str, Any]:
     hits = sum(int((t.get("telemetry") or {}).get("cache_hits") or 0) for t in trials)
     costs: list[float] = []
     hist_costs: list[float] = []
+    est_uncached_costs: list[float] = []
     missing_cost = False
+    missing_hist_cost = False
+    missing_est_uncached = False
+    failing_nodes: list[str] = []
     for t in trials:
         tel = t.get("telemetry") or {}
         comp = tel.get("cost_completeness")
         if comp in ("complete", "no_provider_calls") and tel.get("actual_cost_usd") is not None:
             costs.append(float(tel["actual_cost_usd"]))
         elif comp in ("partial", "unavailable"):
+            if tel.get("actual_cost_usd") is not None:
+                costs.append(float(tel["actual_cost_usd"]))
             missing_cost = True
-        if tel.get("cached_original_cost_usd") is not None:
-            hist_costs.append(float(tel["cached_original_cost_usd"]))
+        if int(tel.get("cache_hits") or 0) > 0:
+            if tel.get("cached_original_cost_usd") is not None:
+                hist_costs.append(float(tel["cached_original_cost_usd"]))
+            else:
+                missing_hist_cost = True
+        if tel.get("estimated_uncached_cost_usd") is not None:
+            est_uncached_costs.append(float(tel["estimated_uncached_cost_usd"]))
+        elif comp in ("partial", "unavailable") or int(tel.get("cache_hits") or 0) > 0:
+            missing_est_uncached = True
+        for nr in t.get("traces_preview") or []:
+            if nr.get("error") and nr.get("node_id") and nr["node_id"] not in failing_nodes:
+                failing_nodes.append(str(nr["node_id"]))
 
     return {
         "succeeded": len(wins) == len(trials) and len(trials) > 0,
@@ -706,14 +745,65 @@ def _aggregate_side_operational(trials: list[dict[str, Any]]) -> dict[str, Any]:
         "cost_completeness": "partial"
         if (missing_cost and costs)
         else ("unavailable" if missing_cost else "complete"),
-        "cached_original_cost_usd": round(sum(hist_costs), 10) if hist_costs else 0.0,
-        "failing_nodes": [
-            nr["node_id"]
-            for t in trials
-            for nr in (t.get("traces_preview") or [])
-            if nr.get("error")
-        ],
+        "cached_original_cost_usd": (
+            round(sum(hist_costs), 10)
+            if hits > 0 and not missing_hist_cost and hist_costs
+            else (0.0 if hits == 0 else None)
+        ),
+        "estimated_uncached_cost_usd": (
+            round(sum(est_uncached_costs), 10)
+            if not missing_est_uncached and est_uncached_costs
+            else None
+        ),
+        "failing_nodes": failing_nodes,
     }
+
+
+def aggregate_side_deterministic(
+    *,
+    query: str,
+    expected_answer: str | None,
+    trials: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Score each measured trial and compute median deterministic indicators + best rep."""
+    if not trials:
+        rep = {"outcome": "failed", "answer": "", "chunks": []}
+        return score_deterministic_side(
+            query=query,
+            expected_answer=expected_answer,
+            answer="",
+            chunks=[],
+            run_status="failed",
+        ), rep
+
+    # Prefer last finished trial (or last trial overall retaining upstream chunks) for Judge
+    finished_trials = [t for t in trials if t.get("outcome") == "finished"]
+    rep = finished_trials[-1] if finished_trials else trials[-1]
+
+    per_trial = [
+        score_deterministic_side(
+            query=query,
+            expected_answer=expected_answer,
+            answer=str(t.get("answer") or ""),
+            chunks=list(t.get("chunks") or []),
+            run_status=str(t.get("outcome") or "failed"),
+        )
+        for t in trials
+    ]
+    if len(per_trial) == 1:
+        return per_trial[0], rep
+
+    base = dict(per_trial[-1])
+    for metric in (
+        "query_term_overlap",
+        "answer_context_lexical_overlap",
+        "reference_match",
+        "evidence_coverage_estimate",
+        "deterministic_indicator_composite",
+    ):
+        vals = [float(d[metric]) for d in per_trial if d.get(metric) is not None]
+        base[metric] = round(statistics.median(vals), 2) if vals else None
+    return base, rep
 
 
 async def run_comparison_job(
@@ -820,6 +910,11 @@ async def run_comparison_job(
                         status=w_res["outcome"],
                         elapsed_ms=w_res["elapsed_ms"],
                         cache_hits=w_res["telemetry"].get("cache_hits", 0),
+                        traces=w_res["traces_preview"],
+                        result={
+                            "answer": w_res["answer"],
+                            "telemetry": w_res["telemetry"],
+                        },
                         error=w_res["error"],
                     )
 
@@ -947,22 +1042,12 @@ async def run_comparison_job(
                 store.update_comparison_case_status(case_row["id"], status=c_status)
                 continue
 
-            # Representative trial (last measured) for qualitative indicators & judge
-            rep_a = trials_a[-1] if trials_a else {"outcome": "failed", "answer": "", "chunks": []}
-            rep_b = trials_b[-1] if trials_b else {"outcome": "failed", "answer": "", "chunks": []}
-            det_a = score_deterministic_side(
-                query=query,
-                expected_answer=expected,
-                answer=rep_a["answer"],
-                chunks=rep_a["chunks"],
-                run_status=rep_a["outcome"],
+            # Median indicators across measured repetitions + best representative outputs
+            det_a, rep_a = aggregate_side_deterministic(
+                query=query, expected_answer=expected, trials=trials_a
             )
-            det_b = score_deterministic_side(
-                query=query,
-                expected_answer=expected,
-                answer=rep_b["answer"],
-                chunks=rep_b["chunks"],
-                run_status=rep_b["outcome"],
+            det_b, rep_b = aggregate_side_deterministic(
+                query=query, expected_answer=expected, trials=trials_b
             )
 
             judge_result: dict[str, Any] | None = None

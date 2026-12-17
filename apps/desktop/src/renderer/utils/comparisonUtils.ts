@@ -108,6 +108,11 @@ export function deriveDecisionNarrative(comparison: ComparisonDetail): DecisionN
       .filter((id): id is string => Boolean(id))
   );
 
+  const caseIndexMap = new Map<string, number>();
+  for (const c of comparison.cases ?? []) {
+    caseIndexMap.set(c.id, c.case_index + 1);
+  }
+
   const attributions: string[] = [];
   for (const sw of comparison.swaps ?? []) {
     if (sw.status !== "finished" || !sw.attribution) continue;
@@ -117,8 +122,10 @@ export function deriveDecisionNarrative(comparison: ComparisonDetail): DecisionN
     const dMs = sw.attribution.delta_wall_ms;
     const signScore = dScore != null && dScore > 0 ? `+${dScore}` : `${dScore ?? "—"}`;
     const msStr = dMs != null ? `${dMs > 0 ? "+" : ""}${Math.round(dMs)} ms` : "—";
+    const caseNum = caseIndexMap.get(sw.case_id);
+    const casePrefix = caseNum ? `On Case #${caseNum}, ` : "";
     attributions.push(
-      `Counterfactual ${sw.operation.kind}(${nodeRef}) on Side ${sw.base_side.toUpperCase()}: ${signScore} indicator pts (${msStr}).`
+      `${casePrefix}${sw.operation.kind}(${nodeRef}) on Side ${sw.base_side.toUpperCase()}: ${signScore} indicator pts (${msStr}).`
     );
   }
 

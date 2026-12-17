@@ -9,15 +9,21 @@ interface WorkflowDiffProps {
   nameB: string;
 }
 
-type DiffFilter = "all" | "diffs" | "ambiguous";
+type DiffFilter = "all" | "diffs" | "ambiguous" | "swappable";
 
 export const WorkflowDiff: React.FC<WorkflowDiffProps> = ({ alignment, nameA, nameB }) => {
   const [filter, setFilter] = useState<DiffFilter>("all");
+
+  const swappableCount = useMemo(
+    () => alignment.components.filter((row) => (row.swap_plan_ids?.length ?? 0) > 0).length,
+    [alignment.components]
+  );
 
   const rows = useMemo(() => {
     return alignment.components.filter((row) => {
       if (filter === "diffs") return row.diff_status !== "unchanged";
       if (filter === "ambiguous") return row.ambiguous;
+      if (filter === "swappable") return (row.swap_plan_ids?.length ?? 0) > 0;
       return true;
     });
   }, [alignment.components, filter]);
@@ -85,6 +91,13 @@ export const WorkflowDiff: React.FC<WorkflowDiffProps> = ({ alignment, nameA, na
             onClick={() => setFilter("ambiguous")}
           >
             Ambiguous ({alignment.summary.ambiguous_count})
+          </Button>
+          <Button
+            variant={filter === "swappable" ? "primary" : "secondary"}
+            size="sm"
+            onClick={() => setFilter("swappable")}
+          >
+            Swappable ({swappableCount})
           </Button>
         </div>
       </div>

@@ -538,6 +538,7 @@ export interface SideOperationalMetrics {
   actual_cost_usd: number | null;
   cost_completeness: string;
   cached_original_cost_usd?: number | null;
+  estimated_uncached_cost_usd?: number | null;
   failing_nodes?: string[];
 }
 
@@ -557,6 +558,7 @@ export interface TraceNodePreview {
   request_count?: number;
   cached_original_cost_usd?: number | null;
   cached_original_cost_source?: string | null;
+  inputs_preview?: unknown;
   outputs_preview?: unknown;
 }
 
@@ -663,7 +665,17 @@ export interface ComparisonVerdictSummary {
     wall_ms_iqr_a?: number;
     wall_ms_iqr_b?: number;
     actual_cost_usd_a?: number | null;
+    cost_completeness_a?: string;
     actual_cost_usd_b?: number | null;
+    cost_completeness_b?: string;
+    cached_original_cost_usd_a?: number | null;
+    cached_original_cost_usd_b?: number | null;
+    estimated_uncached_cost_usd_a?: number | null;
+    estimated_uncached_cost_usd_b?: number | null;
+    judge_cost_usd?: number | null;
+    judge_cost_completeness?: string;
+    judge_total_tokens?: number | null;
+    judge_request_count?: number;
     cache_mode: string;
     total_cache_hits_a: number;
     total_cache_hits_b: number;
@@ -688,6 +700,14 @@ export interface ComparisonDetail {
   cases_input_hash: string;
   scoring_version: string;
   alignment_version: string;
+  version_compatibility?: {
+    compatible: boolean;
+    scoring_version: string;
+    current_scoring_version: string;
+    alignment_version: string;
+    current_alignment_version: string;
+    warnings: string[];
+  } | null;
   judge_config?: JudgeConfigSpec | null;
   status: ComparisonStatus;
   index_compatibility: string;

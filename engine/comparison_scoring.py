@@ -633,6 +633,18 @@ def synthesize_comparison_verdict(
     cost_b_known: list[float] = []
     cost_a_missing = False
     cost_b_missing = False
+    cached_hist_a_known: list[float] = []
+    cached_hist_b_known: list[float] = []
+    cached_hist_a_missing = False
+    cached_hist_b_missing = False
+    uncached_est_a_known: list[float] = []
+    uncached_est_b_known: list[float] = []
+    uncached_est_a_missing = False
+    uncached_est_b_missing = False
+    judge_cost_known: list[float] = []
+    judge_cost_missing = False
+    judge_tok_sum = 0
+    judge_req_sum = 0
     succ_a = 0
     succ_b = 0
     partial_cases = 0
@@ -715,14 +727,58 @@ def synthesize_comparison_verdict(
             wall_b_vals.append(float(op_b["median_wall_ms"]))
         total_cache_hits_a += int(op_a.get("cache_hits") or 0)
         total_cache_hits_b += int(op_b.get("cache_hits") or 0)
-        if op_a.get("actual_cost_usd") is not None and op_a.get("cost_completeness") == "complete":
+        if op_a.get("actual_cost_usd") is not None and op_a.get("cost_completeness") in (
+            "complete",
+            "no_provider_calls",
+        ):
             cost_a_known.append(float(op_a["actual_cost_usd"]))
         elif op_a.get("cost_completeness") in ("partial", "unavailable"):
+            if op_a.get("actual_cost_usd") is not None:
+                cost_a_known.append(float(op_a["actual_cost_usd"]))
             cost_a_missing = True
-        if op_b.get("actual_cost_usd") is not None and op_b.get("cost_completeness") == "complete":
+        if op_b.get("actual_cost_usd") is not None and op_b.get("cost_completeness") in (
+            "complete",
+            "no_provider_calls",
+        ):
             cost_b_known.append(float(op_b["actual_cost_usd"]))
         elif op_b.get("cost_completeness") in ("partial", "unavailable"):
+            if op_b.get("actual_cost_usd") is not None:
+                cost_b_known.append(float(op_b["actual_cost_usd"]))
             cost_b_missing = True
+
+        if int(op_a.get("cache_hits") or 0) > 0:
+            if op_a.get("cached_original_cost_usd") is not None:
+                cached_hist_a_known.append(float(op_a["cached_original_cost_usd"]))
+            else:
+                cached_hist_a_missing = True
+        if int(op_b.get("cache_hits") or 0) > 0:
+            if op_b.get("cached_original_cost_usd") is not None:
+                cached_hist_b_known.append(float(op_b["cached_original_cost_usd"]))
+            else:
+                cached_hist_b_missing = True
+
+        if op_a.get("estimated_uncached_cost_usd") is not None:
+            uncached_est_a_known.append(float(op_a["estimated_uncached_cost_usd"]))
+        elif op_a:
+            uncached_est_a_missing = True
+        if op_b.get("estimated_uncached_cost_usd") is not None:
+            uncached_est_b_known.append(float(op_b["estimated_uncached_cost_usd"]))
+        elif op_b:
+            uncached_est_b_missing = True
+
+        j_usage = j.get("usage") if isinstance(j, dict) else None
+        if isinstance(j_usage, dict):
+            judge_req_sum += int(j_usage.get("request_count") or 0)
+            if j_usage.get("total_tokens") is not None:
+                judge_tok_sum += int(j_usage["total_tokens"])
+            jc = j_usage.get("cost_usd")
+            jcs = str(j_usage.get("cost_source") or "unavailable")
+            if jc is not None and jcs != "unavailable":
+                judge_cost_known.append(float(jc))
+                if jcs == "partial":
+                    judge_cost_missing = True
+            elif int(j_usage.get("request_count") or 0) > 0:
+                judge_cost_missing = True
 
     eval_mode = (
         "semantic_judge"
@@ -849,11 +905,57 @@ def synthesize_comparison_verdict(
             if not cost_a_missing and cost_a_known
             else (0.0 if not cost_a_missing else None)
         ),
+        "cost_completeness_a": (
+            "partial"
+            if cost_a_missing and cost_a_known
+            else ("unavailable" if cost_a_missing else "complete")
+        ),
         "actual_cost_usd_b": (
             round(sum(cost_b_known), 10)
             if not cost_b_missing and cost_b_known
             else (0.0 if not cost_b_missing else None)
         ),
+        "cost_completeness_b": (
+            "partial"
+            if cost_b_missing and cost_b_known
+            else ("unavailable" if cost_b_missing else "complete")
+        ),
+        "cached_original_cost_usd_a": (
+            round(sum(cached_hist_a_known), 10)
+            if total_cache_hits_a > 0 and not cached_hist_a_missing and cached_hist_a_known
+            else (0.0 if total_cache_hits_a == 0 else None)
+        ),
+        "cached_original_cost_usd_b": (
+            round(sum(cached_hist_b_known), 10)
+            if total_cache_hits_b > 0 and not cached_hist_b_missing and cached_hist_b_known
+            else (0.0 if total_cache_hits_b == 0 else None)
+        ),
+        "estimated_uncached_cost_usd_a": (
+            round(sum(uncached_est_a_known), 10)
+            if not uncached_est_a_missing and uncached_est_a_known
+            else None
+        ),
+        "estimated_uncached_cost_usd_b": (
+            round(sum(uncached_est_b_known), 10)
+            if not uncached_est_b_missing and uncached_est_b_known
+            else None
+        ),
+        "judge_cost_usd": (
+            round(sum(judge_cost_known), 10)
+            if judge_req_sum > 0 and not judge_cost_missing and judge_cost_known
+            else (0.0 if judge_req_sum == 0 else None)
+        ),
+        "judge_cost_completeness": (
+            "not_used"
+            if judge_req_sum == 0
+            else (
+                "partial"
+                if judge_cost_missing and judge_cost_known
+                else ("unavailable" if judge_cost_missing else "complete")
+            )
+        ),
+        "judge_total_tokens": judge_tok_sum if judge_req_sum > 0 else None,
+        "judge_request_count": judge_req_sum,
         "cache_mode": cache_mode,
         "total_cache_hits_a": total_cache_hits_a,
         "total_cache_hits_b": total_cache_hits_b,

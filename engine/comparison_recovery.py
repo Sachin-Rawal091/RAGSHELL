@@ -158,7 +158,28 @@ class ComparisonRecoveryManager:
                         self._store.finish_run(str(run_id), status="interrupted")
                         run_row = self._store.get_run(str(run_id))
                     outcome = reconcile_child_run_outcome(run_row)
-                    self._store.update_comparison_trial(tid, status=outcome)
+                    hydrated_traces = None
+                    hydrated_result = None
+                    if outcome in ("finished", "failed") and not tr.get("result") and run_row:
+                        # Crash recovery: child run completed before trial row updated
+                        from engine.comparison_scoring import extract_answer_and_chunks
+                        from engine.comparison_telemetry import summarize_run_telemetry
+                        from engine.workflow_compare import build_bounded_trace_previews
+
+                        node_runs = self._store.get_node_runs(str(run_id))
+                        g_key = "graph_a" if tr.get("side") == "a" else "graph_b"
+                        tel = summarize_run_telemetry(node_runs, run_row, cmp_row.get(g_key))
+                        ans, _ = extract_answer_and_chunks(node_runs, None)
+                        hydrated_traces = build_bounded_trace_previews(
+                            node_runs, runtime_secrets={}
+                        )
+                        hydrated_result = {"answer": ans, "telemetry": tel}
+                    self._store.update_comparison_trial(
+                        tid,
+                        status=outcome,
+                        traces=hydrated_traces,
+                        result=hydrated_result,
+                    )
                     trial_outcomes.append(outcome)
 
                 if not trials:
@@ -166,7 +187,62 @@ class ComparisonRecoveryManager:
                     derived_case: CaseStatus = "interrupted"
                 else:
                     derived_case = derive_case_status(trial_outcomes)
-                self._store.update_comparison_case_status(cid, status=derived_case)
+
+                # Re-score case if all trials finished/failed cleanly yet case summary hadn't saved
+                if derived_case in ("finished", "partial", "failed") and not case_row.get(
+                    "deterministic_a"
+                ):
+                    from engine.comparison_scoring import extract_answer_and_chunks
+                    from engine.workflow_compare import (
+                        _aggregate_side_operational,
+                        aggregate_side_deterministic,
+                    )
+
+                    refreshed_trials = [
+                        t for t in self._store.get_case_trials(cid) if not t.get("warmup_excluded")
+                    ]
+                    built: dict[str, list[dict[str, Any]]] = {"a": [], "b": []}
+                    for rt in refreshed_trials:
+                        r_id = str(rt.get("run_id") or "")
+                        nrs = self._store.get_node_runs(r_id) if r_id else []
+                        ans, chunks = extract_answer_and_chunks(nrs, None)
+                        res_obj = rt.get("result") or {}
+                        tel_obj = res_obj.get("telemetry") or {}
+                        built_side = str(rt.get("side") or "a")
+                        if built_side in built:
+                            built[built_side].append(
+                                {
+                                    "outcome": rt.get("status") or "failed",
+                                    "wall_ms": tel_obj.get("wall_ms") or rt.get("elapsed_ms"),
+                                    "answer": res_obj.get("answer") or ans,
+                                    "chunks": chunks,
+                                    "telemetry": tel_obj,
+                                    "traces_preview": rt.get("traces") or [],
+                                }
+                            )
+                    det_a, _ = aggregate_side_deterministic(
+                        query=str(case_row["query"]),
+                        expected_answer=case_row.get("expected_answer"),
+                        trials=built["a"],
+                    )
+                    det_b, _ = aggregate_side_deterministic(
+                        query=str(case_row["query"]),
+                        expected_answer=case_row.get("expected_answer"),
+                        trials=built["b"],
+                    )
+                    op_a = _aggregate_side_operational(built["a"])
+                    op_b = _aggregate_side_operational(built["b"])
+                    self._store.update_comparison_case_results(
+                        cid,
+                        status=derived_case,
+                        deterministic_a=det_a,
+                        deterministic_b=det_b,
+                        judge=case_row.get("judge"),
+                        operational_a=op_a,
+                        operational_b=op_b,
+                    )
+                else:
+                    self._store.update_comparison_case_status(cid, status=derived_case)
                 case_outcomes.append(derived_case)
 
             swaps = self._store.get_comparison_swaps(cmp_id)
@@ -186,9 +262,23 @@ class ComparisonRecoveryManager:
                     interrupted_swaps += 1
 
             parent_status = derive_parent_comparison_status(case_outcomes)
+            recovered_summary = None
+            if parent_status in ("finished", "partial", "failed") and not cmp_row.get("summary"):
+                from engine.comparison_scoring import synthesize_comparison_verdict
+
+                final_cases = self._store.get_comparison_cases(cmp_id)
+                proto = cmp_row.get("protocol") or {}
+                recovered_summary = synthesize_comparison_verdict(
+                    case_results=final_cases,
+                    corpus_snapshot_consistent=bool(cmp_row.get("corpus_snapshot_consistent")),
+                    snapshot_policy=str(cmp_row.get("snapshot_policy") or "warn_and_qualify"),
+                    cache_mode=str(proto.get("cache_mode") or "cold"),
+                    repetitions=int(proto.get("repetitions") or 1),
+                )
             self._store.update_comparison_parent_status(
                 cmp_id,
                 status=parent_status,
+                summary=recovered_summary,
                 mark_finished=parent_status
                 in ("finished", "partial", "failed", "cancelled", "interrupted"),
             )

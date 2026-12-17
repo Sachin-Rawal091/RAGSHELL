@@ -1546,3 +1546,315 @@ class TestComparisonApiAndEndToEnd:
             run_count_after = store._conn.execute("SELECT COUNT(*) FROM run").fetchone()[0]
             assert run_count_after == run_count_before
             assert (await aclient.delete(f"/comparisons/{cid}")).status_code == 200
+
+
+class TestAuditCompletenessChecks:
+    def test_version_compatibility_flags_mismatched_scoring_and_alignment_versions(self):
+        store = RunStore(":memory:")
+        reg = NodeRegistry()
+        _register_test_custom_nodes(reg)
+        app = create_app(store=store, registry=reg, auth_token=AUTH_TOKEN, main_secret=MAIN_SECRET)
+
+        ga = _build_minimal_stub_graph("wf_v_a", "Stub A", "alpha")
+        store.save_workflow("wf_v_a", "Stub A", ga, "query")
+        store.create_comparison(
+            comparison_id="cmp_oldver",
+            client_request_id=None,
+            request_fingerprint="fp_old",
+            workflow_a_ref="saved:wf_v_a",
+            workflow_b_ref="saved:wf_v_a",
+            name_a="Stub A",
+            name_b="Stub A",
+            graph_a=ga,
+            graph_b=ga,
+            graph_a_hash="h1",
+            graph_b_hash="h1",
+            template_a_version=None,
+            template_b_version=None,
+            protocol={"cache_mode": "cold", "repetitions": 1},
+            protocol_hash="ph",
+            judge_config=None,
+            judge_prompt_version=None,
+            judge_schema_version=None,
+            alignment={"components": [], "swap_plans": []},
+            alignment_version="align-v0.1",
+            scoring_version="det-v0.1",
+            cases_input_hash="cih",
+            index_compatibility="compatible",
+            corpus_snapshot_consistent=True,
+            corpus_snapshot_state="verified_consistent",
+            snapshot_policy="warn_and_qualify",
+            index_snapshots={},
+            snapshot_manifest_hash="smh",
+            has_side_effects=False,
+            cases=[{"id": "c_old", "case_index": 0, "query": "hello"}],
+        )
+        store.update_comparison_parent_status("cmp_oldver", status="finished", mark_finished=True)
+
+        with TestClient(app) as client:
+            detail = client.get("/comparisons/cmp_oldver", headers=_auth_headers()).json()
+            vc = detail["version_compatibility"]
+            assert vc["compatible"] is False
+            assert vc["scoring_version"] == "det-v0.1"
+            assert vc["current_scoring_version"] == SCORING_VERSION
+            assert len(vc["warnings"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_wall_ms_persisted_on_error_and_cancelled_runs(self):
+        store = RunStore(":memory:")
+        reg = NodeRegistry()
+        _register_test_custom_nodes(reg)
+
+        g_err = GraphDefinition.model_validate(
+            {
+                "id": "g_err",
+                "name": "Error Run",
+                "nodes": [
+                    {"id": "q", "type": "query_input", "config": {}},
+                    {"id": "f", "type": "test_fail_llm", "config": {}},
+                    {"id": "out", "type": "output", "config": {}},
+                ],
+                "edges": [
+                    {
+                        "source_node": "q",
+                        "source_port": "query",
+                        "target_node": "f",
+                        "target_port": "query",
+                    },
+                    {
+                        "source_node": "f",
+                        "source_port": "answer",
+                        "target_node": "out",
+                        "target_port": "answer",
+                    },
+                ],
+            }
+        )
+        with pytest.raises(RuntimeError):
+            await Executor(g_err, reg, store).acompile_and_run(
+                {"query": "x"}, run_id="run_err_wall"
+            )
+        err_row = store.get_run("run_err_wall")
+        assert err_row is not None
+        assert err_row["status"] == "error"
+        assert err_row["wall_ms"] is not None and err_row["wall_ms"] >= 0.0
+
+        g_slow = GraphDefinition.model_validate(
+            {
+                "id": "g_cxl",
+                "name": "Cancel Run",
+                "nodes": [
+                    {"id": "q", "type": "query_input", "config": {}},
+                    {"id": "s", "type": "test_slow_llm", "config": {"sleep_s": 0.5}},
+                    {"id": "out", "type": "output", "config": {}},
+                ],
+                "edges": [
+                    {
+                        "source_node": "q",
+                        "source_port": "query",
+                        "target_node": "s",
+                        "target_port": "query",
+                    },
+                    {
+                        "source_node": "s",
+                        "source_port": "answer",
+                        "target_node": "out",
+                        "target_port": "answer",
+                    },
+                ],
+            }
+        )
+        task = asyncio.create_task(
+            Executor(g_slow, reg, store).acompile_and_run({"query": "x"}, run_id="run_cxl_wall")
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        cxl_row = store.get_run("run_cxl_wall")
+        assert cxl_row is not None
+        assert cxl_row["status"] == "cancelled"
+        assert cxl_row["wall_ms"] is not None and cxl_row["wall_ms"] >= 0.0
+
+    def test_recovery_hydrates_finished_child_before_case_update(self):
+        store = RunStore(":memory:")
+        ga = _build_minimal_stub_graph("wf_rec_f", "Hydrate A", "alpha")
+        gb = _build_minimal_stub_graph("wf_rec_f2", "Hydrate B", "beta")
+
+        store.create_comparison(
+            comparison_id="cmp_hydrate",
+            client_request_id=None,
+            request_fingerprint="fp_hyd",
+            workflow_a_ref="saved:wf_rec_f",
+            workflow_b_ref="saved:wf_rec_f2",
+            name_a="Hydrate A",
+            name_b="Hydrate B",
+            graph_a=ga,
+            graph_b=gb,
+            graph_a_hash="ha",
+            graph_b_hash="hb",
+            template_a_version=None,
+            template_b_version=None,
+            protocol={"cache_mode": "cold", "repetitions": 1},
+            protocol_hash="ph",
+            judge_config=None,
+            judge_prompt_version=None,
+            judge_schema_version=None,
+            alignment={"components": [], "swap_plans": []},
+            alignment_version=ALIGNMENT_VERSION,
+            scoring_version=SCORING_VERSION,
+            cases_input_hash="cih",
+            index_compatibility="compatible",
+            corpus_snapshot_consistent=True,
+            corpus_snapshot_state="verified_consistent",
+            snapshot_policy="warn_and_qualify",
+            index_snapshots={},
+            snapshot_manifest_hash="smh",
+            has_side_effects=False,
+            cases=[{"id": "case_hyd_0", "case_index": 0, "query": "hydrate query"}],
+        )
+        store.update_comparison_parent_status("cmp_hydrate", status="running")
+        store.create_run("run_hyd_a", "wf_rec_f", "query")
+        store.write_node_run(
+            node_run_id="nr_a",
+            run_id="run_hyd_a",
+            node_id="l",
+            cache_key="k1",
+            inputs={"messages": []},
+            outputs={"answer": "Recovered alpha answer"},
+            duration_ms=12.0,
+        )
+        store.finish_run("run_hyd_a", status="finished", wall_ms=18.0)
+
+        store.create_run("run_hyd_b", "wf_rec_f2", "query")
+        store.write_node_run(
+            node_run_id="nr_b",
+            run_id="run_hyd_b",
+            node_id="l",
+            cache_key="k2",
+            inputs={"messages": []},
+            outputs={"answer": "Recovered beta answer"},
+            duration_ms=15.0,
+        )
+        store.finish_run("run_hyd_b", status="finished", wall_ms=22.0)
+
+        store.try_launch_comparison_trial(
+            trial_id="tr_hyd_a",
+            comparison_id="cmp_hydrate",
+            case_id="case_hyd_0",
+            case_index=0,
+            trial_index=1,
+            side="a",
+            execution_order="ab",
+            run_id="run_hyd_a",
+            cache_mode="cold",
+            warmup_excluded=False,
+        )
+        store.try_launch_comparison_trial(
+            trial_id="tr_hyd_b",
+            comparison_id="cmp_hydrate",
+            case_id="case_hyd_0",
+            case_index=0,
+            trial_index=1,
+            side="b",
+            execution_order="ab",
+            run_id="run_hyd_b",
+            cache_mode="cold",
+            warmup_excluded=False,
+        )
+
+        # Crash before update_comparison_trial / update_comparison_case_results
+        ComparisonRecoveryManager(store).recover_unfinished_comparisons()
+        rec_cmp = store.get_comparison("cmp_hydrate")
+        assert rec_cmp is not None
+        assert rec_cmp["status"] == "finished"
+        assert rec_cmp["summary"] is not None
+        cases = store.get_comparison_cases("cmp_hydrate")
+        assert cases[0]["deterministic_a"] is not None
+        trials = store.get_comparison_trials("cmp_hydrate")
+        assert trials[0]["traces"][0]["inputs_preview"] == {"messages": []}
+
+    def test_judge_inspect_endpoint_and_separate_judge_usage_accounting(self):
+        store = RunStore(":memory:")
+        reg = NodeRegistry()
+        _register_test_custom_nodes(reg)
+        app = create_app(store=store, registry=reg, auth_token=AUTH_TOKEN, main_secret=MAIN_SECRET)
+        store.save_provider_profile("openai", "openai", base_url="https://api.openai.com/v1")
+
+        with TestClient(app) as client:
+            no_sec = client.post(
+                "/internal/judge-grants/inspect",
+                headers=_auth_headers(),
+                json={"provider_profile": "openai", "model": "gpt-4o-mini"},
+            )
+            assert no_sec.status_code == 403
+
+            ins = client.post(
+                "/internal/judge-grants/inspect",
+                headers=_main_headers(),
+                json={"provider_profile": "openai", "model": "gpt-4o-mini"},
+            )
+            assert ins.status_code == 200
+            ins_data = ins.json()
+            assert ins_data["requires_external_consent"] is True
+            assert ins_data["resolved_origin"] == "https://api.openai.com:443"
+
+        verdict = synthesize_comparison_verdict(
+            case_results=[
+                {
+                    "deterministic_a": score_deterministic_side(
+                        query="q",
+                        expected_answer="e",
+                        answer="a",
+                        chunks=[],
+                        run_status="finished",
+                    ),
+                    "deterministic_b": score_deterministic_side(
+                        query="q",
+                        expected_answer="e",
+                        answer="e",
+                        chunks=[],
+                        run_status="finished",
+                    ),
+                    "judge": {
+                        "judge_status": "succeeded",
+                        "score_a": {"overall": 60},
+                        "score_b": {"overall": 90},
+                        "winner": "b",
+                        "usage": {
+                            "total_tokens": 350,
+                            "cost_usd": 0.0014,
+                            "cost_source": "provider",
+                            "request_count": 1,
+                        },
+                    },
+                    "operational_a": {
+                        "succeeded": True,
+                        "median_wall_ms": 100.0,
+                        "cache_hits": 0,
+                        "actual_cost_usd": 0.0005,
+                        "cost_completeness": "complete",
+                        "estimated_uncached_cost_usd": 0.0005,
+                    },
+                    "operational_b": {
+                        "succeeded": True,
+                        "median_wall_ms": 120.0,
+                        "cache_hits": 1,
+                        "actual_cost_usd": 0.0,
+                        "cost_completeness": "complete",
+                        "cached_original_cost_usd": 0.0008,
+                        "estimated_uncached_cost_usd": 0.0008,
+                    },
+                }
+            ],
+            corpus_snapshot_consistent=True,
+            snapshot_policy="warn_and_qualify",
+            cache_mode="warm_isolated",
+            repetitions=1,
+        )
+        op = verdict["operational_metrics"]
+        assert op["judge_cost_usd"] == pytest.approx(0.0014)
+        assert op["judge_total_tokens"] == 350
+        assert op["judge_cost_completeness"] == "complete"
+        assert op["cached_original_cost_usd_b"] == pytest.approx(0.0008)
+        assert op["estimated_uncached_cost_usd_b"] == pytest.approx(0.0008)

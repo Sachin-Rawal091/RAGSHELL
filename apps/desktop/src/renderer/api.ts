@@ -536,6 +536,8 @@ export async function authorizeExternalJudgeTransfer(payload: {
   provider_profile: string;
   model: string;
   api_base?: string | null;
+  workflow_a_ref?: string | null;
+  workflow_b_ref?: string | null;
 }): Promise<{ approved: boolean; grant_id?: string }> {
   if (!window.ragshellApi?.confirmJudgeTransfer) {
     throw new Error("External Judge transfer authorization is only available inside Ragshell Desktop.");

@@ -240,6 +240,7 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
     setActiveComparisonId("");
     setComparison(null);
     setActionError(null);
+    setJudgeConfig((prev) => ({ ...prev, grant_id: null }));
   };
 
   const handleWorkflowBChange = (nextB: string) => {
@@ -247,6 +248,7 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
     setActiveComparisonId("");
     setComparison(null);
     setActionError(null);
+    setJudgeConfig((prev) => ({ ...prev, grant_id: null }));
   };
 
   const handleSwapSides = () => {
@@ -256,6 +258,7 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
     setWorkflowBRef(a);
     setActiveComparisonId("");
     setComparison(null);
+    setJudgeConfig((prev) => ({ ...prev, grant_id: null }));
   };
 
   const handleAuthorizeJudge = async () => {
@@ -266,6 +269,8 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
         provider_profile: judgeConfig.provider_profile,
         model: judgeConfig.model,
         api_base: judgeConfig.api_base,
+        workflow_a_ref: workflowARef || null,
+        workflow_b_ref: workflowBRef || null,
       });
       if (consent.approved && consent.grant_id) {
         setJudgeConfig((prev) => ({ ...prev, grant_id: consent.grant_id }));
@@ -297,6 +302,8 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
           provider_profile: effJudge.provider_profile,
           model: effJudge.model,
           api_base: effJudge.api_base,
+          workflow_a_ref: workflowARef || null,
+          workflow_b_ref: workflowBRef || null,
         });
         if (!consent.approved || !consent.grant_id) {
           setIsLaunching(false);

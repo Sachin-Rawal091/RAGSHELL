@@ -70,6 +70,16 @@ export const ComparisonSummary: React.FC<ComparisonSummaryProps> = ({ comparison
         </div>
       )}
 
+      {comparison.version_compatibility && !comparison.version_compatibility.compatible && (
+        <div role="alert" className="rs-cmp-alert rs-cmp-alert-warning" style={{ marginBottom: "12px" }}>
+          <AlertTriangle size={14} aria-hidden="true" />
+          <span>
+            Scoring/alignment version mismatch:{" "}
+            {comparison.version_compatibility.warnings.join(" ")}
+          </span>
+        </div>
+      )}
+
       {s && aq && op ? (
         <div
           style={{
@@ -157,8 +167,29 @@ export const ComparisonSummary: React.FC<ComparisonSummaryProps> = ({ comparison
               </span>
               <span>Actual New Provider Cost</span>
               <span>
-                A {formatCostUsd(op.actual_cost_usd_a)} · B {formatCostUsd(op.actual_cost_usd_b)}
+                A {formatCostUsd(op.actual_cost_usd_a, op.cost_completeness_a)} · B{" "}
+                {formatCostUsd(op.actual_cost_usd_b, op.cost_completeness_b)}
               </span>
+              {(op.total_cache_hits_a > 0 || op.total_cache_hits_b > 0) && (
+                <>
+                  <span>Cached Historical / Est. Uncached</span>
+                  <span>
+                    A orig {formatCostUsd(op.cached_original_cost_usd_a)} (est{" "}
+                    {formatCostUsd(op.estimated_uncached_cost_usd_a)}) · B orig{" "}
+                    {formatCostUsd(op.cached_original_cost_usd_b)} (est{" "}
+                    {formatCostUsd(op.estimated_uncached_cost_usd_b)})
+                  </span>
+                </>
+              )}
+              {(op.judge_request_count ?? 0) > 0 && (
+                <>
+                  <span>Separate Blind Judge Cost</span>
+                  <span>
+                    {formatCostUsd(op.judge_cost_usd, op.judge_cost_completeness)}
+                    {op.judge_total_tokens != null ? ` (${op.judge_total_tokens} tok)` : ""}
+                  </span>
+                </>
+              )}
               <span>Observed Node Cache Hits</span>
               <span>
                 A {op.total_cache_hits_a} · B {op.total_cache_hits_b}

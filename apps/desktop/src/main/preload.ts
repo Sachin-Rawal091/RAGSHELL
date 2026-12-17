@@ -33,6 +33,8 @@ export interface RagshellApi {
     model: string;
     api_base?: string | null;
     ttl_seconds?: number;
+    workflow_a_ref?: string | null;
+    workflow_b_ref?: string | null;
   }) => Promise<{
     approved: boolean;
     grant_id?: string;

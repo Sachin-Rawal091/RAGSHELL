@@ -141,9 +141,20 @@ export const CaseResults: React.FC<CaseResultsProps> = ({
             {formatDurationMs(op?.median_wall_ms ?? (tel.wall_ms as number | undefined) ?? trial?.elapsed_ms)}
           </span>
           <span>Actual Cost</span>
-          <span>{formatCostUsd(op?.actual_cost_usd ?? (tel.actual_cost_usd as number | undefined), op?.cost_completeness)}</span>
+          <span>
+            {formatCostUsd(op?.actual_cost_usd ?? (tel.actual_cost_usd as number | undefined), op?.cost_completeness)}
+            {(op?.cache_hits ?? 0) > 0 && op?.estimated_uncached_cost_usd != null
+              ? ` (est uncached ${formatCostUsd(op.estimated_uncached_cost_usd)})`
+              : ""}
+          </span>
           <span>Cache Hits</span>
           <span>{trial?.cache_hits ?? 0}</span>
+          {(op?.failing_nodes?.length ?? 0) > 0 && (
+            <>
+              <span>Failing Nodes</span>
+              <span style={{ color: "#fca5a5" }}>{op!.failing_nodes!.join(", ")}</span>
+            </>
+          )}
         </div>
 
         <ComponentTrace label={`Side ${side.toUpperCase()}`} traces={trial?.traces ?? []} />
@@ -169,16 +180,35 @@ export const CaseResults: React.FC<CaseResultsProps> = ({
         </div>
 
         <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-          {cases.map((c, idx) => (
-            <Button
-              key={c.id}
-              variant={idx === selectedCaseIndex ? "primary" : "secondary"}
-              size="sm"
-              onClick={() => onSelectCaseIndex(idx)}
-            >
-              #{idx + 1} · {c.status}
-            </Button>
-          ))}
+          {cases.map((c, idx) => {
+            let caseTag: string = c.status;
+            if (c.judge?.judge_status === "succeeded" && c.judge.winner) {
+              caseTag =
+                c.judge.winner === "a"
+                  ? "A wins"
+                  : c.judge.winner === "b"
+                  ? "B wins"
+                  : "Tie";
+            } else if (c.deterministic_a && c.deterministic_b) {
+              const d =
+                Math.round(
+                  (c.deterministic_b.deterministic_indicator_composite -
+                    c.deterministic_a.deterministic_indicator_composite) *
+                    10
+                ) / 10;
+              caseTag = d > 0 ? `B +${d}` : d < 0 ? `A +${Math.abs(d)}` : "Tie";
+            }
+            return (
+              <Button
+                key={c.id}
+                variant={idx === selectedCaseIndex ? "primary" : "secondary"}
+                size="sm"
+                onClick={() => onSelectCaseIndex(idx)}
+              >
+                #{idx + 1} · {caseTag}
+              </Button>
+            );
+          })}
         </div>
       </div>
 
