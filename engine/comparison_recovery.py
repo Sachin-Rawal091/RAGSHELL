@@ -200,6 +200,22 @@ class ComparisonRecoveryManager:
                 case_outcomes,
             )
 
+        # Also reconcile any active counterfactual swaps on already finished/partial comparisons
+        list_swaps_fn = getattr(self._store, "list_unfinished_swaps", None)
+        if callable(list_swaps_fn):
+            for sw in list_swaps_fn():
+                sw_run_id = sw.get("swapped_run_id")
+                run_row = self._store.get_run(str(sw_run_id)) if sw_run_id else None
+                if run_row and str(run_row.get("status") or "").lower() in (
+                    "running",
+                    "pending",
+                ):
+                    self._store.finish_run(str(sw_run_id), status="interrupted")
+                    run_row = self._store.get_run(str(sw_run_id))
+                sw_outcome = reconcile_child_run_outcome(run_row)
+                self._store.update_comparison_swap(str(sw["id"]), status=sw_outcome)
+                interrupted_swaps += 1
+
         return {
             "comparisons_reconciled": reconciled_count,
             "swaps_reconciled": interrupted_swaps,

@@ -1566,6 +1566,14 @@ class RunStore:
             ).fetchall()
             return [self._decode_comparison_row(r) for r in rows]
 
+    def list_unfinished_swaps(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM workflow_comparison_swap "
+                "WHERE status IN ('queued', 'running', 'cancelling')"
+            ).fetchall()
+            return [self._decode_swap_row(r) for r in rows]
+
     def update_comparison_parent_status(
         self,
         comparison_id: str,

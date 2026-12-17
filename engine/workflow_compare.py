@@ -627,6 +627,8 @@ async def _execute_single_graph_trial(
     try:
         run_result = await task
     except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
         error_msg = "Cancelled"
         raise
     except Exception as exc:
@@ -875,20 +877,25 @@ async def run_comparison_job(
                     t_graph = graph_a if side == "a" else graph_b
                     t_cache = cache_a if side == "a" else cache_b
                     t_timings = timings_a if side == "a" else timings_b
-                    res = await _execute_single_graph_trial(
-                        graph=t_graph,
-                        query=query,
-                        run_id=rid,
-                        workflow_id=None,
-                        cache=t_cache,
-                        cache_timings=t_timings,
-                        bypass_all_cache=bypass_all,
-                        store=store,
-                        registry=registry,
-                        runtime_secrets=runtime_secrets,
-                        default_lancedb_uri=default_lancedb_uri,
-                        active_tasks=active_tasks,
-                    )
+                    try:
+                        res = await _execute_single_graph_trial(
+                            graph=t_graph,
+                            query=query,
+                            run_id=rid,
+                            workflow_id=None,
+                            cache=t_cache,
+                            cache_timings=t_timings,
+                            bypass_all_cache=bypass_all,
+                            store=store,
+                            registry=registry,
+                            runtime_secrets=runtime_secrets,
+                            default_lancedb_uri=default_lancedb_uri,
+                            active_tasks=active_tasks,
+                        )
+                    except asyncio.CancelledError:
+                        store.update_comparison_trial(tid, status="cancelled", error="Cancelled")
+                        trial_outcomes.append("cancelled")
+                        raise
                     store.update_comparison_trial(
                         tid,
                         status=res["outcome"],
@@ -1029,13 +1036,23 @@ async def run_comparison_job(
             corpus_snapshot_state=corpus_state,
         )
     except asyncio.CancelledError:
+        for tr in store.get_comparison_trials(comparison_id):
+            if str(tr.get("status") or "").lower() in ("pending", "running"):
+                store.update_comparison_trial(str(tr["id"]), status="cancelled", error="Cancelled")
         all_cases_db = store.get_comparison_cases(comparison_id)
         for c in all_cases_db:
             if c["status"] in ("pending", "running"):
-                store.update_comparison_case_status(c["id"], status="cancelled")
-        store.update_comparison_parent_status(
-            comparison_id, status="cancelled", mark_finished=True
-        )
+                c_trials = store.get_case_trials(str(c["id"]))
+                c_outcomes = [str(t["status"]) for t in c_trials] or ["cancelled"]
+                c_derived = derive_case_status(c_outcomes)
+                if c_derived == "interrupted":
+                    c_derived = "cancelled"
+                store.update_comparison_case_status(c["id"], status=c_derived)
+        refreshed_cases = store.get_comparison_cases(comparison_id)
+        p_status = derive_parent_comparison_status([str(c["status"]) for c in refreshed_cases])
+        if p_status == "interrupted":
+            p_status = "cancelled"
+        store.update_comparison_parent_status(comparison_id, status=p_status, mark_finished=True)
         raise
 
 

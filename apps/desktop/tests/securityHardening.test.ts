@@ -39,10 +39,18 @@ test("buildContentSecurityPolicy binds exact single engine port without wildcard
   assert.match(fallbackCsp, /connect-src 'self';/);
 });
 
-test("resolveAppProtocolAssetPath prevents traversal outside dist root", () => {
+test("resolveAppProtocolAssetPath prevents traversal outside dist root and rewrites /compare SPA route", () => {
   const distRoot = path.resolve("/app/desktop/dist");
   assert.equal(
     resolveAppProtocolAssetPath("app://bundle/", distRoot),
+    path.join(distRoot, "index.html")
+  );
+  assert.equal(
+    resolveAppProtocolAssetPath("app://bundle/compare?a=saved:w1&b=template:naive_rag", distRoot),
+    path.join(distRoot, "index.html")
+  );
+  assert.equal(
+    resolveAppProtocolAssetPath("app://bundle/compare/", distRoot),
     path.join(distRoot, "index.html")
   );
   assert.equal(

@@ -1,0 +1,214 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { ComparisonDetail } from "../src/renderer/types";
+import { buildCompareUrl, normalizeWorkflowRef, parseAppRoute } from "../src/renderer/utils/routeUtils";
+import {
+  deriveDecisionNarrative,
+  formatCostUsd,
+  formatDurationMs,
+  MAX_COMPARE_CASES,
+  parseBulkTestCases,
+} from "../src/renderer/utils/comparisonUtils";
+
+test("parseAppRoute and buildCompareUrl handle /compare SPA state cleanly", () => {
+  assert.deepEqual(parseAppRoute("/", ""), { page: "builder", a: "", b: "", cid: "" });
+  assert.deepEqual(parseAppRoute("/compare", "?a=saved:w1&b=template:naive_rag&cid=cmp_123"), {
+    page: "compare",
+    a: "saved:w1",
+    b: "template:naive_rag",
+    cid: "cmp_123",
+  });
+  assert.deepEqual(parseAppRoute("/compare/", "?a=saved:w1"), {
+    page: "compare",
+    a: "saved:w1",
+    b: "",
+    cid: "",
+  });
+
+  assert.equal(
+    buildCompareUrl({ a: "saved:w1", b: "template:naive_rag", cid: "cmp_123" }),
+    "/compare?a=saved%3Aw1&b=template%3Anaive_rag&cid=cmp_123"
+  );
+  assert.equal(buildCompareUrl({}), "/compare");
+  assert.equal(normalizeWorkflowRef("w1"), "saved:w1");
+  assert.equal(normalizeWorkflowRef("template:naive_rag"), "template:naive_rag");
+  assert.equal(normalizeWorkflowRef("  "), "");
+});
+
+test("parseBulkTestCases supports delimiter formats and caps at MAX_COMPARE_CASES", () => {
+  const parsed = parseBulkTestCases(
+    [
+      "First question || Expected one",
+      "Second question\tExpected two",
+      "Third without expected",
+      "   ",
+    ].join("\n")
+  );
+  assert.deepEqual(parsed, [
+    { query: "First question", expected_answer: "Expected one" },
+    { query: "Second question", expected_answer: "Expected two" },
+    { query: "Third without expected", expected_answer: null },
+  ]);
+
+  const manyLines = Array.from({ length: 40 }, (_, i) => `Q${i}`).join("\n");
+  assert.equal(parseBulkTestCases(manyLines).length, MAX_COMPARE_CASES);
+});
+
+test("formatCostUsd and formatDurationMs never misreport cache hits or local endpoints", () => {
+  assert.equal(formatDurationMs(null), "—");
+  assert.equal(formatDurationMs(420), "420 ms");
+  assert.equal(formatDurationMs(1850), "1.85 s");
+
+  assert.equal(formatCostUsd(0, "cache_hit"), "$0.0000 (cache hit)");
+  assert.equal(formatCostUsd(0, "local_no_api_charge"), "$0.0000 (local endpoint)");
+  assert.equal(formatCostUsd(null, "unavailable"), "Unavailable");
+  assert.equal(formatCostUsd(0.01234, "provider"), "$0.0123");
+  assert.equal(formatCostUsd(0.01234, "estimated"), "~$0.0123 (est.)");
+});
+
+test("deriveDecisionNarrative excludes ambiguous components from attribution summary", () => {
+  const mockComparison = {
+    id: "cmp_test1",
+    workflow_a_ref: "saved:a",
+    workflow_b_ref: "saved:b",
+    name_a: "Baseline A",
+    name_b: "Candidate B",
+    graph_a: { id: "a", name: "Baseline A", nodes: [], edges: [] },
+    graph_b: { id: "b", name: "Candidate B", nodes: [], edges: [] },
+    graph_a_hash: "ha",
+    graph_b_hash: "hb",
+    protocol: {
+      cache_mode: "cold",
+      execution_order: "alternating",
+      repetitions: 1,
+      warmup_trials: 0,
+      concurrency: "sequential",
+      snapshot_policy: "warn_and_qualify",
+    },
+    protocol_hash: "ph",
+    alignment: {
+      alignment_version: "align-v1.0",
+      order_a: ["ret_1", "llm_1"],
+      order_b: ["ret_2", "llm_1"],
+      components: [
+        {
+          node_a_id: "ret_1",
+          node_b_id: "ret_2",
+          node_a_type: "vector_retriever",
+          node_b_type: "vector_retriever",
+          diff_status: "unchanged",
+          config_diffs: [],
+          config_a: {},
+          config_b: {},
+          match_confidence: 0.62,
+          match_reason: "weighted_neighborhood_similarity",
+          ambiguous: true,
+          alternative_node_ids: ["ret_alt"],
+          eligible_for_attribution: false,
+          swap_plan_ids: [],
+        },
+        {
+          node_a_id: "llm_1",
+          node_b_id: "llm_1",
+          node_a_type: "litellm_llm",
+          node_b_type: "litellm_llm",
+          diff_status: "changed_config",
+          config_diffs: [{ key: "model", a: "gpt-4o-mini", b: "gpt-4o" }],
+          config_a: { model: "gpt-4o-mini" },
+          config_b: { model: "gpt-4o" },
+          match_confidence: 1.0,
+          match_reason: "exact_id_and_type",
+          ambiguous: false,
+          alternative_node_ids: [],
+          eligible_for_attribution: true,
+          swap_plan_ids: [],
+        },
+      ],
+      swap_plans: [],
+      summary: {
+        total_rows: 2,
+        unchanged_count: 1,
+        changed_config_count: 1,
+        replaced_count: 0,
+        removed_count: 0,
+        added_count: 0,
+        ambiguous_count: 1,
+      },
+    },
+    alignment_version: "align-v1.0",
+    scoring_version: "det-v1.0",
+    cases_input_hash: "cih",
+    snapshot_policy: "warn_and_qualify",
+    index_compatibility: "compatible",
+    index_issues: [],
+    corpus_snapshot_consistent: true,
+    corpus_snapshot_state: "verified_consistent",
+    snapshot_reasons: [],
+    snapshot_manifest_hash: "smh",
+    status: "finished",
+    has_side_effects: false,
+    created_at: "2026-12-17T00:00:00Z",
+    cases: [],
+    swaps: [
+      {
+        id: "swp_ambig",
+        comparison_id: "cmp_test1",
+        case_id: "c1",
+        base_side: "a",
+        operation: { kind: "config_transplant", base_side: "a", source_node_id: "ret_1", target_node_id: "ret_2" },
+        transformation_diff: {},
+        base_graph_hash: "ha",
+        swapped_graph_hash: "hc1",
+        swapped_run_id: "run_ambig",
+        status: "finished",
+        attribution: { delta_indicator_composite: 12.0, delta_wall_ms: 50 },
+      },
+      {
+        id: "swp_clear",
+        comparison_id: "cmp_test1",
+        case_id: "c1",
+        base_side: "a",
+        operation: { kind: "config_transplant", base_side: "a", source_node_id: "llm_1", target_node_id: "llm_1" },
+        transformation_diff: {},
+        base_graph_hash: "ha",
+        swapped_graph_hash: "hc2",
+        swapped_run_id: "run_clear",
+        status: "finished",
+        attribution: { delta_indicator_composite: 18.5, delta_wall_ms: 120 },
+      },
+    ],
+    summary: {
+      winner: "b",
+      confidence: "moderate",
+      answer_quality: {
+        scoring_version: "det-v1.0",
+        evaluation_mode: "deterministic_indicators_only",
+        threshold_used: 15,
+        median_score_delta_b_minus_a: 20,
+        score_delta_iqr: 2,
+        case_wins: { a: 0, b: 2, inconclusive: 0 },
+        verdict_qualified: true,
+        limitations: ["Scored without LLM judge."],
+      },
+      operational_metrics: {
+        success_rate_a: 1,
+        success_rate_b: 1,
+        partial_failure_rate: 0,
+        median_wall_ms_a: 300,
+        median_wall_ms_b: 450,
+        wall_ms_iqr_a: 10,
+        wall_ms_iqr_b: 15,
+        actual_cost_usd_a: 0.002,
+        actual_cost_usd_b: 0.005,
+        cache_mode: "cold",
+        total_cache_hits_a: 0,
+        total_cache_hits_b: 0,
+      },
+    },
+  } as ComparisonDetail;
+
+  const narrative = deriveDecisionNarrative(mockComparison);
+  assert.match(narrative.headline, /Candidate B led by \+20\.0 pts/);
+  assert.equal(narrative.attributions.length, 1);
+  assert.match(narrative.attributions[0], /llm_1/);
+});
