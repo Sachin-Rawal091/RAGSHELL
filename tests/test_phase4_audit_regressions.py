@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import socket
 import sys
 import tempfile
@@ -16,14 +17,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from engine.compare import (
-    VariantValidationError,
-    apply_variant_config,
-    check_compare_index_warnings,
-)
-from engine.contracts import PortType
+from engine.contracts import CONTROL_BYPASSED_KEY, PortType
 from engine.executor import Executor
 from engine.graph import GraphDefinition, GraphEdge, GraphNode
+from engine.graph_transform import GraphTransformError, compute_bypass_port_mapping
 from engine.manifest import NodeCategory, NodeManifest, PortDef
 from engine.registry import NodeRegistry, RunContext
 from engine.server import create_app
@@ -416,47 +413,106 @@ if __name__ == "__main__":
             store.close()
 
 
-class TestCompareAndControlFlowRegressions:
-    def test_compare_checks_table_name_rejects_loop_bypass_and_handles_ba_eviction(self):
+class TestBypassAndControlFlowRegressions:
+    def test_bypass_allows_passthrough_rejects_loop_and_records_node_errors(self):
         store = RunStore(":memory:")
         reg = NodeRegistry()
         register_core_nodes(reg)
         register_stub_nodes(reg)
 
-        store.save_index_record("knowledge", "nomic-embed-text", 768, "h1")
-        g_a = GraphDefinition(
-            id="ga",
-            nodes=[
-                GraphNode(
-                    id="e",
-                    type="litellm_embedder",
-                    config={"model": "nomic-embed-text", "dimension": 768},
-                ),
-                GraphNode(id="r", type="vector_retriever", config={"table_name": "knowledge"}),
-            ],
-            edges=[],
-        )
-        g_b = GraphDefinition(
-            id="gb",
-            nodes=[
-                GraphNode(
-                    id="e",
-                    type="litellm_embedder",
-                    config={"model": "text-embedding-3-small", "dimension": 1536},
-                ),
-                GraphNode(id="r", type="vector_retriever", config={"table_name": "knowledge"}),
-            ],
-            edges=[],
-        )
-        warnings = check_compare_index_warnings(g_a, g_b, store)
-        assert any("Variant B" in w and "knowledge" in w for w in warnings)
+        # loop_node, router_node, and output must NEVER be bypassable!
+        for blocked_type in ("loop_node", "router_node", "output"):
+            with pytest.raises(GraphTransformError, match="cannot be bypassed"):
+                compute_bypass_port_mapping(reg.get_manifest(blocked_type))
 
-        # loop_node must NEVER be bypassable!
-        g_loop = ALL_TEMPLATES["agentic_rag"]["graph"]
-        with pytest.raises(VariantValidationError, match="cannot be bypassed"):
-            apply_variant_config(g_loop, {"loop": {"__bypass__": True}}, reg)
+        # Shape-preserving pass-through node (reranker) supports __bypass__ end-to-end
+        fake_ret_manifest = NodeManifest(
+            id="fake_ret",
+            category=NodeCategory.RETRIEVER,
+            inputs=[PortDef(name="query", type=PortType.QUERY)],
+            outputs=[PortDef(name="context", type=PortType.CONTEXT)],
+        )
 
-        # GET /compare/{id} must NOT swap A and B after compare_groups memory cache clears for 'ba'
+        async def _fake_ret(inputs, config, ctx):
+            return {"context": [{"chunk_id": "c1", "text": "alpha", "score": 0.9}]}
+
+        fake_llm_manifest = NodeManifest(
+            id="fake_llm",
+            category=NodeCategory.LLM,
+            inputs=[PortDef(name="messages", type=PortType.MESSAGES)],
+            outputs=[PortDef(name="answer", type=PortType.ANSWER)],
+        )
+
+        async def _fake_llm(inputs, config, ctx):
+            return {"answer": "bypass-ok"}
+
+        reg.register(fake_ret_manifest, _fake_ret)
+        reg.register(fake_llm_manifest, _fake_llm)
+
+        g_passthrough = GraphDefinition(
+            id="g-bypass",
+            nodes=[
+                GraphNode(id="q", type="query_input"),
+                GraphNode(id="ret", type="fake_ret"),
+                GraphNode(id="rerank", type="reranker", config={"__bypass__": True}),
+                GraphNode(id="p", type="prompt_template"),
+                GraphNode(id="llm", type="fake_llm"),
+                GraphNode(id="o", type="output"),
+            ],
+            edges=[
+                GraphEdge(
+                    source_node="q", source_port="query", target_node="ret", target_port="query"
+                ),
+                GraphEdge(
+                    source_node="ret",
+                    source_port="context",
+                    target_node="rerank",
+                    target_port="context",
+                ),
+                GraphEdge(
+                    source_node="q",
+                    source_port="query",
+                    target_node="rerank",
+                    target_port="query",
+                ),
+                GraphEdge(
+                    source_node="q", source_port="query", target_node="p", target_port="query"
+                ),
+                GraphEdge(
+                    source_node="rerank",
+                    source_port="context",
+                    target_node="p",
+                    target_port="context",
+                ),
+                GraphEdge(
+                    source_node="p",
+                    source_port="messages",
+                    target_node="llm",
+                    target_port="messages",
+                ),
+                GraphEdge(
+                    source_node="llm", source_port="answer", target_node="o", target_port="answer"
+                ),
+            ],
+        )
+        bypass_res = Executor(g_passthrough, reg, store).compile_and_run(
+            {"query": "hi"}, run_id="run-bypass"
+        )
+        assert bypass_res.get("o__answer") == "bypass-ok"
+        rerank_nr = next(
+            nr for nr in store.get_node_runs("run-bypass") if nr["node_id"] == "rerank"
+        )
+        assert json.loads(rerank_nr["outputs"]).get(CONTROL_BYPASSED_KEY) is True
+
+        # Executor must also reject loop_node with __bypass__: True
+        g_loop = ALL_TEMPLATES["agentic_rag"]["graph"].model_copy(deep=True)
+        for n in g_loop.nodes:
+            if n.id == "loop":
+                n.config = {**n.config, "__bypass__": True}
+        with pytest.raises(GraphTransformError, match="cannot be bypassed"):
+            Executor(g_loop, reg, store).compile_and_run({"query": "hi"}, run_id="run-loop-bad")
+
+        # Node errors inside a workflow run persist error status and node error details cleanly
         err_manifest = NodeManifest(
             id="boom_node",
             category=NodeCategory.LLM,
@@ -478,7 +534,7 @@ class TestCompareAndControlFlowRegressions:
             id="g-err",
             nodes=[
                 GraphNode(id="q", type="query_input"),
-                GraphNode(id="b", type="boom_node", config={"fail": False}),
+                GraphNode(id="b", type="boom_node", config={"fail": True}),
                 GraphNode(id="o", type="output"),
             ],
             edges=[
@@ -491,27 +547,23 @@ class TestCompareAndControlFlowRegressions:
             ],
         )
         res = client.post(
-            "/compare",
+            "/runs",
             json={
                 "graph": g_err.model_dump(mode="json"),
                 "inputs": {"query": "hi"},
-                "variant_b_overrides": {"b": {"fail": True}},
-                "execution_order": "ba",
+                "run_id": "run-err-audit",
                 "wait": True,
             },
             headers=headers,
         )
-        assert res.status_code == 200
-        gid = res.json()["compare_group_id"]
-        assert res.json()["status"] == "error"
-
-        # Evict in-memory compare_groups cache to simulate engine restart
-        app.state.compare_groups.clear()
-        reloaded = client.get(f"/compare/{gid}", headers=headers).json()
-        assert reloaded["run_a"]["id"].endswith("_a")
-        assert reloaded["run_b"]["id"].endswith("_b")
-        assert reloaded["diff"]["answer_a"] == "ok"
-        assert reloaded["diff"]["summary"]["run_b_status"] == "error"
+        assert res.status_code == 400
+        assert "variant crashed" in res.json()["detail"]
+        details = client.get("/runs/run-err-audit", headers=headers).json()
+        assert details["run"]["status"] == "error"
+        assert any(
+            nr["node_id"] == "b" and "variant crashed" in (nr.get("error") or "")
+            for nr in details["node_runs"]
+        )
         store.close()
 
     def test_agentic_rag_real_query_transform_rewrites_and_router_in_loop_does_not_deadlock(self):

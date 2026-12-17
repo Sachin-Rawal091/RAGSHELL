@@ -520,7 +520,7 @@ export interface SchemaBasicInputProps {
 }
 
 /**
- * Shared JSON-Schema scalar/array/object field control used across ConfigPanel & CompareTab (Hard Rule 10).
+ * Shared JSON-Schema scalar/array/object field control used across schema inspectors (Hard Rule 10).
  */
 export const SchemaBasicInput: React.FC<SchemaBasicInputProps> = ({
   id,

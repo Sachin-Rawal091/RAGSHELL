@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
@@ -11,7 +11,6 @@ import {
   Copy,
   Database,
   FileText,
-  GitCompare,
   Loader2,
   MessageSquare,
   Pencil,
@@ -26,12 +25,10 @@ import {
 } from "lucide-react";
 import type {
   ChatTurn,
-  GraphDefinition,
   GraphMode,
   IndexRecord,
   IngestionRunRecord,
   NodeExecutionState,
-  NodeManifest,
   NodeRun,
   RunEvent,
   RunFlowSnapshot,
@@ -55,12 +52,8 @@ import {
   resolveChatSubmitAction,
   shouldSubmitChatComposerKey,
 } from "../utils/chatUtils";
-import type { CompareSessionSnapshot, RunViewTab } from "../utils/sessionUtils";
+import type { RunViewTab } from "../utils/sessionUtils";
 import { Badge, Button } from "./ui/primitives";
-
-const CompareTab = lazy(() =>
-  import("./CompareTab").then((m) => ({ default: m.CompareTab }))
-);
 
 interface ChatTurnItemProps {
   turn: ChatTurn;
@@ -386,22 +379,8 @@ interface RunViewProps {
   indices?: IndexRecord[];
   currentNodeIds?: string[];
   onSwitchToIngestionAndReindex?: () => void;
-  graph?: GraphDefinition | null;
-  manifests?: Record<string, NodeManifest>;
-  workflowId?: string | null;
   activeTab?: RunViewTab;
   onTabChange?: (tab: RunViewTab) => void;
-  compareSessionState?: CompareSessionSnapshot | null;
-  onCompareSessionStateChange?: (state: CompareSessionSnapshot) => void;
-  onCompareStarted?: (groupId: string, runAId: string, runBId: string) => void;
-  onCompareProgress?: (
-    groupId: string,
-    status: string,
-    runAStatus?: string | null,
-    runBStatus?: string | null
-  ) => void;
-  onCompareCancelling?: (groupId: string) => void;
-  onCompareSettled?: (groupId: string, status: string) => void;
 }
 
 export const RunView: React.FC<RunViewProps> = React.memo(({
@@ -435,17 +414,8 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
   indices = [],
   currentNodeIds = [],
   onSwitchToIngestionAndReindex,
-  graph = null,
-  manifests = {},
-  workflowId = null,
   activeTab: controlledTab,
   onTabChange,
-  compareSessionState = null,
-  onCompareSessionStateChange,
-  onCompareStarted,
-  onCompareProgress,
-  onCompareCancelling,
-  onCompareSettled,
 }) => {
   const [internalTab, setInternalTab] = useState<RunViewTab>(controlledTab ?? "answer");
   const activeTab = controlledTab ?? internalTab;
@@ -475,8 +445,6 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
   const [focusedTraceNodeId, setFocusedTraceNodeId] = useState<string | null>(null);
   const [traceFocusSeq, setTraceFocusSeq] = useState<number>(0);
-  const [isComparing, setIsComparing] = useState<boolean>(false);
-  const [compareTriggerSeq, setCompareTriggerSeq] = useState<number>(0);
   const [purgeKeepLatest, setPurgeKeepLatest] = useState<number>(10);
   const [purgePreview, setPurgePreview] = useState<RunPurgeResponse | null>(null);
   const [purgeBusy, setPurgeBusy] = useState<boolean>(false);
@@ -561,12 +529,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
   );
 
   const submitQuery = () => {
-    if (isRunning || isComparing) return;
-    if (activeTab === "compare") {
-      if (!inputQuery.trim()) return;
-      setCompareTriggerSeq((s) => s + 1);
-      return;
-    }
+    if (isRunning) return;
     const decision = resolveChatSubmitAction({
       inputQuery,
       editingTurnRunId,
@@ -594,7 +557,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
   };
 
   const triggerActiveQuery = (bypassCache: boolean) => {
-    if (!activeQueryForRerun || isRunning || isComparing) return;
+    if (!activeQueryForRerun || isRunning) return;
     isNearBottomRef.current = true;
     const latestTurn = chatTurns.length > 0 ? chatTurns[chatTurns.length - 1] : null;
     const shouldReplaceLatest =
@@ -622,8 +585,6 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
   chatTurnsRef.current = chatTurns;
   const isRunningRef = useRef(isRunning);
   isRunningRef.current = isRunning;
-  const isComparingRef = useRef(isComparing);
-  isComparingRef.current = isComparing;
   const editingTurnRunIdRef = useRef(editingTurnRunId);
   editingTurnRunIdRef.current = editingTurnRunId;
   const resizeRafRef = useRef<number | null>(null);
@@ -641,7 +602,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
   const handleRerunTurn = useCallback(
     (turn: ChatTurn) => {
       const trimmed = turn.query.trim();
-      if (!trimmed || isRunningRef.current || isComparingRef.current) return;
+      if (!trimmed || isRunningRef.current) return;
       const currentTurns = chatTurnsRef.current;
       const isLatestTurn =
         currentTurns.length > 0 && currentTurns[currentTurns.length - 1].runId === turn.runId;
@@ -697,7 +658,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
   return (
     <div
       style={{
-        width: activeTab === "compare" ? "min(860px, 66vw)" : "430px",
+        width: "430px",
         transition: "width 140ms ease",
         backgroundColor: "#1e293b",
         borderLeft: "1px solid #334155",
@@ -815,7 +776,6 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
               <button
                 type="button"
                 onClick={() => triggerActiveQuery(false)}
-                disabled={isComparing}
                 title={`Rerun "${activeQueryForRerun}" using cache where unchanged`}
                 style={{
                   display: "inline-flex",
@@ -828,7 +788,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
                   color: "#e0f2fe",
                   fontSize: "11px",
                   fontWeight: 600,
-                  cursor: isComparing ? "not-allowed" : "pointer",
+                  cursor: "pointer",
                 }}
               >
                 <Play size={10} fill="#e0f2fe" aria-hidden="true" />
@@ -837,7 +797,6 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
               <button
                 type="button"
                 onClick={() => triggerActiveQuery(true)}
-                disabled={isComparing}
                 title="Run full pipeline ignoring cached node outputs"
                 style={{
                   display: "inline-flex",
@@ -849,7 +808,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
                   borderRadius: "4px",
                   color: "#cbd5e1",
                   fontSize: "11px",
-                  cursor: isComparing ? "not-allowed" : "pointer",
+                  cursor: "pointer",
                 }}
               >
                 <RotateCcw size={11} aria-hidden="true" />
@@ -905,7 +864,6 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
                 {!isRunning && (graphMode === "ingestion" ? Boolean(onRunIngestion) : Boolean(activeQueryForRerun)) && (
                   <button
                     type="button"
-                    disabled={isComparing}
                     onClick={() =>
                       graphMode === "ingestion" ? onRunIngestion?.(false) : triggerActiveQuery(false)
                     }
@@ -925,7 +883,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
                       color: "#ffffff",
                       fontSize: "10px",
                       fontWeight: 600,
-                      cursor: isComparing ? "not-allowed" : "pointer",
+                      cursor: "pointer",
                     }}
                   >
                     <Play size={9} fill="#ffffff" aria-hidden="true" />
@@ -1181,31 +1139,6 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
         >
           <Activity size={14} aria-hidden="true" />
           Trace ({nodeRuns.length})
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "compare"}
-          onClick={() => setActiveTab("compare")}
-          style={{
-            flex: 1,
-            padding: "8px 0",
-            fontSize: "12px",
-            fontWeight: 500,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: "4px",
-            border: "none",
-            backgroundColor: activeTab === "compare" ? "#1e293b" : "transparent",
-            color: activeTab === "compare" ? "#38bdf8" : "#94a3b8",
-            borderBottom: activeTab === "compare" ? "2px solid #38bdf8" : "2px solid transparent",
-            cursor: "pointer",
-          }}
-        >
-          <GitCompare size={14} aria-hidden="true" />
-          Compare
         </button>
       </div>
 
@@ -1534,7 +1467,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
                     isLatest={idx === chatTurns.length - 1}
                     isBeingEdited={editingTurnRunId === turn.runId}
                     isCopied={copiedTurnId === turn.runId}
-                    disableActions={isRunning || isComparing}
+                    disableActions={isRunning}
                     onOpenSources={handleOpenSourcesTab}
                     onRerun={handleRerunTurn}
                     onEditInComposer={handleReuseQueryInComposer}
@@ -1823,7 +1756,6 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
                 const iterNum = typeof nr.iteration === "number" ? nr.iteration : 1;
                 const canRerunFromHere =
                   !isRunning &&
-                  !isComparing &&
                   (currentNodeIdSet.size === 0 || currentNodeIdSet.has(nr.node_id));
 
                 return (
@@ -2035,30 +1967,10 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
             )}
           </div>
         )}
-
-        {activeTab === "compare" && (
-          <Suspense fallback={null}>
-            <CompareTab
-              graph={graph}
-              manifests={manifests}
-              workflowId={workflowId}
-              queryText={activeQueryForRerun}
-              compareTriggerSeq={compareTriggerSeq}
-              onComparingChange={setIsComparing}
-              isPrimaryQueryBusy={isRunning}
-              onCompareStarted={onCompareStarted}
-              onCompareProgress={onCompareProgress}
-              onCompareCancelling={onCompareCancelling}
-              onCompareSettled={onCompareSettled}
-              initialState={compareSessionState}
-              onStateChange={onCompareSessionStateChange}
-            />
-          </Suspense>
-        )}
       </div>
 
       {/* Input / Chat Composer or Ingestion Footer at Bottom */}
-      {graphMode === "ingestion" && activeTab !== "compare" ? (
+      {graphMode === "ingestion" ? (
         <div
           style={{
             padding: "10px 12px 12px",
@@ -2112,7 +2024,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
           gap: "6px",
         }}
       >
-        {editingTurn && activeTab !== "compare" && (
+        {editingTurn && (
           <div
             style={{
               display: "flex",
@@ -2167,7 +2079,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
         <div
           className="rs-chat-composer"
           style={{
-            borderColor: editingTurn && activeTab !== "compare" ? "#38bdf8" : undefined,
+            borderColor: editingTurn ? "#38bdf8" : undefined,
           }}
         >
           <textarea
@@ -2175,9 +2087,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
             rows={1}
             aria-label="Query input"
             placeholder={
-              activeTab === "compare"
-                ? "Compare query (A | B)... (Enter to run)"
-                : editingTurn
+              editingTurn
                 ? "Edit message... (Enter to update & rerun, Esc to cancel)"
                 : "Message Ragshell... (Enter to send, Shift+Enter newline)"
             }
@@ -2216,7 +2126,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
                 submitQuery();
               }
             }}
-            disabled={isRunning || isComparing}
+            disabled={isRunning}
             className="rs-chat-textarea"
           />
           {isRunning && onCancelRun ? (
@@ -2235,21 +2145,13 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
               type="submit"
               variant="primary"
               size="icon"
-              aria-label={
-                activeTab === "compare"
-                  ? "Run A | B Compare"
-                  : editingTurn
-                  ? "Update message and rerun"
-                  : "Send query"
-              }
+              aria-label={editingTurn ? "Update message and rerun" : "Send query"}
               title={
-                activeTab === "compare"
-                  ? "Run A | B Compare with this query"
-                  : editingTurn
+                editingTurn
                   ? "Update message & rerun (Enter)"
                   : "Send message (Enter)"
               }
-              disabled={isRunning || isComparing || !inputQuery.trim()}
+              disabled={isRunning || !inputQuery.trim()}
             >
               <Send size={14} aria-hidden="true" />
             </Button>

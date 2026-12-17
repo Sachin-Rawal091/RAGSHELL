@@ -122,7 +122,7 @@ test("serializeCanvasGraph strips heavy manifest objects and transient callbacks
   assert.ok(rehydrated.edges[0].markerEnd);
 });
 
-test("saveStoredUiSession and loadStoredUiSession roundtrip active workflow, page, tabs, modal, and compare state cleanly", () => {
+test("saveStoredUiSession and loadStoredUiSession roundtrip active workflow, page, tabs, and modal cleanly", () => {
   const storage = makeMemoryStorage();
   const session: PersistedUiSessionV1 = {
     version: 1,
@@ -143,7 +143,7 @@ test("saveStoredUiSession and loadStoredUiSession roundtrip active workflow, pag
     },
     ingestionCanvas: { nodes: [], edges: [] },
     leftRailTab: "data",
-    runViewTab: "compare",
+    runViewTab: "trace",
     openModal: "providers",
     workflowsModalTab: "saved",
     selectedProviderProfileId: "gemini_cloud",
@@ -153,16 +153,6 @@ test("saveStoredUiSession and loadStoredUiSession roundtrip active workflow, pag
     ],
     runSnapshot: null,
     lastRunId: "r1",
-    compareState: {
-      selectedNodeId: "rerank",
-      overridesB: { rerank: { top_n: 5 } },
-      selectedVariantId: "var-1",
-      variantName: "Top 5 Variant",
-      bypassCache: true,
-      executionOrder: "ba",
-      activeGroupId: "cmp-group-9",
-      subTab: "sources",
-    },
   };
 
   assert.equal(saveStoredUiSession(session, storage), true);
@@ -174,19 +164,22 @@ test("saveStoredUiSession and loadStoredUiSession roundtrip active workflow, pag
   assert.equal(restored.graphMode, "ingestion");
   assert.equal(restored.viewMode, "run");
   assert.equal(restored.leftRailTab, "data");
-  assert.equal(restored.runViewTab, "compare");
+  assert.equal(restored.runViewTab, "trace");
   assert.equal(restored.openModal, "providers");
   assert.equal(restored.workflowsModalTab, "saved");
   assert.equal(restored.selectedProviderProfileId, "gemini_cloud");
   assert.equal(restored.selectedNodeId, "llm");
   assert.equal(restored.lastRunId, "r1");
-  assert.equal(restored.compareState?.activeGroupId, "cmp-group-9");
-  assert.equal(restored.compareState?.subTab, "sources");
-  assert.equal(restored.compareState?.executionOrder, "ba");
   assert.equal(restored.chatTurns.length, 2);
   assert.equal(restored.chatTurns[0].status, "done");
   assert.equal(restored.chatTurns[1].status, "cancelled");
   assert.equal(restored.chatTurns[1].error, "Run interrupted by reload.");
+
+  // Legacy persisted session with removed runViewTab="compare" degrades safely to "answer"
+  const legacyCompareRaw = JSON.stringify({ ...session, runViewTab: "compare", compareState: { activeGroupId: "legacy-1" } });
+  const restoredLegacy = parseStoredUiSession(legacyCompareRaw);
+  assert.ok(restoredLegacy);
+  assert.equal(restoredLegacy.runViewTab, "answer");
 
   clearStoredUiSession(storage);
   assert.equal(loadStoredUiSession(storage), null);
@@ -297,7 +290,6 @@ test("modeRunStates persistence bounds payload sizes, preserves live streaming f
     },
     lastRunId: "legacy",
     modeRunStates: serializeModeRunStates(states),
-    compareState: null,
   };
 
   assert.equal(saveStoredUiSession(persisted, storage), true);

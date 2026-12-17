@@ -520,7 +520,7 @@ async def _execute_control_flow_graph(
 
 
 class _TraceTeeStore:
-    """Forwards RunStore operations while recording raw in-memory node traces for Compare."""
+    """Forwards RunStore operations while recording raw in-memory node traces."""
 
     def __init__(self, inner: RunStore, collector: list[dict[str, Any]]) -> None:
         self._inner = inner
@@ -628,7 +628,7 @@ class Executor:
             mfst = self._registry.get_manifest(gnode.type)
             run_fn = self._registry.get_run_fn(gnode.type)
             if bool(gnode.config.get("__bypass__", False)):
-                from engine.compare import compute_bypass_port_mapping
+                from engine.graph_transform import compute_bypass_port_mapping
 
                 bypass_mappings[gnode.id] = compute_bypass_port_mapping(mfst)
             node_meta.append((gnode, mfst, run_fn))

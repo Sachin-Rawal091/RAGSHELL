@@ -1,6 +1,4 @@
 import {
-  CompareGroupDetail,
-  CompareStartResponse,
   GraphDefinition,
   NodeManifest,
   ProviderCatalogResponse,
@@ -15,7 +13,6 @@ import {
   SdkConsentDetails,
   SelectPathOptions,
   SubscribeRunEventsOptions,
-  VariantRecord,
   WorkerLogsResponse,
   WorkflowSummary,
   WorkflowTemplateDetail,
@@ -447,70 +444,6 @@ export async function subscribeToRunEvents(
       });
       finishOpen();
     };
-  });
-}
-
-// -- Variants & Compare Mode (Phase 4 Milestone 1) ----------------------------
-
-export async function listWorkflowVariants(workflowId: string): Promise<VariantRecord[]> {
-  return request(`/workflows/${encodeURIComponent(workflowId)}/variants`);
-}
-
-export async function saveWorkflowVariant(
-  workflowId: string,
-  variantId: string,
-  payload: { name: string; overrides: Record<string, Record<string, unknown>> },
-): Promise<VariantRecord> {
-  return request(
-    `/workflows/${encodeURIComponent(workflowId)}/variants/${encodeURIComponent(variantId)}`,
-    {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    },
-  );
-}
-
-export async function deleteWorkflowVariant(
-  workflowId: string,
-  variantId: string,
-): Promise<{ status: string }> {
-  return request(
-    `/workflows/${encodeURIComponent(workflowId)}/variants/${encodeURIComponent(variantId)}`,
-    {
-      method: "DELETE",
-    },
-  );
-}
-
-export async function startCompare(payload: {
-  graph: GraphDefinition;
-  inputs: Record<string, unknown>;
-  workflow_id?: string | null;
-  variant_a_id?: string | null;
-  variant_a_name?: string;
-  variant_a_overrides?: Record<string, Record<string, unknown>>;
-  variant_b_id?: string | null;
-  variant_b_name?: string;
-  variant_b_overrides?: Record<string, Record<string, unknown>>;
-  bypass_cache?: boolean;
-  execution_order?: "ab" | "ba";
-  wait?: boolean;
-}): Promise<CompareStartResponse> {
-  return request("/compare", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
-}
-
-export async function getCompareGroup(compareGroupId: string): Promise<CompareGroupDetail> {
-  return request(`/compare/${encodeURIComponent(compareGroupId)}`);
-}
-
-export async function cancelCompareGroup(
-  compareGroupId: string,
-): Promise<{ status: string; compare_group_id: string }> {
-  return request(`/compare/${encodeURIComponent(compareGroupId)}/cancel`, {
-    method: "POST",
   });
 }
 

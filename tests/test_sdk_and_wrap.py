@@ -355,7 +355,7 @@ if __name__ == "__main__":
             assert scaf.status_code == 200
             assert (ext_repo / "extra_node.py").is_file()
 
-            # C. Execute graph & Compare Mode side-by-side (Variant A top_k=1 vs Variant B top_k=3)
+            # C. Execute graph with wrapped external node across two configs (top_k=1 then top_k=3)
             graph = GraphDefinition(
                 id="g-wrapped",
                 nodes=[
@@ -378,26 +378,35 @@ if __name__ == "__main__":
                     ),
                 ],
             )
-            cmp_res = client.post(
-                "/compare",
+            run1 = client.post(
+                "/runs",
                 json={
                     "graph": graph.model_dump(mode="json"),
                     "inputs": {"query": "isolated venv loopback bearer"},
-                    "variant_a_name": "External top_k=1",
-                    "variant_b_overrides": {"ext": {"top_k": 3}},
-                    "variant_b_name": "External top_k=3",
                     "wait": True,
                 },
                 headers=headers,
             )
-            assert cmp_res.status_code == 200, cmp_res.text
-            cmp_payload = cmp_res.json()
-            assert "[ok]" in cmp_payload["diff"]["answer_a"]
-            assert cmp_payload["diff"]["summary"]["only_b_count"] == 2
-            assert cmp_payload["diff"]["summary"]["shared_count"] == 1
-            # Wrapped node defaulted cacheable=False -> Variant B re-ran fresh
-            b_nodes = {nr["node_id"]: nr for nr in cmp_payload["node_runs_b"]}
+            assert run1.status_code == 200, run1.text
+            assert "[ok]" in run1.json()["result"]["out__answer"]
+
+            graph_top3 = graph.model_copy(deep=True)
+            graph_top3.nodes[1].config["top_k"] = 3
+            run2 = client.post(
+                "/runs",
+                json={
+                    "graph": graph_top3.model_dump(mode="json"),
+                    "inputs": {"query": "isolated venv loopback bearer"},
+                    "wait": True,
+                },
+                headers=headers,
+            )
+            assert run2.status_code == 200, run2.text
+            run2_details = client.get(f"/runs/{run2.json()['run_id']}", headers=headers).json()
+            # Wrapped node defaulted cacheable=False -> run 2 executed fresh with 3 chunks
+            b_nodes = {nr["node_id"]: nr for nr in run2_details["node_runs"]}
             assert b_nodes["ext"]["cache_hit"] == 0
+            assert len(json.loads(b_nodes["ext"]["outputs"])["context"]) == 3
 
             logs_res = client.get("/workers/external_repo_rag/logs", headers=headers)
             assert logs_res.status_code == 200

@@ -257,92 +257,6 @@ export const PORT_COLORS: Record<PortType, string> = {
   Transcript: "#06b6d4", // Cyan
 };
 
-export interface VariantRecord {
-  id: string;
-  workflow_id: string | null;
-  name: string;
-  overrides: Record<string, Record<string, unknown>>;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface CompareChunkDiffItem {
-  key: string;
-  asset_id?: string;
-  text_preview: string;
-  rank_a?: number;
-  rank_b?: number;
-  rank_delta?: number;
-  score_a?: number | null;
-  score_b?: number | null;
-}
-
-export interface CompareTimingNode {
-  node_id: string;
-  iteration: number;
-  duration_ms: number;
-  original_duration_ms: number;
-  cache_hit: boolean;
-  bypassed: boolean;
-  error?: string | null;
-}
-
-export interface CompareTimingSummary {
-  wall_ms: number;
-  effective_ms: number;
-  cached_nodes: number;
-  bypassed_nodes: number;
-  node_count: number;
-  per_node: CompareTimingNode[];
-}
-
-export interface CompareDiff {
-  answer_a: string;
-  answer_b: string;
-  answers_identical: boolean;
-  shared_chunks: CompareChunkDiffItem[];
-  only_a_chunks: CompareChunkDiffItem[];
-  only_b_chunks: CompareChunkDiffItem[];
-  timing_a: CompareTimingSummary;
-  timing_b: CompareTimingSummary;
-  summary: {
-    shared_count: number;
-    only_a_count: number;
-    only_b_count: number;
-    wall_delta_ms: number;
-    effective_delta_ms: number;
-    run_a_status?: string | null;
-    run_b_status?: string | null;
-  };
-}
-
-export interface CompareStartResponse {
-  compare_group_id: string;
-  run_a_id: string;
-  run_b_id: string;
-  variant_a_name: string;
-  variant_b_name: string;
-  execution_order?: string;
-  status: string;
-  warnings: string[];
-}
-
-export interface CompareGroupDetail {
-  compare_group_id: string;
-  status: string;
-  warnings: string[];
-  variant_a_name: string;
-  variant_b_name: string;
-  execution_order?: string;
-  run_a_id: string | null;
-  run_b_id: string | null;
-  run_a: Record<string, unknown> | null;
-  run_b: Record<string, unknown> | null;
-  node_runs_a: NodeRun[];
-  node_runs_b: NodeRun[];
-  diff: CompareDiff;
-}
-
 export interface WrappedWorkerRecord {
   worker_id: string;
   name?: string;
@@ -409,14 +323,7 @@ export type RunExecutionStatus =
 
 export interface ActiveRunRecord {
   runId: string;
-  role: "primary" | "compare_a" | "compare_b";
-  status: "running" | "cancelling";
-}
-
-export interface ActiveCompareGroup {
-  groupId: string;
-  runAId: string;
-  runBId: string;
+  role: "primary";
   status: "running" | "cancelling";
 }
 

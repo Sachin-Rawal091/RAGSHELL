@@ -225,29 +225,6 @@ class SecretBatchPayload(BaseModel):
     secrets: dict[str, str] = Field(default_factory=dict)
 
 
-class VariantPayload(BaseModel):
-    name: str
-    overrides: dict[str, dict[str, Any]] = Field(default_factory=dict)
-
-
-class CompareRequest(BaseModel):
-    graph: GraphDefinition
-    inputs: dict[str, Any] = Field(default_factory=dict)
-    workflow_id: str | None = None
-    variant_a_id: str | None = None
-    variant_a_name: str = "Variant A"
-    variant_a_overrides: dict[str, dict[str, Any]] = Field(default_factory=dict)
-    variant_b_id: str | None = None
-    variant_b_name: str = "Variant B"
-    variant_b_overrides: dict[str, dict[str, Any]] = Field(default_factory=dict)
-    compare_group_id: str | None = None
-    run_a_id: str | None = None
-    run_b_id: str | None = None
-    bypass_cache: bool = False
-    execution_order: str = "ab"
-    wait: bool = False
-
-
 class WorkerScaffoldRequest(BaseModel):
     repo_path: str
     filename: str = "ragshell_node.py"
@@ -469,12 +446,6 @@ def create_app(
 
     def _active_protected_run_ids() -> set[str]:
         protected = {rid for rid, t in app.state.active_tasks.items() if not t.done()}
-        for cg_id, meta in app.state.compare_groups.items():
-            cg_task = app.state.compare_tasks.get(cg_id)
-            if (cg_task is not None and not cg_task.done()) or meta.get("status") == "running":
-                for rid in (meta.get("run_a_id"), meta.get("run_b_id")):
-                    if rid:
-                        protected.add(str(rid))
         for rid, queues in app.state.active_event_queues.items():
             if queues:
                 protected.add(rid)
@@ -610,9 +581,6 @@ def create_app(
     app.state.run_create_lock = asyncio.Lock()
     app.state.run_fingerprints: OrderedDict[str, str] = OrderedDict()
     app.state.active_tasks: dict[str, asyncio.Task[Any]] = {}
-    app.state.compare_tasks: dict[str, asyncio.Task[Any]] = {}
-    app.state.compare_groups: dict[str, dict[str, Any]] = {}
-    app.state.cancelled_compares: set[str] = set()
 
     def _resolve_worker_secret_env(secret_refs: list[str]) -> dict[str, str]:
         resolved: dict[str, str] = {}
@@ -1816,12 +1784,6 @@ def create_app(
     @app.post("/runs/purge", dependencies=[Depends(verify_token)])
     async def purge_runs(payload: RunPurgeRequest) -> dict[str, Any]:
         active_ids = {rid for rid, t in app.state.active_tasks.items() if not t.done()}
-        for cg_id, cg_task in app.state.compare_tasks.items():
-            if not cg_task.done():
-                meta = app.state.compare_groups.get(cg_id) or {}
-                for rid in (meta.get("run_a_id"), meta.get("run_b_id")):
-                    if rid:
-                        active_ids.add(str(rid))
         result = app.state.store.purge_runs(
             older_than_days=payload.older_than_days,
             keep_latest=payload.keep_latest,
@@ -1831,10 +1793,6 @@ def create_app(
         )
         if not payload.dry_run and result.get("deleted_run_ids"):
             deleted_set = set(result["deleted_run_ids"])
-            for cg_id, meta in list(app.state.compare_groups.items()):
-                if meta.get("run_a_id") in deleted_set or meta.get("run_b_id") in deleted_set:
-                    app.state.compare_groups.pop(cg_id, None)
-                    app.state.cancelled_compares.discard(cg_id)
             for rid in deleted_set:
                 _cleanup_run_stream_state(rid)
         return result
@@ -1847,10 +1805,6 @@ def create_app(
         res = app.state.store.delete_run(run_id)
         if not res["deleted"]:
             raise HTTPException(status_code=404, detail="Run not found")
-        cg_id = res.get("compare_group_id")
-        if cg_id:
-            app.state.compare_groups.pop(cg_id, None)
-            app.state.cancelled_compares.discard(cg_id)
         for rid in res["run_ids"]:
             _cleanup_run_stream_state(rid)
         return {"status": "deleted", **res}
@@ -1892,351 +1846,6 @@ def create_app(
             task.cancel()
             return {"status": "cancelled", "run_id": run_id}
         return {"status": "not_running", "run_id": run_id}
-
-    # -- Variants & Side-by-Side Compare (Phase 4 Milestone 1) -----------------
-
-    @app.get("/workflows/{workflow_id}/variants", dependencies=[Depends(verify_token)])
-    async def list_workflow_variants(workflow_id: str) -> list[dict[str, Any]]:
-        return app.state.store.list_variants(workflow_id=workflow_id)
-
-    @app.put(
-        "/workflows/{workflow_id}/variants/{variant_id}", dependencies=[Depends(verify_token)]
-    )
-    async def upsert_workflow_variant(
-        workflow_id: str, variant_id: str, payload: VariantPayload
-    ) -> dict[str, Any]:
-        return app.state.store.save_variant(
-            variant_id=variant_id,
-            name=payload.name,
-            overrides=payload.overrides,
-            workflow_id=workflow_id,
-        )
-
-    @app.delete(
-        "/workflows/{workflow_id}/variants/{variant_id}", dependencies=[Depends(verify_token)]
-    )
-    async def delete_workflow_variant(workflow_id: str, variant_id: str) -> dict[str, str]:
-        deleted = app.state.store.delete_variant(variant_id, workflow_id=workflow_id)
-        if not deleted:
-            raise HTTPException(status_code=404, detail="Variant not found")
-        return {"status": "deleted", "id": variant_id, "workflow_id": workflow_id}
-
-    def _mark_compare_cancelled(compare_group_id: str) -> None:
-        app.state.cancelled_compares.add(compare_group_id)
-        while len(app.state.cancelled_compares) > 200:
-            app.state.cancelled_compares.pop()
-
-    def _resolve_compare_run_pair(
-        compare_group_id: str,
-        runs: list[dict[str, Any]],
-        meta: dict[str, Any] | None,
-    ) -> tuple[str | None, str | None]:
-        if meta:
-            return meta.get("run_a_id"), meta.get("run_b_id")
-        run_a_id: str | None = None
-        run_b_id: str | None = None
-        for r in runs:
-            rid = str(r.get("id") or "")
-            vid = str(r.get("variant_id") or "")
-            if run_a_id is None and (
-                rid == f"{compare_group_id}_a" or rid.endswith("_a") or vid == "variant_a"
-            ):
-                run_a_id = rid
-            elif run_b_id is None and (
-                rid == f"{compare_group_id}_b" or rid.endswith("_b") or vid == "variant_b"
-            ):
-                run_b_id = rid
-        remaining = [
-            str(r.get("id") or "")
-            for r in runs
-            if str(r.get("id") or "") not in (run_a_id, run_b_id)
-        ]
-        if run_a_id is None and remaining:
-            run_a_id = remaining.pop(0)
-        if run_b_id is None and remaining:
-            run_b_id = remaining.pop(0)
-        return run_a_id, run_b_id
-
-    def _build_compare_response(compare_group_id: str) -> dict[str, Any]:
-        from engine.compare import compute_compare_diff
-
-        meta = app.state.compare_groups.get(compare_group_id)
-        runs = app.state.store.get_runs_by_compare_group(compare_group_id)
-        if meta is None and not runs:
-            raise HTTPException(status_code=404, detail="Compare group not found")
-
-        by_id = {r["id"]: r for r in runs}
-        run_a_id, run_b_id = _resolve_compare_run_pair(compare_group_id, runs, meta)
-        run_a = by_id.get(run_a_id) if run_a_id else None
-        run_b = by_id.get(run_b_id) if run_b_id else None
-        node_runs_a = app.state.store.get_node_runs(run_a_id) if run_a_id else []
-        node_runs_b = app.state.store.get_node_runs(run_b_id) if run_b_id else []
-        trace_a = meta.get("trace_a") if (meta and meta.get("trace_a")) else None
-        trace_b = meta.get("trace_b") if (meta and meta.get("trace_b")) else None
-        diff = compute_compare_diff(
-            run_a,
-            trace_a if trace_a is not None else node_runs_a,
-            run_b,
-            trace_b if trace_b is not None else node_runs_b,
-        )
-
-        task = app.state.compare_tasks.get(compare_group_id)
-        any_error = (run_a and run_a.get("status") == "error") or (
-            run_b and run_b.get("status") == "error"
-        )
-        if compare_group_id in app.state.cancelled_compares:
-            group_status = "cancelled"
-        elif task and not task.done():
-            group_status = "running"
-        elif (meta and meta.get("status") == "error") or any_error:
-            group_status = "error"
-        elif meta and meta.get("status"):
-            group_status = str(meta["status"])
-        elif (run_a and run_a.get("status") == "cancelled") or (
-            run_b and run_b.get("status") == "cancelled"
-        ):
-            group_status = "cancelled"
-        else:
-            group_status = "finished"
-
-        return {
-            "compare_group_id": compare_group_id,
-            "status": group_status,
-            "warnings": meta["warnings"] if meta else [],
-            "variant_a_name": meta.get("variant_a_name", "Variant A") if meta else "Variant A",
-            "variant_b_name": meta.get("variant_b_name", "Variant B") if meta else "Variant B",
-            "execution_order": meta.get("execution_order", "ab") if meta else "ab",
-            "run_a_id": run_a_id,
-            "run_b_id": run_b_id,
-            "run_a": run_a,
-            "run_b": run_b,
-            "node_runs_a": node_runs_a,
-            "node_runs_b": node_runs_b,
-            "diff": diff,
-        }
-
-    @app.post("/compare", dependencies=[Depends(verify_token)])
-    async def start_compare(payload: CompareRequest) -> dict[str, Any]:
-        from engine.compare import (
-            VariantValidationError,
-            _deep_merge_dicts,
-            apply_variant_config,
-            check_compare_index_warnings,
-        )
-        from engine.validation import GraphValidationError, validate_graph
-
-        raw_order = (payload.execution_order or "ab").strip().lower()
-        if raw_order not in ("ab", "ba"):
-            raise HTTPException(status_code=400, detail="execution_order must be 'ab' or 'ba'")
-
-        def _resolve_variant_overrides(
-            variant_id: str | None,
-            inline_overrides: dict[str, dict[str, Any]] | None,
-            label: str,
-        ) -> dict[str, dict[str, Any]]:
-            merged: dict[str, dict[str, Any]] = {}
-            if variant_id:
-                saved = app.state.store.get_variant(variant_id)
-                if not saved:
-                    raise HTTPException(status_code=404, detail=f"{label} not found")
-                merged = _deep_merge_dicts(merged, saved.get("overrides", {}))
-            if inline_overrides:
-                merged = _deep_merge_dicts(merged, inline_overrides)
-            return merged
-
-        overrides_a = _resolve_variant_overrides(
-            payload.variant_a_id, payload.variant_a_overrides, "Variant A"
-        )
-        overrides_b = _resolve_variant_overrides(
-            payload.variant_b_id, payload.variant_b_overrides, "Variant B"
-        )
-
-        try:
-            graph_a = apply_variant_config(payload.graph, overrides_a, app.state.registry)
-            graph_b = apply_variant_config(payload.graph, overrides_b, app.state.registry)
-            validate_graph(graph_a, app.state.registry)
-            validate_graph(graph_b, app.state.registry)
-        except (VariantValidationError, GraphValidationError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-        for cmp_graph in (graph_a, graph_b):
-            untrusted_resp = _check_graph_trust_or_403(cmp_graph, workflow_id=payload.workflow_id)
-            if untrusted_resp is not None:
-                return untrusted_resp  # type: ignore[return-value]
-
-        warnings = check_compare_index_warnings(graph_a, graph_b, app.state.store)
-        compare_group_id = (
-            _validate_id_or_400(payload.compare_group_id, label="compare_group_id")
-            if payload.compare_group_id is not None
-            else f"cmp_{uuid.uuid4().hex[:12]}"
-        )
-        run_a_id = (
-            _validate_id_or_400(payload.run_a_id, label="run_a_id")
-            if payload.run_a_id is not None
-            else f"{compare_group_id}_a"
-        )
-        run_b_id = (
-            _validate_id_or_400(payload.run_b_id, label="run_b_id")
-            if payload.run_b_id is not None
-            else f"{compare_group_id}_b"
-        )
-
-        _init_event_history(run_a_id, run_b_id)
-
-        exec_order = raw_order
-        app.state.compare_groups[compare_group_id] = {
-            "compare_group_id": compare_group_id,
-            "run_a_id": run_a_id,
-            "run_b_id": run_b_id,
-            "variant_a_name": payload.variant_a_name,
-            "variant_b_name": payload.variant_b_name,
-            "execution_order": exec_order,
-            "warnings": warnings,
-            "status": "running",
-            "trace_a": [],
-            "trace_b": [],
-        }
-        while len(app.state.compare_groups) > 50:
-            oldest_cmp = next(iter(app.state.compare_groups))
-            if oldest_cmp != compare_group_id:
-                app.state.compare_groups.pop(oldest_cmp, None)
-            else:
-                break
-
-        bypass_a = {n.id for n in graph_a.nodes} if payload.bypass_cache else set()
-        bypass_b = {n.id for n in graph_b.nodes} if payload.bypass_cache else set()
-        run_cache = BoundedNodeCache() if payload.bypass_cache else app.state.node_cache
-        run_cache_timings = {} if payload.bypass_cache else app.state.node_cache_timings
-
-        async def _run_variant(
-            variant_graph: GraphDefinition,
-            v_run_id: str,
-            v_id: str,
-            bypass_nodes: set[str],
-            trace_sink: list[dict[str, Any]],
-        ) -> None:
-            executor = Executor(
-                graph=variant_graph,
-                registry=app.state.registry,
-                store=app.state.store,
-                cache=run_cache,
-                cache_timings=run_cache_timings,
-                runtime_secrets=app.state.runtime_secrets,
-                bypass_cache_nodes=bypass_nodes,
-                uncacheable_node_types=set(_UNCACHEABLE_NODE_TYPES),
-                variant_id=v_id,
-                compare_group_id=compare_group_id,
-                workflow_id=payload.workflow_id,
-                default_lancedb_uri=app.state.default_lancedb_uri,
-                trace_collector=trace_sink,
-            )
-
-            def _emit(ev: RunEvent) -> None:
-                _broadcast_event(v_run_id, ev)
-
-            await executor.acompile_and_run(payload.inputs, run_id=v_run_id, emit=_emit)
-
-        cmp_meta = app.state.compare_groups[compare_group_id]
-        trace_a_sink: list[dict[str, Any]] = cmp_meta["trace_a"]
-        trace_b_sink: list[dict[str, Any]] = cmp_meta["trace_b"]
-        first_spec = (
-            (graph_b, run_b_id, payload.variant_b_id or "variant_b", bypass_b, trace_b_sink)
-            if exec_order == "ba"
-            else (graph_a, run_a_id, payload.variant_a_id or "variant_a", bypass_a, trace_a_sink)
-        )
-        second_spec = (
-            (graph_a, run_a_id, payload.variant_a_id or "variant_a", bypass_a, trace_a_sink)
-            if exec_order == "ba"
-            else (graph_b, run_b_id, payload.variant_b_id or "variant_b", bypass_b, trace_b_sink)
-        )
-
-        async def _execute_compare() -> None:
-            meta = app.state.compare_groups[compare_group_id]
-            had_error = False
-            try:
-                task_1 = asyncio.create_task(_run_variant(*first_spec))
-                app.state.active_tasks[first_spec[1]] = task_1
-                try:
-                    await task_1
-                except Exception:
-                    if compare_group_id in app.state.cancelled_compares or task_1.cancelled():
-                        raise
-                    had_error = True
-                finally:
-                    app.state.active_tasks.pop(first_spec[1], None)
-
-                if compare_group_id in app.state.cancelled_compares:
-                    meta["status"] = "cancelled"
-                    return
-
-                task_2 = asyncio.create_task(_run_variant(*second_spec))
-                app.state.active_tasks[second_spec[1]] = task_2
-                try:
-                    await task_2
-                except Exception:
-                    if compare_group_id in app.state.cancelled_compares or task_2.cancelled():
-                        raise
-                    had_error = True
-                finally:
-                    app.state.active_tasks.pop(second_spec[1], None)
-
-                if compare_group_id in app.state.cancelled_compares:
-                    meta["status"] = "cancelled"
-                elif had_error:
-                    meta["status"] = "error"
-                else:
-                    meta["status"] = "finished"
-            except asyncio.CancelledError:
-                meta["status"] = "cancelled"
-                raise
-            finally:
-                app.state.compare_tasks.pop(compare_group_id, None)
-
-        compare_task = asyncio.create_task(_execute_compare())
-        app.state.compare_tasks[compare_group_id] = compare_task
-
-        if not payload.wait:
-            compare_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
-            return {
-                "compare_group_id": compare_group_id,
-                "run_a_id": run_a_id,
-                "run_b_id": run_b_id,
-                "variant_a_name": payload.variant_a_name,
-                "variant_b_name": payload.variant_b_name,
-                "execution_order": exec_order,
-                "status": "running",
-                "warnings": warnings,
-            }
-
-        try:
-            await compare_task
-        except asyncio.CancelledError:
-            raise HTTPException(status_code=499, detail="Compare cancelled")
-        return _build_compare_response(compare_group_id)
-
-    @app.get("/compare/{compare_group_id}", dependencies=[Depends(verify_token)])
-    async def get_compare_group(compare_group_id: str) -> dict[str, Any]:
-        return _build_compare_response(compare_group_id)
-
-    @app.post("/compare/{compare_group_id}/cancel", dependencies=[Depends(verify_token)])
-    async def cancel_compare_group(compare_group_id: str) -> dict[str, str]:
-        meta = app.state.compare_groups.get(compare_group_id)
-        if not meta and not app.state.store.get_runs_by_compare_group(compare_group_id):
-            raise HTTPException(status_code=404, detail="Compare group not found")
-
-        _mark_compare_cancelled(compare_group_id)
-        if meta:
-            meta["status"] = "cancelled"
-            for rid in (meta.get("run_a_id"), meta.get("run_b_id")):
-                if rid:
-                    sub = app.state.active_tasks.get(rid)
-                    if sub and not sub.done():
-                        sub.cancel()
-
-        task = app.state.compare_tasks.get(compare_group_id)
-        if task and not task.done():
-            task.cancel()
-        return {"status": "cancelled", "compare_group_id": compare_group_id}
 
     # -- WebSocket Event Streaming ---------------------------------------------
 

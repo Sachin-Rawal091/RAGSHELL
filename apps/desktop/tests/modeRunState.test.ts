@@ -264,27 +264,30 @@ test("clearModePresentationHistory preserves background runs and stops deleted t
   assert.equal(states.query.lastSeqByRunId["q-live"], 2);
 });
 
-test("compare lifecycle keeps mode busy until both runs settle and reset_for_loaded_workflow respects busy runs", () => {
+test("active primary run keeps mode busy and reset_for_loaded_workflow respects busy runs", () => {
   let states = createInitialModeRunStates();
   states = routeRunUpdate(states, "query", {
-    type: "compare_accepted",
-    groupId: "cmp-1",
-    runAId: "cmp-1_a",
-    runBId: "cmp-1_b",
+    type: "request_launch",
+    runId: "primary-1",
+    kind: "primary",
+    startedAt: 1,
   });
-  assert.equal(isModeBusy(states.query), true);
-
-  // Variant A finishes while B is still running -> still busy!
   states = routeRunUpdate(states, "query", {
-    type: "compare_updated",
-    groupId: "cmp-1",
-    status: "running",
-    runAStatus: "finished",
-    runBStatus: "running",
+    type: "launch_accepted",
+    runId: "primary-1",
+    snapshot: {
+      runId: "primary-1",
+      signature: "sig-1",
+      mode: "query",
+      nodes: [],
+      edges: [],
+      queryText: "hello",
+    },
+    submittedQuery: "hello",
+    nodeCount: 2,
+    startedAt: 2,
   });
   assert.equal(isModeBusy(states.query), true);
-  assert.equal("cmp-1_a" in states.query.activeRuns, false);
-  assert.equal("cmp-1_b" in states.query.activeRuns, true);
 
   // Loading another workflow while busy preserves running lock and sets notice
   states = routeRunUpdate(states, "query", {
@@ -294,14 +297,13 @@ test("compare lifecycle keeps mode busy until both runs settle and reset_for_loa
   assert.equal(isModeBusy(states.query), true);
   assert.ok(states.query.activeRunNotice);
 
-  // Group finishes -> unlocks cleanly
+  // Run finishes -> unlocks cleanly
   states = routeRunUpdate(states, "query", {
-    type: "compare_finished",
-    groupId: "cmp-1",
-    status: "finished",
+    type: "ws_event",
+    runId: "primary-1",
+    event: { type: "finished", data: { status: "finished" }, seq: 1, timestamp: "t" },
   });
   assert.equal(isModeBusy(states.query), false);
-  assert.equal(states.query.activeCompareGroup, null);
 });
 
 test("createDefaultQueryGraph creates connected default query pipeline", () => {

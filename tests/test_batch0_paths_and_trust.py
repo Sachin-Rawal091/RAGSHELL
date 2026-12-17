@@ -378,19 +378,21 @@ def test_server_fail_closed_untrusted_gate_and_main_secret_approval():
     )
     assert ephemeral_run.status_code == 200, ephemeral_run.text
 
-    # Compare Variant B overriding security-relevant code is STILL caught cleanly!
-    blocked_cmp = client.post(
-        "/compare",
-        json={
-            "graph": modified_graph,
-            "inputs": {"query": "hi"},
-            "variant_b_overrides": {
-                "py": {"code": "def run(i, c):\n    return {'answer': 'variant-pwn'}\n"}
-            },
-            "wait": True,
-        },
+    # Modified security-relevant code_node alters trust hash and is STILL caught cleanly!
+    tampered_graph = {
+        **modified_graph,
+        "nodes": [
+            {**n, "config": {"code": "def run(i, c):\n    return {'answer': 'variant-pwn'}\n"}}
+            if n["id"] == "py"
+            else n
+            for n in modified_graph["nodes"]
+        ],
+    }
+    blocked_tampered_override = client.post(
+        "/runs",
+        json={"graph": tampered_graph, "inputs": {"query": "hi"}, "wait": True},
         headers=bearer,
     )
-    assert blocked_cmp.status_code == 403
-    assert blocked_cmp.json()["code"] == "WORKFLOW_UNTRUSTED"
+    assert blocked_tampered_override.status_code == 403
+    assert blocked_tampered_override.json()["code"] == "WORKFLOW_UNTRUSTED"
     store.close()

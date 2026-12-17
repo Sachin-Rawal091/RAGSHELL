@@ -32,7 +32,6 @@ const WrapRepoModal = lazy(() =>
 import {
   NodeExecutionState,
   NodeManifest,
-  GraphDefinition,
   GraphMode,
   ProviderCatalogEntry,
   ProviderModelsResponse,
@@ -66,7 +65,6 @@ import { decorateEdgesWithPortColors } from "./utils/edgeUtils";
 import {
   computeSnapshotSignature,
   convertGraphDefinitionToFlow,
-  exportGraphEdges,
   orderNodesForSnapshotFlow,
 } from "./utils/graphConversion";
 import {
@@ -96,7 +94,6 @@ import {
   shouldIgnoreUndoShortcutTarget,
 } from "./utils/historyUtils";
 import {
-  CompareSessionSnapshot,
   LeftRailTab,
   OpenModalKind,
   PersistedUiSessionV1,
@@ -151,9 +148,6 @@ export const App: React.FC = () => {
   );
   const [selectedProviderProfileId, setSelectedProviderProfileId] = useState<string>(
     () => initialSession?.selectedProviderProfileId ?? "ollama_local"
-  );
-  const [compareState, setCompareState] = useState<CompareSessionSnapshot | null>(
-    () => initialSession?.compareState ?? null
   );
 
   // Run execution & Indices state
@@ -688,34 +682,6 @@ export const App: React.FC = () => {
     [setNodesSync]
   );
 
-  // Export current React Flow state to canonical GraphDefinition using shared pure serializer
-  const exportGraph = useCallback(
-    (nameOverride?: string): GraphDefinition => {
-      const targetName = nameOverride ?? workflowNameRef.current;
-      try {
-        return buildGraphDefinition({
-          nodes: nodesRef.current,
-          edges: edgesRef.current,
-          workflowId: workflowIdRef.current,
-          workflowName: targetName,
-        });
-      } catch {
-        return {
-          id: workflowIdRef.current,
-          name: targetName,
-          nodes: nodesRef.current.map((n) => ({
-            id: n.id,
-            type: n.data.manifestId as string,
-            config: (n.data.config as Record<string, unknown>) || {},
-            position: n.position,
-          })),
-          edges: exportGraphEdges(edgesRef.current),
-        };
-      }
-    },
-    []
-  );
-
   // Save Workflow
   const saveWorkflowWithName = useCallback(
     async (targetName: string) => {
@@ -790,7 +756,6 @@ export const App: React.FC = () => {
       setSelectedNodeId(null);
       setPromptBanner(null);
       runController.resetForLoadedWorkflow(targetMode, true);
-      setCompareState(null);
       hasRestoredLastRunRef.current = true;
       if (options?.targetViewMode === "run") {
         setRunViewTab("answer");
@@ -1223,11 +1188,6 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [isDirty]);
 
-  const activeExportedGraph = useMemo(
-    () => (viewMode === "run" ? exportGraph() : null),
-    [viewMode, exportGraph, nodes, edges, workflowId, workflowName]
-  );
-
   const handleOpenChat = useCallback(() => {
     setViewMode("run");
   }, []);
@@ -1305,39 +1265,6 @@ export const App: React.FC = () => {
 
   const handleDismissPromptBanner = useCallback(() => setPromptBanner(null), []);
 
-  const handleCompareStarted = useCallback(
-    (groupId: string, runAId: string, runBId: string) => {
-      runController.registerCompareGroup(groupId, runAId, runBId);
-    },
-    [runController]
-  );
-
-  const handleCompareProgress = useCallback(
-    (
-      groupId: string,
-      status: string,
-      runAStatus?: string | null,
-      runBStatus?: string | null
-    ) => {
-      runController.updateCompareGroup(groupId, status, runAStatus, runBStatus);
-    },
-    [runController]
-  );
-
-  const handleCompareCancelling = useCallback(
-    (groupId: string) => {
-      runController.markCompareCancelling(groupId);
-    },
-    [runController]
-  );
-
-  const handleCompareSettled = useCallback(
-    (groupId: string, status: string) => {
-      runController.finishCompareGroup(groupId, status);
-    },
-    [runController]
-  );
-
   // Rehydrate nodeRuns, sources, nodeRunStates & active streams cleanly after a page reload
   useEffect(() => {
     if (hasRestoredLastRunRef.current || engineStatus !== "ready" || !hasHydratedWorkspace) {
@@ -1390,7 +1317,6 @@ export const App: React.FC = () => {
       runSnapshot: currentSlice.runSnapshot,
       lastRunId: currentSlice.latestRunId,
       modeRunStates: serializedModes,
-      compareState,
     };
   }, [
     nodes,
@@ -1413,7 +1339,6 @@ export const App: React.FC = () => {
     workflowsModalTab,
     selectedProviderProfileId,
     modeRunStates,
-    compareState,
   ]);
 
   const buildPersistedUiSessionRef = useRef(buildPersistedUiSession);
@@ -1599,17 +1524,8 @@ export const App: React.FC = () => {
               indices={indices}
               currentNodeIds={currentNodeIds}
               onSwitchToIngestionAndReindex={handleSwitchToIngestionAndReindex}
-              graph={activeExportedGraph}
-              manifests={manifests}
-              workflowId={workflowId}
               activeTab={runViewTab}
               onTabChange={setRunViewTab}
-              compareSessionState={compareState}
-              onCompareSessionStateChange={setCompareState}
-              onCompareStarted={handleCompareStarted}
-              onCompareProgress={handleCompareProgress}
-              onCompareCancelling={handleCompareCancelling}
-              onCompareSettled={handleCompareSettled}
             />
           </Suspense>
         )}

@@ -279,7 +279,7 @@ class TestBatch3SqliteForeignKeysAndCleanup:
 
 class TestBatch3TracePayloadModes:
     @pytest.mark.parametrize("mode", ["redacted", "off"])
-    def test_redacted_and_off_modes_strip_text_but_preserve_compare_diff(
+    def test_redacted_and_off_modes_strip_text_from_sqlite_at_rest(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
     ):
         monkeypatch.setenv("RAGSHELL_STORE_TRACE_PAYLOADS", mode)
@@ -291,12 +291,10 @@ class TestBatch3TracePayloadModes:
         app = create_app(store=store, registry=reg, auth_token="test-tok")
         with TestClient(app) as client:
             resp = client.post(
-                "/compare",
+                "/runs",
                 json={
                     "graph": _simple_qa_graph().model_dump(mode="json"),
                     "inputs": {"query": secret_query},
-                    "variant_a_name": "Alpha",
-                    "variant_b_name": "Beta",
                     "bypass_cache": True,
                     "wait": True,
                 },
@@ -305,18 +303,10 @@ class TestBatch3TracePayloadModes:
             assert resp.status_code == 200, resp.text
             payload = resp.json()
             assert payload["status"] == "finished"
-            assert payload["diff"]["answer_a"]
-            assert payload["diff"]["answer_b"]
-            assert payload["diff"]["summary"]["shared_count"] >= 2
-
-            # GET /compare/{id} must also preserve non-empty compare diff in memory
-            get_resp = client.get(f"/compare/{payload['compare_group_id']}", headers=_headers())
-            assert get_resp.status_code == 200
-            assert get_resp.json()["diff"]["answer_a"]
-            assert get_resp.json()["diff"]["summary"]["shared_count"] >= 2
+            assert payload["result"].get("llm__answer") or payload["result"].get("o__answer")
 
             # SQLite at rest must NEVER contain raw secret query/prompt/answer text
-            raw_rows = store.get_node_runs(payload["run_a_id"])
+            raw_rows = store.get_node_runs(payload["run_id"])
             assert len(raw_rows) >= 2
             joined_db = json.dumps(raw_rows)
             assert secret_query not in joined_db
@@ -324,7 +314,7 @@ class TestBatch3TracePayloadModes:
             assert "Relevant passage for" not in joined_db
             if mode == "off":
                 assert all(r["inputs"] is None and r["outputs"] is None for r in raw_rows)
-                run_row = store.get_run(payload["run_a_id"])
+                run_row = store.get_run(payload["run_id"])
                 assert run_row is not None and run_row["graph_snapshot"] is None
             else:
                 redacted_llm = next(r for r in raw_rows if r["node_id"] == "llm")

@@ -41,20 +41,9 @@ export interface SerializedCanvasGraph {
 }
 
 export type OpenModalKind = "workflows" | "providers" | "wrap_repo" | null;
-export type RunViewTab = "answer" | "sources" | "trace" | "compare";
+export type RunViewTab = "answer" | "sources" | "trace";
 export type LeftRailTab = "components" | "data";
 export type WorkflowsModalTab = "templates" | "saved";
-
-export interface CompareSessionSnapshot {
-  selectedNodeId: string;
-  overridesB: Record<string, Record<string, unknown>>;
-  selectedVariantId: string;
-  variantName: string;
-  bypassCache: boolean;
-  executionOrder: "ab" | "ba";
-  activeGroupId: string | null;
-  subTab: "answer" | "sources" | "trace";
-}
 
 export interface PersistedModeRunSlice {
   chatTurns: ChatTurn[];
@@ -87,7 +76,6 @@ export interface PersistedUiSessionV1 {
   runSnapshot: RunFlowSnapshot | null;
   lastRunId: string | null;
   modeRunStates?: Record<GraphMode, PersistedModeRunSlice>;
-  compareState: CompareSessionSnapshot | null;
 }
 
 export interface StorageLike {
@@ -432,30 +420,6 @@ function normalizePersistedModeSlice(
   };
 }
 
-function normalizeCompareState(raw: unknown): CompareSessionSnapshot | null {
-  if (!isPlainRecord(raw)) return null;
-  const subTab = raw.subTab === "sources" || raw.subTab === "trace" ? raw.subTab : "answer";
-  const executionOrder = raw.executionOrder === "ba" ? "ba" : "ab";
-  const overridesB: Record<string, Record<string, unknown>> = {};
-  if (isPlainRecord(raw.overridesB)) {
-    for (const [nodeId, patch] of Object.entries(raw.overridesB)) {
-      if (isPlainRecord(patch)) {
-        overridesB[nodeId] = { ...patch };
-      }
-    }
-  }
-  return {
-    selectedNodeId: typeof raw.selectedNodeId === "string" ? raw.selectedNodeId : "",
-    overridesB,
-    selectedVariantId: typeof raw.selectedVariantId === "string" ? raw.selectedVariantId : "",
-    variantName: typeof raw.variantName === "string" ? raw.variantName : "Variant B",
-    bypassCache: Boolean(raw.bypassCache),
-    executionOrder,
-    activeGroupId: typeof raw.activeGroupId === "string" ? raw.activeGroupId : null,
-    subTab,
-  };
-}
-
 /**
  * Parse and validate a previously stored UI session safely.
  * Returns null if missing, malformed, or unsupported version.
@@ -476,9 +440,7 @@ export function parseStoredUiSession(rawJson: string | null): PersistedUiSession
   const viewMode = parsed.viewMode === "run" ? "run" : "builder";
   const leftRailTab: LeftRailTab = parsed.leftRailTab === "data" ? "data" : "components";
   const runViewTab: RunViewTab =
-    parsed.runViewTab === "sources" ||
-    parsed.runViewTab === "trace" ||
-    parsed.runViewTab === "compare"
+    parsed.runViewTab === "sources" || parsed.runViewTab === "trace"
       ? parsed.runViewTab
       : "answer";
   const openModal: OpenModalKind =
@@ -551,7 +513,6 @@ export function parseStoredUiSession(rawJson: string | null): PersistedUiSession
     runSnapshot: normalizeRunSnapshot(parsed.runSnapshot),
     lastRunId: typeof parsed.lastRunId === "string" && parsed.lastRunId ? parsed.lastRunId : null,
     modeRunStates,
-    compareState: normalizeCompareState(parsed.compareState),
   };
 }
 

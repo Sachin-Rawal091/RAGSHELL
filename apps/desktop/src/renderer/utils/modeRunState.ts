@@ -1,6 +1,5 @@
 import type { Edge, Node } from "@xyflow/react";
 import type {
-  ActiveCompareGroup,
   ActiveRunRecord,
   ChatTurn,
   GraphDefinition,
@@ -39,7 +38,7 @@ export const MAX_INGESTION_RUNS = 40;
 export interface PendingLaunchState {
   runId: string;
   cancelRequested: boolean;
-  kind: "primary" | "compare";
+  kind: "primary";
   startedAt: number;
 }
 
@@ -52,7 +51,6 @@ export interface PendingRunBuffer {
 export interface ModeRunState {
   pendingLaunch: PendingLaunchState | null;
   activeRuns: Record<string, ActiveRunRecord>;
-  activeCompareGroup: ActiveCompareGroup | null;
   activeRunNotice: string | null;
   clearedActiveRunIds: string[];
   latestRunId: string | null;
@@ -73,7 +71,7 @@ export interface ModeRunState {
 export type ModeRunStates = Record<GraphMode, ModeRunState>;
 
 export type RunStateAction =
-  | { type: "request_launch"; runId: string; kind: "primary" | "compare"; startedAt: number }
+  | { type: "request_launch"; runId: string; kind: "primary"; startedAt: number }
   | { type: "launch_rejected"; runId: string; errorMessage: string; restoreDraft?: string }
   | {
       type: "launch_accepted";
@@ -98,22 +96,6 @@ export type RunStateAction =
   | { type: "details_loaded"; runId: string; details: RunDetailsResponse }
   | { type: "details_not_found"; runId: string }
   | { type: "details_error"; runId: string; message: string }
-  | {
-      type: "compare_accepted";
-      pendingLaunchId?: string;
-      groupId: string;
-      runAId: string;
-      runBId: string;
-    }
-  | { type: "compare_cancel_requested"; groupId: string }
-  | {
-      type: "compare_updated";
-      groupId: string;
-      status: string;
-      runAStatus?: string | null;
-      runBStatus?: string | null;
-    }
-  | { type: "compare_finished"; groupId: string; status: string }
   | { type: "set_draft_query"; draftQuery: string }
   | { type: "clear_presentation" }
   | { type: "reset_for_loaded_workflow"; preserveIfBusy?: boolean }
@@ -124,7 +106,6 @@ export function createEmptyModeRunState(): ModeRunState {
   return {
     pendingLaunch: null,
     activeRuns: {},
-    activeCompareGroup: null,
     activeRunNotice: null,
     clearedActiveRunIds: [],
     latestRunId: null,
@@ -481,16 +462,12 @@ function pruneLastSeqMap(
   lastSeqByRunId: Record<string, number>,
   state: Pick<
     ModeRunState,
-    "pendingLaunch" | "activeRuns" | "activeCompareGroup" | "latestRunId" | "chatTurns" | "ingestionRuns"
+    "pendingLaunch" | "activeRuns" | "latestRunId" | "chatTurns" | "ingestionRuns"
   >
 ): Record<string, number> {
   const keep = new Set<string>();
   if (state.pendingLaunch) keep.add(state.pendingLaunch.runId);
   for (const rid of Object.keys(state.activeRuns)) keep.add(rid);
-  if (state.activeCompareGroup) {
-    keep.add(state.activeCompareGroup.runAId);
-    keep.add(state.activeCompareGroup.runBId);
-  }
   if (state.latestRunId) keep.add(state.latestRunId);
   for (const turn of state.chatTurns) keep.add(turn.runId);
   for (const rec of state.ingestionRuns) keep.add(rec.runId);
@@ -638,27 +615,6 @@ function applySingleWsEventToModeState(
   };
 }
 
-function finalizeCompareIfSettled(
-  state: ModeRunState,
-  groupId: string,
-  terminalStatus: string
-): ModeRunState {
-  if (!state.activeCompareGroup || state.activeCompareGroup.groupId !== groupId) {
-    return state;
-  }
-  const { runAId, runBId } = state.activeCompareGroup;
-  const remaining = { ...state.activeRuns };
-  delete remaining[runAId];
-  delete remaining[runBId];
-  return {
-    ...state,
-    activeRuns: remaining,
-    activeCompareGroup: null,
-    launchStatusNote:
-      terminalStatus === "error" ? state.launchStatusNote : null,
-  };
-}
-
 function applySingleModeAction(
   state: ModeRunState,
   targetMode: GraphMode,
@@ -757,7 +713,6 @@ function applySingleModeAction(
           ...pruneLastSeqMap(state.lastSeqByRunId, {
             pendingLaunch: null,
             activeRuns: nextActiveRuns,
-            activeCompareGroup: state.activeCompareGroup,
             latestRunId: runId,
             chatTurns: nextChatTurns,
             ingestionRuns: nextIngestionRuns,
@@ -856,23 +811,14 @@ function applySingleModeAction(
     case "details_loaded": {
       const runId = action.runId;
       const isPrimaryActive = state.activeRuns[runId]?.role === "primary";
-      const isCompareActive =
-        state.activeCompareGroup?.runAId === runId || state.activeCompareGroup?.runBId === runId;
       const isLatest = state.latestRunId === runId;
-      if (!isPrimaryActive && !isLatest && !isCompareActive) {
+      if (!isPrimaryActive && !isLatest) {
         return state;
       }
 
       const rawStatus = String(action.details.run?.status ?? "finished").toLowerCase();
       const isTerminal =
         rawStatus === "finished" || rawStatus === "error" || rawStatus === "cancelled";
-
-      if (isCompareActive && !isPrimaryActive && !isLatest) {
-        if (!isTerminal) return state;
-        const remaining = { ...state.activeRuns };
-        delete remaining[runId];
-        return { ...state, activeRuns: remaining };
-      }
 
       const nodeRuns = Array.isArray(action.details.node_runs) ? action.details.node_runs : [];
       const hydratedNodeStates =
@@ -1016,72 +962,6 @@ function applySingleModeAction(
         launchStatusNote: action.message,
       };
     }
-
-    case "compare_accepted": {
-      const nextPending =
-        action.pendingLaunchId && state.pendingLaunch?.runId === action.pendingLaunchId
-          ? null
-          : state.pendingLaunch;
-      return {
-        ...state,
-        pendingLaunch: nextPending,
-        activeCompareGroup: {
-          groupId: action.groupId,
-          runAId: action.runAId,
-          runBId: action.runBId,
-          status: "running",
-        },
-        activeRuns: {
-          ...state.activeRuns,
-          [action.runAId]: { runId: action.runAId, role: "compare_a", status: "running" },
-          [action.runBId]: { runId: action.runBId, role: "compare_b", status: "running" },
-        },
-        launchStatusNote: null,
-      };
-    }
-
-    case "compare_cancel_requested": {
-      if (!state.activeCompareGroup || state.activeCompareGroup.groupId !== action.groupId) {
-        return state;
-      }
-      const { runAId, runBId } = state.activeCompareGroup;
-      const nextActive = { ...state.activeRuns };
-      if (nextActive[runAId]) {
-        nextActive[runAId] = { ...nextActive[runAId], status: "cancelling" };
-      }
-      if (nextActive[runBId]) {
-        nextActive[runBId] = { ...nextActive[runBId], status: "cancelling" };
-      }
-      return {
-        ...state,
-        activeCompareGroup: { ...state.activeCompareGroup, status: "cancelling" },
-        activeRuns: nextActive,
-      };
-    }
-
-    case "compare_updated": {
-      if (!state.activeCompareGroup || state.activeCompareGroup.groupId !== action.groupId) {
-        return state;
-      }
-      const nextActive = { ...state.activeRuns };
-      const termStatuses = new Set(["finished", "error", "cancelled"]);
-      if (action.runAStatus && termStatuses.has(action.runAStatus.toLowerCase())) {
-        delete nextActive[state.activeCompareGroup.runAId];
-      }
-      if (action.runBStatus && termStatuses.has(action.runBStatus.toLowerCase())) {
-        delete nextActive[state.activeCompareGroup.runBId];
-      }
-      if (termStatuses.has(action.status.toLowerCase())) {
-        return finalizeCompareIfSettled({ ...state, activeRuns: nextActive }, action.groupId, action.status);
-      }
-      return {
-        ...state,
-        activeRuns: nextActive,
-      };
-    }
-
-    case "compare_finished":
-      return finalizeCompareIfSettled(state, action.groupId, action.status);
 
     case "set_draft_query":
       if (state.draftQuery === action.draftQuery) return state;

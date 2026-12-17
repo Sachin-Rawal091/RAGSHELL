@@ -348,7 +348,7 @@ def compute_workflow_trust_hash(
     """Compute a deterministic SHA-256 hash over security-relevant graph fields.
 
     Non-security config edits (such as ``top_k``, ``temperature``, or UI node positions)
-    preserve the trust hash so legitimate tuning and Compare Mode overrides work smoothly.
+    preserve the trust hash so legitimate tuning works smoothly.
     """
     worker_hashes = worker_command_hashes or {}
     projected_nodes: list[dict[str, Any]] = []

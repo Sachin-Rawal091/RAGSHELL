@@ -255,7 +255,7 @@ def make_wrapped_run(
         )
         cache_key = hashlib.sha256(key_payload.encode()).hexdigest()
 
-        # --- Explicit Compare / Ablation Bypass (__bypass__: True) ------------
+        # --- Explicit Pass-Through Bypass (__bypass__: True) ------------------
         if bool(config.get("__bypass__", False)) and passthrough_map:
             bypassed_outputs: dict[str, Any] = {}
             for out_port, in_port in passthrough_map.items():

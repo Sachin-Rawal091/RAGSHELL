@@ -226,41 +226,6 @@ export class RunController {
     this.commit(mode, { type: "reset_for_loaded_workflow", preserveIfBusy });
   }
 
-  registerCompareGroup(groupId: string, runAId: string, runBId: string): boolean {
-    if (this.disposed || isModeBusy(this.states.query)) {
-      return false;
-    }
-    return this.commit("query", {
-      type: "compare_accepted",
-      groupId,
-      runAId,
-      runBId,
-    });
-  }
-
-  markCompareCancelling(groupId: string): void {
-    this.commit("query", { type: "compare_cancel_requested", groupId });
-  }
-
-  updateCompareGroup(
-    groupId: string,
-    status: string,
-    runAStatus?: string | null,
-    runBStatus?: string | null
-  ): void {
-    this.commit("query", {
-      type: "compare_updated",
-      groupId,
-      status,
-      runAStatus,
-      runBStatus,
-    });
-  }
-
-  finishCompareGroup(groupId: string, status: string): void {
-    this.commit("query", { type: "compare_finished", groupId, status });
-  }
-
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -573,9 +538,7 @@ export class RunController {
         const stBefore = this.states[mode];
         const isRelevant =
           Boolean(stBefore.activeRuns[runId]) ||
-          stBefore.latestRunId === runId ||
-          stBefore.activeCompareGroup?.runAId === runId ||
-          stBefore.activeCompareGroup?.runBId === runId;
+          stBefore.latestRunId === runId;
         if (!isRelevant) return;
 
         const details = await this.api.getRunDetails(runId);
