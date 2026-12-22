@@ -412,7 +412,7 @@ function createWindow() {
     minWidth: 1024,
     minHeight: 700,
     show: true,
-    backgroundColor: "#0f172a",
+    backgroundColor: "#141414",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       sandbox: true,
@@ -465,9 +465,9 @@ function createWindow() {
   });
 
   if (devServerUrl) {
-    mainWindow.loadURL(devServerUrl);
+    mainWindow.loadURL(`${devServerUrl.replace(/\/+$/, "")}/home`);
   } else {
-    mainWindow.loadURL("app://bundle/index.html");
+    mainWindow.loadURL("app://bundle/home");
   }
 
   mainWindow.on("closed", () => {

@@ -123,7 +123,12 @@ export function resolveAppProtocolAssetPath(requestUrl: string, distRoot: string
   }
   const normalizedSpaPath = decodedPath.replace(/\/+$/, "") || "/";
   const relRaw =
-    normalizedSpaPath === "/" || normalizedSpaPath === "/compare"
+    normalizedSpaPath === "/" ||
+    normalizedSpaPath === "/home" ||
+    normalizedSpaPath === "/builder" ||
+    normalizedSpaPath === "/chat" ||
+    normalizedSpaPath === "/settings" ||
+    normalizedSpaPath === "/compare"
       ? "index.html"
       : decodedPath.replace(/^\/+/, "");
   if (!relRaw) {
