@@ -68,4 +68,20 @@ async def prompt_template_run(
         {"role": "user", "content": user_content},
     ]
 
-    return {"messages": messages}
+    # Additive context-only metadata (ignored by downstream port routing, retained in traces)
+    ctx_tokens: int | None = None
+    ctx_tok_source: str | None = None
+    try:
+        from engine.context_evaluator import count_text_tokens
+
+        ctx_tokens, ctx_tok_source = count_text_tokens(context_str)
+    except Exception:
+        pass
+
+    return {
+        "messages": messages,
+        "context_char_count": len(context_str),
+        "context_chunk_count": len(passages),
+        "context_tokens": ctx_tokens,
+        "context_token_source": ctx_tok_source,
+    }

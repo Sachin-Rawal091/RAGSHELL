@@ -290,9 +290,7 @@ def validate_chunker_config_errors(
         try:
             _get_tiktoken_encoding(cfg.tiktoken_encoding)
         except Exception as exc:
-            errors.append(
-                f"{prefix}invalid tiktoken_encoding {cfg.tiktoken_encoding!r}: {exc}"
-            )
+            errors.append(f"{prefix}invalid tiktoken_encoding {cfg.tiktoken_encoding!r}: {exc}")
 
     return errors
 
@@ -484,9 +482,7 @@ class TiktokenMeasurer:
             return 0
         return len(self._enc.encode_ordinary(text))
 
-    def _grapheme_token_checkpoints(
-        self, sub: str, g_bounds: list[int]
-    ) -> list[tuple[int, int]]:
+    def _grapheme_token_checkpoints(self, sub: str, g_bounds: list[int]) -> list[tuple[int, int]]:
         """Build estimation hints `(tok_count, char_offset)` at valid UTF-8 & \\X bounds.
 
         NOTE: Prefix checkpoints are estimation hints ONLY; callers always verify exact token

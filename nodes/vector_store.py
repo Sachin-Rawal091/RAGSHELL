@@ -233,6 +233,85 @@ class LanceDBStore(VectorStoreInterface):
     async def describe(self) -> VectorStoreDescriptor:
         return await asyncio.to_thread(self._describe_sync)
 
+    def browse_chunks_sync(
+        self,
+        *,
+        query: str = "",
+        limit: int = 30,
+        offset: int = 0,
+        max_scan: int = 5000,
+    ) -> dict[str, Any]:
+        """Return lightweight chunk metadata/previews without reading float vectors."""
+        tbl = self._open_existing_table_sync()
+        if tbl is None:
+            return {"items": [], "total": 0, "truncated": False}
+
+        available = {f.name for f in tbl.schema}
+        cols = [c for c in ("id", "text", "source", "metadata") if c in available]
+        if not cols:
+            return {"items": [], "total": 0, "truncated": False}
+
+        total_rows = int(tbl.count_rows())
+        scan_cap = max(1, min(int(max_scan), max(total_rows, 1)))
+        raw_rows = tbl.search().select(cols).limit(scan_cap).to_list()
+        needle = (query or "").strip().lower()
+
+        matched: list[dict[str, Any]] = []
+        for row in raw_rows:
+            meta_raw = row.get("metadata")
+            if isinstance(meta_raw, dict):
+                meta = meta_raw
+            elif isinstance(meta_raw, str) and meta_raw.strip():
+                try:
+                    parsed = json.loads(meta_raw)
+                    meta = parsed if isinstance(parsed, dict) else {}
+                except (ValueError, TypeError):
+                    meta = {}
+            else:
+                meta = {}
+
+            chunk_id = str(row.get("id") or "")
+            text = str(row.get("text") or "")
+            source = str(row.get("source") or meta.get("source") or "")
+            file_name = str(meta.get("file_name") or (Path(source).name if source else ""))
+            asset_id = str(meta.get("asset_id") or "")
+            raw_page = meta.get("page")
+            page = (
+                int(raw_page)
+                if isinstance(raw_page, int) and not isinstance(raw_page, bool) and raw_page >= 1
+                else None
+            )
+            raw_spans = meta.get("source_spans")
+            source_spans = raw_spans if isinstance(raw_spans, list) else None
+
+            if needle:
+                haystack = f"{file_name} {source} {asset_id} {chunk_id} {text}".lower()
+                if needle not in haystack:
+                    continue
+
+            snippet = " ".join(text.split())
+            if len(snippet) > 220:
+                snippet = f"{snippet[:220]}..."
+            matched.append(
+                {
+                    "chunk_id": chunk_id,
+                    "asset_id": asset_id,
+                    "file_name": file_name or source or chunk_id,
+                    "source": source,
+                    "page": page,
+                    "source_spans": source_spans,
+                    "text_preview": snippet,
+                }
+            )
+
+        safe_offset = max(0, int(offset))
+        safe_limit = max(1, min(100, int(limit)))
+        return {
+            "items": matched[safe_offset : safe_offset + safe_limit],
+            "total": len(matched),
+            "truncated": total_rows > scan_cap,
+        }
+
 
 class LanceDBStoreConfig(BaseModel):
     uri: str = Field(default=".ragshell/lancedb", description="Local folder for LanceDB data")

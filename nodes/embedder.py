@@ -18,12 +18,13 @@ from engine.events import RunEvent, RunEventType
 from engine.manifest import NodeCategory, NodeManifest, PortDef
 from engine.providers import PROVIDER_SPECS, _get_model_cost_map
 from engine.registry import RunContext, lazy_import_attr
+from nodes._litellm_helpers import load_litellm_module
 
 logger = logging.getLogger(__name__)
 
 
 def _get_litellm() -> Any:
-    return lazy_import_attr(globals(), "litellm")
+    return load_litellm_module(globals())
 
 
 def _get_tiktoken() -> Any:
@@ -216,7 +217,7 @@ async def litellm_embedder_run(
     resolved_model = str(resolved.get("model") or cfg.model)
 
     texts: list[str] = []
-    if "query" in inputs and inputs["query"]:
+    if "query" in inputs and str(inputs["query"] or "").strip():
         texts = [str(inputs["query"])]
     elif "chunks" in inputs:
         chunks = inputs["chunks"] or []
@@ -238,8 +239,50 @@ async def litellm_embedder_run(
                 texts.append(str(c.get("text") or ""))
             else:
                 texts.append(str(c))
+        if not any(t.strip() for t in texts):
+            ctx.emit(
+                RunEvent(
+                    type=RunEventType.PROGRESS,
+                    node_id=ctx.node_id,
+                    data="Skipped embedding: all chunk texts are empty.",
+                )
+            )
+            fp = EmbeddingFingerprint(
+                modality=Modality.TEXT,
+                embedder_model=resolved_model,
+                dimension=cfg.dimension,
+                chunker_hash=cfg.chunker_hash,
+            )
+            return {
+                "embeddings": {
+                    "vectors": [],
+                    "fingerprint": fp.model_dump(mode="json"),
+                }
+            }
     else:
-        texts = [""]
+        raw_query = str(inputs.get("query") or "")
+        if not raw_query.strip():
+            # Providers such as Gemini reject empty embedding inputs with HTTP 400.
+            ctx.emit(
+                RunEvent(
+                    type=RunEventType.PROGRESS,
+                    node_id=ctx.node_id,
+                    data="Skipped embedding: input query is empty.",
+                )
+            )
+            fp = EmbeddingFingerprint(
+                modality=Modality.TEXT,
+                embedder_model=resolved_model,
+                dimension=cfg.dimension,
+                chunker_hash=cfg.chunker_hash,
+            )
+            return {
+                "embeddings": {
+                    "vectors": [],
+                    "fingerprint": fp.model_dump(mode="json"),
+                }
+            }
+        texts = [raw_query]
 
     total_chars = sum(len(t) for t in texts)
     if len(texts) > 25 or total_chars > 15_000:

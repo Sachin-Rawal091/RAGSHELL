@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import email.utils
+import json
+import logging
+import os
 import random
 import re
 import time
@@ -18,7 +21,28 @@ from typing import Any, Callable
 import httpx
 
 from engine.comparison_telemetry import extract_usage_record
+from engine.logging_config import scrub_log_text
 from engine.registry import lazy_import_attr
+
+logger = logging.getLogger(__name__)
+
+_GEMINI_PRE3_RE = re.compile(
+    r"^gemini-(?:[12](?:\.\d+)?|exp|(?:pro|flash)(?!-(?:lite-)?latest$))(?:-|$)"
+)
+_DIRECT_GEMINI_PROVIDERS = frozenset({"gemini", "vertex_ai", "vertex_ai_beta"})
+_JSON_DECODER = json.JSONDecoder()
+_CONTENT_FILTER_REASONS = frozenset(
+    {
+        "content_filter",
+        "safety",
+        "recitation",
+        "blocklist",
+        "prohibited_content",
+        "spii",
+        "image_safety",
+    }
+)
+_LENGTH_FINISH_REASONS = frozenset({"length", "max_tokens"})
 
 _RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
 _NON_RETRYABLE_HTTP_CODES = frozenset({400, 401, 403, 404, 422})
@@ -54,8 +78,202 @@ _MAX_RETRY_AFTER_SECONDS = 30.0
 _MIN_ATTEMPT_BUDGET_SECONDS = 0.05
 
 
+def load_litellm_module(module_globals: dict[str, Any]) -> Any:
+    """Lazily import LiteLLM with local cost map and quiet debug banner defaults."""
+    # Avoid 15-20s cold-start hangs when remote GitHub pricing JSON is slow or unreachable.
+    os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    lm = lazy_import_attr(module_globals, "litellm")
+    if getattr(lm, "__name__", None) == "litellm" and not getattr(
+        lm, "_ragshell_runtime_configured", False
+    ):
+        debug_flag = (os.environ.get("RAGSHELL_LITELLM_DEBUG") or "").strip().lower()
+        if debug_flag not in ("1", "true", "yes", "on"):
+            lm.suppress_debug_info = True
+        lm._ragshell_runtime_configured = True
+        try:
+            from engine.providers import release_static_model_cost_cache
+
+            release_static_model_cost_cache()
+        except Exception:
+            pass
+    return lm
+
+
 def _get_default_litellm() -> Any:
-    return lazy_import_attr(globals(), "litellm")
+    return load_litellm_module(globals())
+
+
+def _is_gemini_3_or_newer_model(model: str, provider: str | None = None) -> bool:
+    """Return True for direct Google Gemini 3+/4+/latest routes requiring >= 1.0 temperature."""
+    raw_model = (model or "").strip().lower()
+    if not raw_model:
+        return False
+    norm_provider = (provider or "").strip().lower()
+    if "/" in raw_model:
+        route_prefix = raw_model.partition("/")[0]
+        if (
+            route_prefix not in _DIRECT_GEMINI_PROVIDERS
+            and norm_provider not in _DIRECT_GEMINI_PROVIDERS
+        ):
+            return False
+    elif norm_provider and norm_provider not in _DIRECT_GEMINI_PROVIDERS:
+        return False
+    elif norm_provider not in _DIRECT_GEMINI_PROVIDERS and not raw_model.startswith("gemini-"):
+        return False
+
+    bare = raw_model.split("/")[-1]
+    if not bare or bare.isdigit() or bare.startswith("gemma-"):
+        return False
+    if raw_model.startswith("gemini/") and not bare.startswith("gemini-"):
+        return False
+    return _GEMINI_PRE3_RE.match(bare) is None
+
+
+def _extract_clean_error_text(raw: str) -> tuple[str, bool]:
+    """Extract readable provider status/message and whether JSON error details were found."""
+    cleaned = raw.split("Original exception:", 1)[0].strip()
+    if cleaned.startswith(("b'", 'b"')) and cleaned.endswith(("'", '"')) and len(cleaned) >= 3:
+        cleaned = cleaned[2:-1]
+    cleaned = cleaned.replace("\\n", " ").replace('\\"', '"')
+    idx = cleaned.find("{")
+    while idx != -1:
+        try:
+            payload, _end = _JSON_DECODER.raw_decode(cleaned, idx)
+            if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+                err_obj = payload["error"]
+                status = str(err_obj.get("status") or "").strip()
+                msg = str(err_obj.get("message") or "").strip()
+                if status and msg:
+                    return f"{status}: {msg}", True
+                if msg:
+                    return msg, True
+        except Exception:
+            pass
+        idx = cleaned.find("{", idx + 1)
+    return cleaned, False
+
+
+def _summarize_litellm_exception(exc: BaseException) -> str:
+    """Produce a concise, secret-redacted diagnostic summary for logs and errors."""
+    status = extract_http_status_code(exc)
+    chain = _iter_exception_chain(exc)
+    preferred = exc
+    raw_msg = ""
+    candidates = [
+        item
+        for item in chain
+        if str(item).strip() and type(item).__name__ != "MidStreamFallbackError"
+    ] or list(chain)
+    for item in candidates:
+        msg_text, has_json = _extract_clean_error_text(str(item))
+        if has_json:
+            preferred = item
+            raw_msg = msg_text
+            break
+    if not raw_msg:
+        # Pick the first non-trivial outer mapped exception rather than bare httpx HTTPStatusError
+        preferred = candidates[0]
+        raw_msg, _ = _extract_clean_error_text(str(preferred))
+    raw_msg = re.sub(r"\s+", " ", raw_msg).strip()
+    if len(raw_msg) > 320:
+        raw_msg = raw_msg[:317] + "..."
+    prefix_parts: list[str] = []
+    if status is not None:
+        prefix_parts.append(f"HTTP {status}")
+    prefix_parts.append(type(preferred).__name__)
+    header = " ".join(prefix_parts)
+    combined = f"{header}: {raw_msg}" if raw_msg else header
+    return scrub_log_text(combined)
+
+
+def _extract_finish_reasons(obj: Any) -> tuple[list[str], bool]:
+    """Collect normalized finish/block reasons and whether reasoning content was emitted."""
+    reasons: list[str] = []
+    saw_reasoning = False
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            norm = val.strip().lower()
+            if norm and norm not in reasons:
+                reasons.append(norm)
+        elif isinstance(val, (list, tuple, set)):
+            for item in val:
+                _add(item)
+
+    hidden = (
+        obj.get("_hidden_params")
+        if isinstance(obj, dict)
+        else getattr(obj, "_hidden_params", None)
+    )
+    if isinstance(hidden, dict):
+        _add(hidden.get("provider_finish_reasons"))
+        psf = hidden.get("provider_specific_fields")
+        if isinstance(psf, dict):
+            _add(psf.get("block_reason"))
+
+    choices = getattr(obj, "choices", None) if not isinstance(obj, dict) else obj.get("choices")
+    if isinstance(choices, (list, tuple)):
+        for ch in choices:
+            fr = (
+                ch.get("finish_reason")
+                if isinstance(ch, dict)
+                else getattr(ch, "finish_reason", None)
+            )
+            _add(fr)
+            container = (
+                ch.get("delta") or ch.get("message")
+                if isinstance(ch, dict)
+                else getattr(ch, "delta", None) or getattr(ch, "message", None)
+            )
+            if container is not None:
+                rc = (
+                    container.get("reasoning_content")
+                    if isinstance(container, dict)
+                    else getattr(container, "reasoning_content", None)
+                )
+                tb = (
+                    container.get("thinking_blocks")
+                    if isinstance(container, dict)
+                    else getattr(container, "thinking_blocks", None)
+                )
+                if rc or tb:
+                    saw_reasoning = True
+                c_psf = (
+                    container.get("provider_specific_fields")
+                    if isinstance(container, dict)
+                    else getattr(container, "provider_specific_fields", None)
+                )
+                if isinstance(c_psf, dict):
+                    _add(c_psf.get("block_reason"))
+    return reasons, saw_reasoning
+
+
+def _raise_if_empty_output_has_cause(
+    *,
+    text: str,
+    finish_reasons: list[str],
+    saw_reasoning: bool,
+    node_label: str,
+    model: str,
+) -> None:
+    if text:
+        return
+    if any(r in _CONTENT_FILTER_REASONS for r in finish_reasons):
+        raise ValueError(
+            f"{node_label} response from model {model!r} was blocked by provider content "
+            f"filter ({', '.join(finish_reasons)})."
+        )
+    if any(r in _LENGTH_FINISH_REASONS for r in finish_reasons):
+        raise ValueError(
+            f"{node_label} hit max_tokens for model {model!r} before generating visible "
+            "answer text (increase max_tokens; reasoning/thinking tokens likely consumed "
+            "the output budget)."
+        )
+    if saw_reasoning:
+        raise ValueError(
+            f"{node_label} received reasoning/thinking output without any final answer text "
+            f"from model {model!r}."
+        )
 
 
 def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
@@ -296,7 +514,16 @@ async def execute_litellm_completion(
     if streaming and usage_recorder is not None:
         base_kwargs["stream_options"] = {"include_usage": True}
     if temperature is not None:
-        base_kwargs["temperature"] = temperature
+        if _is_gemini_3_or_newer_model(model, provider) and float(temperature) < 1.0:
+            logger.info(
+                "[%s] Omitting sub-1.0 temperature (%s) for Gemini 3+/4+ model %r; "
+                "using provider default 1.0 to avoid reasoning loops.",
+                node_label,
+                temperature,
+                model,
+            )
+        else:
+            base_kwargs["temperature"] = temperature
     if api_base:
         base_kwargs["api_base"] = api_base
     if api_key:
@@ -332,6 +559,8 @@ async def execute_litellm_completion(
             if streaming:
                 collected: list[str] = []
                 latest_chunk_usage: Any = None
+                finish_reasons: list[str] = []
+                saw_reasoning = False
                 try:
                     iterator = response.__aiter__()
                     while True:
@@ -365,6 +594,13 @@ async def execute_litellm_completion(
                         if chunk_usage is not None:
                             latest_chunk_usage = chunk_usage
 
+                        chunk_reasons, chunk_reasoning = _extract_finish_reasons(chunk)
+                        for cr in chunk_reasons:
+                            if cr not in finish_reasons:
+                                finish_reasons.append(cr)
+                        if chunk_reasoning:
+                            saw_reasoning = True
+
                         delta = _extract_chunk_delta(chunk)
                         if delta:
                             collected.append(delta)
@@ -373,7 +609,15 @@ async def execute_litellm_completion(
                                 # once emitted without error, retry is strictly prohibited.
                                 on_token(delta)
                                 tokens_delivered += 1
-                    return "".join(collected)
+                    assembled = "".join(collected)
+                    _raise_if_empty_output_has_cause(
+                        text=assembled,
+                        finish_reasons=finish_reasons,
+                        saw_reasoning=saw_reasoning,
+                        node_label=node_label,
+                        model=model,
+                    )
+                    return assembled
                 finally:
                     if usage_recorder is not None:
                         usage_recorder(
@@ -400,7 +644,16 @@ async def execute_litellm_completion(
                         )
                     )
                     usage_recorded_for_attempt = True
-                return _extract_non_stream_text(response)
+                non_stream_text = _extract_non_stream_text(response)
+                finish_reasons, saw_reasoning = _extract_finish_reasons(response)
+                _raise_if_empty_output_has_cause(
+                    text=non_stream_text,
+                    finish_reasons=finish_reasons,
+                    saw_reasoning=saw_reasoning,
+                    node_label=node_label,
+                    model=model,
+                )
+                return non_stream_text
 
         except asyncio.CancelledError:
             if usage_recorder is not None and not usage_recorded_for_attempt:
@@ -426,6 +679,7 @@ async def execute_litellm_completion(
                     )
                 )
             last_exc = exc
+            err_summary = _summarize_litellm_exception(exc)
             remaining = deadline - time.monotonic()
             can_retry = attempt < retries_allowed and is_retryable_litellm_error(
                 exc,
@@ -433,6 +687,14 @@ async def execute_litellm_completion(
                 remaining_deadline=remaining,
             )
             if not can_retry:
+                logger.error(
+                    "[%s] model=%r failed on attempt %d/%d (%s)",
+                    node_label,
+                    model,
+                    attempt + 1,
+                    retries_allowed + 1,
+                    err_summary,
+                )
                 if provider == "ollama" and extract_http_status_code(exc) == 404:
                     short_name = model.removeprefix("ollama/").removeprefix("ollama_chat/")
                     raise RuntimeError(
@@ -445,7 +707,27 @@ async def execute_litellm_completion(
             delay = _compute_backoff_delay(attempt, exc)
             remaining_before_sleep = deadline - time.monotonic()
             if delay + _MIN_ATTEMPT_BUDGET_SECONDS >= remaining_before_sleep:
+                logger.error(
+                    "[%s] model=%r failed on attempt %d/%d (%s); insufficient remaining deadline "
+                    "(%.2fs) to retry after %.2fs backoff",
+                    node_label,
+                    model,
+                    attempt + 1,
+                    retries_allowed + 1,
+                    err_summary,
+                    remaining_before_sleep,
+                    delay,
+                )
                 raise
+            logger.warning(
+                "[%s] model=%r attempt %d/%d failed (%s); retrying in %.2fs",
+                node_label,
+                model,
+                attempt + 1,
+                retries_allowed + 1,
+                err_summary,
+                delay,
+            )
             await asyncio.sleep(delay)
 
     assert last_exc is not None  # pragma: no cover

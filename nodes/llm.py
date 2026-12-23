@@ -12,12 +12,12 @@ from pydantic import BaseModel, Field
 from engine.contracts import PortType
 from engine.events import RunEvent, RunEventType
 from engine.manifest import NodeCategory, NodeManifest, PortDef
-from engine.registry import RunContext, lazy_import_attr
-from nodes._litellm_helpers import execute_litellm_completion
+from engine.registry import RunContext
+from nodes._litellm_helpers import execute_litellm_completion, load_litellm_module
 
 
 def _get_litellm() -> Any:
-    return lazy_import_attr(globals(), "litellm")
+    return load_litellm_module(globals())
 
 
 def __getattr__(name: str) -> Any:

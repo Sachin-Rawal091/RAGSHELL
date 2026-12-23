@@ -52,6 +52,12 @@ class FolderLoaderConfig(BaseModel):
         le=10_000,
         description="Maximum matching files processed per folder load",
     )
+    max_total_bytes: int = Field(
+        default=209_715_200,
+        ge=1024,
+        le=2_147_483_648,
+        description="Cumulative byte budget across loaded files in a folder (default 200 MiB)",
+    )
 
 
 class FileLoaderConfig(BaseModel):
@@ -127,8 +133,12 @@ def _read_confined_documents(
             content = raw_bytes.decode("utf-8")
         except UnicodeDecodeError:
             content = raw_bytes.decode("latin-1", errors="replace")
+        finally:
+            # Release raw byte buffer before stripping/building Document copy (cuts peak RAM ~33%).
+            del raw_bytes
 
         stripped = content.strip()
+        del content
         if not stripped:
             return []
         doc = Document(
@@ -206,13 +216,22 @@ def _load_folder_sync(
 
     all_docs: list[dict[str, Any]] = []
     load_errors: list[str] = []
+    cumulative_bytes = 0
     for f in candidates:
         try:
+            file_size = f.stat().st_size
+            if cumulative_bytes + file_size > cfg.max_total_bytes:
+                emitted_warnings.append(
+                    f"Folder {cfg.folder_path!r} reached max_total_bytes="
+                    f"{cfg.max_total_bytes}; skipped remaining files starting at {f.name}."
+                )
+                break
             loaded = _read_confined_documents(
                 f,
                 authorized_roots=roots,
                 max_file_bytes=cfg.max_file_bytes,
             )
+            cumulative_bytes += file_size
             all_docs.extend(d.model_dump() for d in loaded)
         except Exception as exc:
             msg = f"{f.name}: {exc}"
