@@ -14,22 +14,29 @@ export interface CanvasHistoryState {
 }
 
 export function cloneCanvasSnapshot(snapshot: CanvasHistorySnapshot): CanvasHistorySnapshot {
-  const nodes = snapshot.nodes.map((n) => ({
-    ...n,
-    selected: false,
-    dragging: false,
-    position: { x: Number(n.position?.x ?? 0), y: Number(n.position?.y ?? 0) },
-    data: {
-      ...(n.data && typeof n.data === "object" ? (n.data as Record<string, unknown>) : {}),
-      config: structuredClone(
-        ((n.data && typeof n.data === "object"
-          ? (n.data as Record<string, unknown>).config
-          : {}) as Record<string, unknown>) ?? {}
-      ),
-      runState: undefined,
-      activeConnection: undefined,
-    },
-  }));
+  const nodes = snapshot.nodes.map((n) => {
+    const rawData =
+      n.data && typeof n.data === "object" ? (n.data as Record<string, unknown>) : {};
+    // Strip heavy manifest JSON schemas and transient UI callbacks/states from undo snapshots.
+    const {
+      manifest: _manifest,
+      onDelete: _onDelete,
+      indexStatus: _indexStatus,
+      runState: _runState,
+      activeConnection: _activeConnection,
+      ...leanData
+    } = rawData;
+    return {
+      ...n,
+      selected: false,
+      dragging: false,
+      position: { x: Number(n.position?.x ?? 0), y: Number(n.position?.y ?? 0) },
+      data: {
+        ...leanData,
+        config: structuredClone((rawData.config as Record<string, unknown>) ?? {}),
+      },
+    };
+  });
   const edges = snapshot.edges.map((e) => ({
     ...e,
     selected: false,

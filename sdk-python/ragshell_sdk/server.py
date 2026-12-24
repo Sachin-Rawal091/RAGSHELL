@@ -26,6 +26,8 @@ from typing import Any, Callable
 from ragshell_sdk.decorator import NodeContext, NodeSpec, build_manifest
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB cap against OOM from oversized requests
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 30.0
 
 
 def _extract_host(raw_host: str | None) -> str:
@@ -68,7 +70,26 @@ class _AsyncLoopThread:
         asyncio.set_event_loop(loop)
         self._loop = loop
         self._ready.set()
-        loop.run_forever()
+        try:
+            loop.run_forever()
+        finally:
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            loop.close()
+
+    def stop(self) -> None:
+        with self._lock:
+            loop = self._loop
+            thread = self._thread
+            self._loop = None
+            self._thread = None
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(loop.stop)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
 
 
 def _invoke_callable_with_events(
@@ -186,6 +207,22 @@ class _LoopbackThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[BaseHTTPRequestHandler],
+        *,
+        loop_holder: _AsyncLoopThread,
+    ) -> None:
+        self._loop_holder = loop_holder
+        super().__init__(server_address, RequestHandlerClass)
+
+    def server_close(self) -> None:
+        try:
+            self._loop_holder.stop()
+        finally:
+            super().server_close()
+
 
 def create_worker_server(
     target: Callable[..., Any],
@@ -193,6 +230,9 @@ def create_worker_server(
     host: str = "127.0.0.1",
     port: int = 0,
     auth_token: str | None = None,
+    allow_insecure_no_auth: bool = False,
+    max_body_bytes: int = MAX_REQUEST_BODY_BYTES,
+    request_timeout: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
 ) -> ThreadingHTTPServer:
     """Create a configured :class:`ThreadingHTTPServer` serving *target*."""
     spec: NodeSpec | None = getattr(target, "__ragshell_node__", None)
@@ -202,12 +242,19 @@ def create_worker_server(
     expected_token = (
         auth_token if auth_token is not None else os.environ.get("RAGSHELL_WORKER_TOKEN", "")
     )
+    if not expected_token and not allow_insecure_no_auth:
+        raise ValueError(
+            "Worker server requires a non-empty auth token "
+            "(set RAGSHELL_WORKER_TOKEN or pass auth_token=..., "
+            "or explicitly set allow_insecure_no_auth=True for isolated local tests)."
+        )
     active_cancels: dict[str, dict[str, threading.Event]] = {}
     cancel_lock = threading.Lock()
     loop_holder = _AsyncLoopThread()
 
     class _WorkerHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = request_timeout
 
         def _send_json(self, code: int, payload: Any) -> None:
             body = json.dumps(payload).encode("utf-8")
@@ -267,6 +314,12 @@ def create_worker_server(
                     raise ValueError("negative")
             except ValueError:
                 self._send_json(400, {"detail": "Invalid Content-Length header"})
+                return
+            if length > max_body_bytes:
+                self._send_json(
+                    413,
+                    {"detail": f"Request body exceeds limit of {max_body_bytes} bytes"},
+                )
                 return
             raw_body = self.rfile.read(length) if length > 0 else b"{}"
             try:
@@ -368,7 +421,7 @@ def create_worker_server(
             # Never pollute stdout with HTTP access logs; keep stderr minimal.
             pass
 
-    return _LoopbackThreadingHTTPServer((host, port), _WorkerHandler)
+    return _LoopbackThreadingHTTPServer((host, port), _WorkerHandler, loop_holder=loop_holder)
 
 
 def serve_node(

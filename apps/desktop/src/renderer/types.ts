@@ -210,6 +210,7 @@ export type NodeRunStatus = "idle" | "running" | "success" | "cached" | "error" 
 export interface NodeExecutionState {
   status: NodeRunStatus;
   durationMs?: number;
+  originalDurationMs?: number | null;
   error?: string;
 }
 
@@ -408,11 +409,160 @@ export interface ComparisonProtocol {
   warmup_trials: number;
   concurrency: "sequential";
   snapshot_policy: SnapshotPolicy;
+  equivalence_margin?: number | null;
+  include_security_suite?: boolean;
+}
+
+export interface RelevanceJudgment {
+  asset_id?: string | null;
+  chunk_id?: string | null;
+  source_spans?: number[][] | null;
+  page?: number | null;
+  start_ms?: number | null;
+  end_ms?: number | null;
+  grade?: number;
+  coord_semantics?: "0based_end_exclusive";
 }
 
 export interface ComparisonTestCaseInput {
   query: string;
   expected_answer?: string | null;
+  relevant_items?: RelevanceJudgment[];
+  eval_k?: number | null;
+}
+
+export interface MetricResult {
+  metric_id: string;
+  version: string;
+  level: "chunk" | "evidence" | "context" | "system";
+  fairness_level:
+    | "span_verified"
+    | "time_verified"
+    | "page_verified"
+    | "asset_only"
+    | "chunk_id_only"
+    | "not_required"
+    | "unavailable";
+  value: number | string | boolean | Record<string, unknown> | null;
+  unit: string;
+  status: "ok" | "partial" | "unavailable" | "not_applicable" | "error";
+  inputs_available: string[];
+  missing_reason?: string | null;
+  evidence?: Record<string, unknown>;
+  warnings?: string[];
+}
+
+export interface ScorecardRow {
+  metric_id: string;
+  unit: string;
+  level: string;
+  fairness_level: string;
+  status: string;
+  mean_a: number | null;
+  mean_b: number | null;
+  delta_b_minus_a: number | null;
+  missing_reason?: string | null;
+  warnings?: string[];
+}
+
+export interface TopologyDiff {
+  has_topology_changes: boolean;
+  added_nodes: Array<{ node_id: string; node_type?: string; role?: string; depth: number }>;
+  removed_nodes: Array<{ node_id: string; node_type?: string; role?: string; depth: number }>;
+  added_edges: Array<{ source: string; source_port: string; target: string; target_port: string }>;
+  removed_edges: Array<{ source: string; source_port: string; target: string; target_port: string }>;
+  order_changes: Array<{ canonical_id: string; node_a_id: string; node_b_id: string; depth_a: number; depth_b: number }>;
+  fan_out_changes: Array<{ node: string; out_a: number; out_b: number }>;
+  fan_in_changes: Array<{ node: string; in_a: number; in_b: number }>;
+  routing_changes: Array<{
+    node: string;
+    node_type: string;
+    routes_a: Array<{ port: string; target: string }>;
+    routes_b: Array<{ port: string; target: string }>;
+  }>;
+  added_loops: string[][];
+  removed_loops: string[][];
+  parallel_stage_changes: {
+    max_parallel_width_a: number;
+    max_parallel_width_b: number;
+    stages_a: Record<string, string[]>;
+    stages_b: Record<string, string[]>;
+  };
+  summary: string[];
+}
+
+export interface BootstrapCIItem {
+  metric_id: string;
+  status: "ok" | "unavailable";
+  n: number;
+  mean_delta: number | null;
+  median_delta: number | null;
+  ci_low: number | null;
+  ci_high: number | null;
+  confidence: number;
+  crosses_zero: boolean | null;
+  equivalence_margin: number | null;
+  equivalent: boolean | null;
+  missing_reason?: string | null;
+  warnings: string[];
+}
+
+export interface DistributionSummary {
+  status: "ok" | "unavailable";
+  n: number;
+  min?: number;
+  whisker_low?: number;
+  q1?: number;
+  median?: number;
+  q3?: number;
+  whisker_high?: number;
+  max?: number;
+  iqr?: number;
+  outliers: number[];
+  kde: Array<[number, number]>;
+}
+
+export interface LatencyPercentiles {
+  status: "ok" | "unavailable";
+  n: number;
+  p50: number | null;
+  p90: number | null;
+  p95: number | null;
+  p99: number | null;
+  max: number | null;
+  p99_reason?: string | null;
+  p95_warning?: string | null;
+  min_p99_samples?: number;
+}
+
+export interface TrialOrderPoint {
+  seq: number;
+  side: string;
+  case_index: number;
+  trial_index: number;
+  wall_ms: number | null;
+  cache_hits: number;
+  warmup_excluded: boolean;
+  status: string;
+}
+
+export interface ComparisonStats {
+  stats_version: string;
+  confidence_intervals: BootstrapCIItem[];
+  distributions: {
+    answer_composite?: { a: DistributionSummary; b: DistributionSummary };
+    wall_ms?: { a: DistributionSummary; b: DistributionSummary };
+  };
+  latency_percentiles: { a: LatencyPercentiles; b: LatencyPercentiles };
+  trial_order_series: TrialOrderPoint[];
+  outcomes: {
+    a: { succeeded: number; partial: number; failed: number; cancelled: number; interrupted: number };
+    b: { succeeded: number; partial: number; failed: number; cancelled: number; interrupted: number };
+  };
+  failing_nodes: {
+    a: Array<{ node_id: string; count: number }>;
+    b: Array<{ node_id: string; count: number }>;
+  };
 }
 
 export interface JudgeConfigSpec {
@@ -510,7 +660,7 @@ export interface ComparisonPreviewResponse {
   corpus_snapshot_state: string;
   snapshot_reasons: string[];
   snapshot_manifest_hash: string;
-  alignment: WorkflowAlignmentPayload;
+  alignment: WorkflowAlignmentPayload & { topology_diff?: TopologyDiff };
   judge_requirement: JudgeRequirementInfo;
 }
 
@@ -603,6 +753,11 @@ export interface ComparisonCaseRecord {
   } | null;
   operational_a?: SideOperationalMetrics | null;
   operational_b?: SideOperationalMetrics | null;
+  relevance_judgments?: RelevanceJudgment[] | null;
+  evaluator_results?: {
+    a?: Record<string, MetricResult[]>;
+    b?: Record<string, MetricResult[]>;
+  } | null;
   error?: string | null;
   trials?: ComparisonTrialRecord[];
 }
@@ -680,10 +835,13 @@ export interface ComparisonVerdictSummary {
     total_cache_hits_a: number;
     total_cache_hits_b: number;
   };
+  scorecard?: Record<string, ScorecardRow[]>;
+  stats?: ComparisonStats;
 }
 
 export interface ComparisonDetail {
   id: string;
+  dataset_name?: string | null;
   workflow_a_ref: string;
   workflow_b_ref: string;
   name_a: string;
@@ -715,7 +873,7 @@ export interface ComparisonDetail {
   corpus_snapshot_state: string;
   snapshot_policy: string;
   has_side_effects: boolean;
-  alignment: WorkflowAlignmentPayload;
+  alignment: WorkflowAlignmentPayload & { topology_diff?: TopologyDiff };
   summary?: ComparisonVerdictSummary | null;
   error?: string | null;
   created_at: string;

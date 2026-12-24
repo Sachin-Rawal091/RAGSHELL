@@ -728,6 +728,8 @@ def align_workflows(
         "ambiguous_count": sum(1 for r in aligned if r["ambiguous"]),
     }
 
+    topology_diff = compute_topology_diff(graph_a, graph_b, aligned, meta_a, meta_b)
+
     return {
         "alignment_version": ALIGNMENT_VERSION,
         "order_a": order_a,
@@ -735,4 +737,294 @@ def align_workflows(
         "components": aligned,
         "swap_plans": swap_plans,
         "summary": summary,
+        "topology_diff": topology_diff,
+    }
+
+
+def _find_cycle_groups(graph: GraphDefinition) -> list[list[str]]:
+    """Return sorted cyclic node groups (SCC size > 1 or self-loop) in O(V + E)."""
+    adj: dict[str, list[str]] = {n.id: [] for n in graph.nodes}
+    for e in graph.edges:
+        if e.source_node in adj and e.target_node in adj:
+            adj[e.source_node].append(e.target_node)
+
+    index_counter = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    stack: list[str] = []
+    cycles: list[list[str]] = []
+
+    def _tarjan(v: str) -> None:
+        nonlocal index_counter
+        indices[v] = index_counter
+        lowlink[v] = index_counter
+        index_counter += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in adj.get(v, ()):
+            if w not in indices:
+                _tarjan(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], indices[w])
+        if lowlink[v] == indices[v]:
+            comp: list[str] = []
+            while True:
+                w = stack.pop()
+                on_stack.discard(w)
+                comp.append(w)
+                if w == v:
+                    break
+            if len(comp) > 1 or (len(comp) == 1 and comp[0] in adj.get(comp[0], ())):
+                cycles.append(sorted(comp))
+
+    for nid in sorted(adj):
+        if nid not in indices:
+            _tarjan(nid)
+    return sorted(cycles)
+
+
+def compute_topology_diff(
+    graph_a: GraphDefinition,
+    graph_b: GraphDefinition,
+    aligned_rows: list[dict[str, Any]],
+    meta_a: dict[str, dict[str, Any]],
+    meta_b: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Pure O(V + E) aligned structural topology diff (never blended into quality scores).
+
+    Compares canonical aligned node keys so renamed nodes never produce fake edge churn,
+    and uses logical topological depths rather than canvas (x, y) coordinates.
+    """
+    nodes_a = {n.id: n for n in graph_a.nodes}
+    nodes_b = {n.id: n for n in graph_b.nodes}
+
+    canon_a: dict[str, str] = {}
+    canon_b: dict[str, str] = {}
+    label_by_canon: dict[str, str] = {}
+    added_nodes: list[dict[str, Any]] = []
+    removed_nodes: list[dict[str, Any]] = []
+    order_changes: list[dict[str, Any]] = []
+    routing_changes: list[dict[str, Any]] = []
+
+    for idx, row in enumerate(aligned_rows):
+        na_id = row.get("node_a_id")
+        nb_id = row.get("node_b_id")
+        if na_id and nb_id:
+            ckey = f"pair:{na_id}"
+            canon_a[na_id] = ckey
+            canon_b[nb_id] = ckey
+            label_by_canon[ckey] = f"{na_id}" if na_id == nb_id else f"{na_id}↔{nb_id}"
+            da = int((meta_a.get(na_id) or {}).get("depth", 0))
+            db = int((meta_b.get(nb_id) or {}).get("depth", 0))
+            if da != db:
+                order_changes.append(
+                    {
+                        "canonical_id": ckey,
+                        "node_a_id": na_id,
+                        "node_b_id": nb_id,
+                        "depth_a": da,
+                        "depth_b": db,
+                    }
+                )
+        elif na_id:
+            ckey = f"a_only:{na_id}"
+            canon_a[na_id] = ckey
+            label_by_canon[ckey] = str(na_id)
+            removed_nodes.append(
+                {
+                    "node_id": na_id,
+                    "node_type": row.get("node_a_type"),
+                    "role": row.get("role"),
+                    "depth": int((meta_a.get(na_id) or {}).get("depth", 0)),
+                }
+            )
+        elif nb_id:
+            ckey = f"b_only:{nb_id}"
+            canon_b[nb_id] = ckey
+            label_by_canon[ckey] = str(nb_id)
+            added_nodes.append(
+                {
+                    "node_id": nb_id,
+                    "node_type": row.get("node_b_type"),
+                    "role": row.get("role"),
+                    "depth": int((meta_b.get(nb_id) or {}).get("depth", 0)),
+                }
+            )
+        else:
+            label_by_canon[f"unknown:{idx}"] = f"row_{idx}"
+
+    def _project_edges(
+        graph: GraphDefinition, canon_map: dict[str, str]
+    ) -> tuple[set[tuple[str, str, str, str]], dict[str, int], dict[str, int]]:
+        projected: set[tuple[str, str, str, str]] = set()
+        in_deg: dict[str, int] = {}
+        out_deg: dict[str, int] = {}
+        for e in graph.edges:
+            if e.source_node not in canon_map or e.target_node not in canon_map:
+                continue
+            cs = canon_map[e.source_node]
+            ct = canon_map[e.target_node]
+            projected.add((cs, e.source_port, ct, e.target_port))
+            out_deg[cs] = out_deg.get(cs, 0) + 1
+            in_deg[ct] = in_deg.get(ct, 0) + 1
+        return projected, in_deg, out_deg
+
+    edges_a, in_a, out_a = _project_edges(graph_a, canon_a)
+    edges_b, in_b, out_b = _project_edges(graph_b, canon_b)
+
+    def _fmt_edge(edge_t: tuple[str, str, str, str]) -> dict[str, str]:
+        cs, sp, ct, tp = edge_t
+        return {
+            "source": label_by_canon.get(cs, cs),
+            "source_port": sp,
+            "target": label_by_canon.get(ct, ct),
+            "target_port": tp,
+            "canonical_source": cs,
+            "canonical_target": ct,
+        }
+
+    added_edges = [_fmt_edge(e) for e in sorted(edges_b - edges_a)]
+    removed_edges = [_fmt_edge(e) for e in sorted(edges_a - edges_b)]
+
+    # Branch fan-out / fan-in changes on matched nodes
+    fan_out_changes: list[dict[str, Any]] = []
+    fan_in_changes: list[dict[str, Any]] = []
+    for row in aligned_rows:
+        na_id = row.get("node_a_id")
+        nb_id = row.get("node_b_id")
+        if not (na_id and nb_id):
+            continue
+        ckey = canon_a[na_id]
+        oa, ob = out_a.get(ckey, 0), out_b.get(ckey, 0)
+        ia, ib = in_a.get(ckey, 0), in_b.get(ckey, 0)
+        if oa != ob:
+            fan_out_changes.append({"node": label_by_canon[ckey], "out_a": oa, "out_b": ob})
+        if ia != ib:
+            fan_in_changes.append({"node": label_by_canon[ckey], "in_a": ia, "in_b": ib})
+
+        # Conditional routing diffs for router_node / loop_node
+        nt = str(row.get("node_a_type") or row.get("node_b_type") or "")
+        if nt in ("router_node", "loop_node"):
+            ra = sorted(
+                (sp, label_by_canon.get(ct, ct)) for (cs, sp, ct, _tp) in edges_a if cs == ckey
+            )
+            rb = sorted(
+                (sp, label_by_canon.get(ct, ct)) for (cs, sp, ct, _tp) in edges_b if cs == ckey
+            )
+            if ra != rb or any(
+                d.get("key") in ("routes", "condition", "max_iterations", "threshold")
+                for d in (row.get("config_diffs") or [])
+            ):
+                routing_changes.append(
+                    {
+                        "node": label_by_canon[ckey],
+                        "node_type": nt,
+                        "routes_a": [{"port": p, "target": t} for p, t in ra],
+                        "routes_b": [{"port": p, "target": t} for p, t in rb],
+                    }
+                )
+
+    # Loop / SCC cycle changes
+    cycles_a = [
+        [canon_a[nid] for nid in grp if nid in canon_a] for grp in _find_cycle_groups(graph_a)
+    ]
+    cycles_b = [
+        [canon_b[nid] for nid in grp if nid in canon_b] for grp in _find_cycle_groups(graph_b)
+    ]
+    cyc_set_a = {tuple(sorted(g)) for g in cycles_a if g}
+    cyc_set_b = {tuple(sorted(g)) for g in cycles_b if g}
+    added_loops = [
+        [label_by_canon.get(k, k) for k in grp] for grp in sorted(cyc_set_b - cyc_set_a)
+    ]
+    removed_loops = [
+        [label_by_canon.get(k, k) for k in grp] for grp in sorted(cyc_set_a - cyc_set_b)
+    ]
+
+    # Parallel stage width (nodes sharing same topological depth)
+    def _parallel_stages(
+        meta: dict[str, dict[str, Any]], nodes: dict[str, GraphNode]
+    ) -> dict[int, list[str]]:
+        by_depth: dict[int, list[str]] = {}
+        for nid, info in meta.items():
+            if info.get("display_order") == "scc_layout":
+                continue
+            d = int(info.get("depth", 0))
+            by_depth.setdefault(d, []).append(f"{nid} ({nodes[nid].type})")
+        return {d: sorted(v) for d, v in sorted(by_depth.items()) if len(v) > 1}
+
+    par_a = _parallel_stages(meta_a, nodes_a)
+    par_b = _parallel_stages(meta_b, nodes_b)
+    parallel_stage_changes = {
+        "max_parallel_width_a": max((len(v) for v in par_a.values()), default=1),
+        "max_parallel_width_b": max((len(v) for v in par_b.values()), default=1),
+        "stages_a": par_a,
+        "stages_b": par_b,
+    }
+
+    summary_lines: list[str] = []
+    if added_nodes:
+        summary_lines.append(
+            f"Added {len(added_nodes)} node(s): {', '.join(n['node_id'] for n in added_nodes[:4])}"
+        )
+    if removed_nodes:
+        removed_ids = ", ".join(n["node_id"] for n in removed_nodes[:4])
+        summary_lines.append(f"Removed {len(removed_nodes)} node(s): {removed_ids}")
+    if added_edges or removed_edges:
+        summary_lines.append(
+            f"Edge wiring changed: +{len(added_edges)} / -{len(removed_edges)} aligned edge(s)"
+        )
+    if order_changes:
+        summary_lines.append(
+            f"Stage execution depth shifted for {len(order_changes)} matched node(s)"
+        )
+    if routing_changes:
+        summary_lines.append(
+            f"Conditional routing/loop rules changed on {len(routing_changes)} node(s)"
+        )
+    if added_loops:
+        summary_lines.append(f"Added {len(added_loops)} feedback loop cycle(s)")
+    if removed_loops:
+        summary_lines.append(f"Removed {len(removed_loops)} feedback loop cycle(s)")
+    if (
+        parallel_stage_changes["max_parallel_width_a"]
+        != parallel_stage_changes["max_parallel_width_b"]
+    ):
+        summary_lines.append(
+            f"Parallel branch width changed: {parallel_stage_changes['max_parallel_width_a']} → "
+            f"{parallel_stage_changes['max_parallel_width_b']}"
+        )
+    if not summary_lines:
+        summary_lines.append(
+            "Identical graph topology (nodes, edges, depth, loops, and branching)."
+        )
+
+    return {
+        "has_topology_changes": bool(
+            added_nodes
+            or removed_nodes
+            or added_edges
+            or removed_edges
+            or order_changes
+            or fan_out_changes
+            or fan_in_changes
+            or routing_changes
+            or added_loops
+            or removed_loops
+            or parallel_stage_changes["max_parallel_width_a"]
+            != parallel_stage_changes["max_parallel_width_b"]
+        ),
+        "added_nodes": added_nodes,
+        "removed_nodes": removed_nodes,
+        "added_edges": added_edges,
+        "removed_edges": removed_edges,
+        "order_changes": order_changes,
+        "fan_out_changes": fan_out_changes,
+        "fan_in_changes": fan_in_changes,
+        "routing_changes": routing_changes,
+        "added_loops": added_loops,
+        "removed_loops": removed_loops,
+        "parallel_stage_changes": parallel_stage_changes,
+        "summary": summary_lines,
     }

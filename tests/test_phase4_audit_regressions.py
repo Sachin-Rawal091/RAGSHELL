@@ -578,7 +578,7 @@ class TestBypassAndControlFlowRegressions:
         qt_node = next(n for n in agentic_graph.nodes if n.id == "qt")
         ctx = RunContext(run_id="r", node_id="qt", emit=lambda _e: None)
         qt_out = asyncio.run(qt_fn({"query": "how does cache work"}, qt_node.config, ctx))
-        assert qt_out["query"].strip() != "how does cache work"
+        assert qt_out["query"].strip() == "how does cache work"
 
         # Validation rejects direct loop -> loop self-loop & partial done->loop escape
         bad_loop = GraphDefinition(

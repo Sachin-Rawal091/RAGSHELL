@@ -3,6 +3,7 @@ import {
   Check,
   Database,
   GitCompare,
+  Home,
   KeyRound,
   LayoutTemplate,
   MessageSquare,
@@ -11,6 +12,7 @@ import {
   Redo2,
   RefreshCw,
   Save,
+  Square,
   Undo2,
   Workflow,
 } from "lucide-react";
@@ -18,7 +20,6 @@ import {
   DEFAULT_WORKFLOW_NAMES,
   normalizeWorkflowName,
 } from "../utils/workflowUtils";
-import { Button } from "./ui/primitives";
 
 interface TopBarProps {
   workflowName: string;
@@ -28,6 +29,7 @@ interface TopBarProps {
   graphMode: "query" | "ingestion";
   viewMode?: "builder" | "run";
   onGraphModeChange: (mode: "query" | "ingestion") => void;
+  onOpenHome?: () => void;
   onOpenWorkflows: () => void;
   onOpenCompare?: () => void;
   onUndo?: () => void;
@@ -38,6 +40,7 @@ interface TopBarProps {
   onSave: () => void;
   onOpenChat?: () => void;
   onRun: () => void;
+  onCancelRun?: () => void;
   onOpenProviders: () => void;
   readyProviderCount?: number;
   isRunning: boolean;
@@ -54,6 +57,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
   graphMode,
   viewMode = "builder",
   onGraphModeChange,
+  onOpenHome,
   onOpenWorkflows,
   onOpenCompare,
   onUndo,
@@ -64,6 +68,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
   onSave,
   onOpenChat,
   onRun,
+  onCancelRun,
   onOpenProviders,
   readyProviderCount,
   isRunning,
@@ -81,7 +86,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
   };
 
   const handleTitleBlur = () => {
-    const cleaned = normalizeWorkflowName(workflowName, titleBeforeFocus || savedWorkflowName || fallbackName);
+    const cleaned = normalizeWorkflowName(
+      workflowName,
+      titleBeforeFocus || savedWorkflowName || fallbackName
+    );
     if (cleaned !== workflowName) {
       onWorkflowNameChange(cleaned);
     }
@@ -111,24 +119,26 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
   };
 
   return (
-    <header style={{
-      height: "56px",
-      backgroundColor: "var(--rs-card)",
-      borderBottom: "1px solid var(--rs-border)",
-      display: "flex",
-      alignItems: "center",
-      justifyContent: "space-between",
-      gap: "12px",
-      padding: "0 16px",
-      userSelect: "none",
-    }}>
-      {/* Left: Editable Workflow Title Pill and Graph Mode Toggle */}
-      <div style={{ display: "flex", alignItems: "center", gap: "12px", minWidth: 0 }}>
+    <header className="rs-topbar">
+      {/* Left: Home, Editable Workflow Title Pill and Graph Mode Toggle */}
+      <div className="rs-topbar-group rs-topbar-left">
+        {onOpenHome && (
+          <button
+            type="button"
+            className="rs-topbar-icon-btn"
+            onClick={onOpenHome}
+            aria-label="Back to Home"
+            title="Home — Saved workflows & templates"
+          >
+            <Home size={15} aria-hidden="true" />
+          </button>
+        )}
+
         <div
-          className="rs-workflow-pill"
+          className="rs-topbar-pill"
           title="Click to rename workflow (Enter to save, Esc to cancel)"
         >
-          <Workflow size={16} color="var(--rs-accent)" aria-hidden="true" style={{ flexShrink: 0 }} />
+          <Workflow size={14} className="rs-topbar-accent-icon" aria-hidden="true" />
           <input
             ref={titleInputRef}
             type="text"
@@ -140,237 +150,172 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
             onBlur={handleTitleBlur}
             onKeyDown={handleTitleKeyDown}
             onChange={(e) => onWorkflowNameChange(e.target.value)}
-            className="rs-workflow-pill-input"
+            className="rs-topbar-pill-input"
           />
-          <Button
-            variant="ghost"
-            size="icon"
+          <button
+            type="button"
+            className="rs-topbar-pill-edit"
             aria-label="Edit workflow name"
             title="Rename workflow"
             onClick={() => {
               titleInputRef.current?.focus();
               titleInputRef.current?.select();
             }}
-            style={{ width: "24px", height: "24px" }}
           >
             <Pencil size={12} aria-hidden="true" />
-          </Button>
+          </button>
         </div>
 
-        {/* Mode Toggle: Query Graph vs Ingestion Graph */}
-        <div style={{
-          display: "flex",
-          backgroundColor: "var(--rs-bg)",
-          padding: "2px",
-          borderRadius: "6px",
-          border: "1px solid var(--rs-border)",
-          flexShrink: 0,
-        }}>
+        {/* Mode Toggle: Query vs Ingest */}
+        <div className="rs-segmented" role="group" aria-label="Graph mode">
           <button
             type="button"
             aria-pressed={graphMode === "query"}
+            className={`rs-segmented-btn${graphMode === "query" ? " is-active" : ""}`}
             onClick={() => onGraphModeChange("query")}
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "6px",
-              padding: "4px 10px",
-              borderRadius: "4px",
-              fontSize: "12px",
-              fontWeight: 500,
-              border: "none",
-              cursor: "pointer",
-              backgroundColor: graphMode === "query" ? "var(--rs-primary)" : "transparent",
-              color: graphMode === "query" ? "#ffffff" : "var(--rs-fg-muted)",
-            }}
           >
-            <Workflow size={14} aria-hidden="true" />
-            Query graph
+            <Workflow size={13} aria-hidden="true" />
+            <span>Query</span>
           </button>
           <button
             type="button"
             aria-pressed={graphMode === "ingestion"}
+            className={`rs-segmented-btn${graphMode === "ingestion" ? " is-active" : ""}`}
             onClick={() => onGraphModeChange("ingestion")}
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "6px",
-              padding: "4px 10px",
-              borderRadius: "4px",
-              fontSize: "12px",
-              fontWeight: 500,
-              border: "none",
-              cursor: "pointer",
-              backgroundColor: graphMode === "ingestion" ? "var(--rs-primary)" : "transparent",
-              color: graphMode === "ingestion" ? "#ffffff" : "var(--rs-fg-muted)",
-            }}
           >
-            <Database size={14} aria-hidden="true" />
-            Ingestion graph
+            <Database size={13} aria-hidden="true" />
+            <span>Ingest</span>
           </button>
         </div>
       </div>
 
-      {/* Right: Flows, History, Providers, Save and Run Actions */}
-      <div style={{ display: "flex", alignItems: "center", gap: "8px", flexShrink: 0 }}>
+      {/* Right: History, Flows, Compare, Providers, Save, Chat, and Primary Run */}
+      <div className="rs-topbar-group rs-topbar-right">
         {onUndo && onRedo && (
-          <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-            <Button
-              variant="secondary"
-              size="icon"
+          <div className="rs-topbar-history">
+            <button
+              type="button"
+              className="rs-topbar-icon-btn"
               onClick={onUndo}
               disabled={!canUndo}
               aria-label="Undo canvas change"
               title="Undo (Ctrl+Z)"
             >
               <Undo2 size={14} aria-hidden="true" />
-            </Button>
-            <Button
-              variant="secondary"
-              size="icon"
+            </button>
+            <button
+              type="button"
+              className="rs-topbar-icon-btn"
               onClick={onRedo}
               disabled={!canRedo}
               aria-label="Redo canvas change"
               title="Redo (Ctrl+Shift+Z / Ctrl+Y)"
             >
               <Redo2 size={14} aria-hidden="true" />
-            </Button>
+            </button>
           </div>
         )}
-        <Button
-          variant="secondary"
-          size="md"
+
+        <button
+          type="button"
+          className="rs-topbar-btn"
           onClick={onOpenWorkflows}
           title="Load Templates, Open, Rename, or Delete Saved Workflows"
         >
-          <LayoutTemplate size={14} color="var(--rs-accent)" aria-hidden="true" />
-          Flows
-        </Button>
+          <LayoutTemplate size={14} aria-hidden="true" />
+          <span>Flows</span>
+        </button>
 
         {onOpenCompare && (
-          <Button
-            variant="secondary"
-            size="md"
+          <button
+            type="button"
+            className="rs-topbar-btn"
             onClick={onOpenCompare}
             title="Compare two Workflows side-by-side"
           >
-            <GitCompare size={14} color="var(--rs-accent)" aria-hidden="true" />
-            Compare
-          </Button>
+            <GitCompare size={14} aria-hidden="true" />
+            <span>Compare</span>
+          </button>
         )}
 
-        <Button
-          variant="secondary"
-          size="md"
+        <button
+          type="button"
+          className="rs-topbar-btn"
           onClick={onOpenProviders}
           title="Configure Local Ollama & Cloud Provider API Keys"
         >
-          <KeyRound size={14} color="var(--rs-accent)" aria-hidden="true" />
-          Providers
+          <KeyRound size={14} aria-hidden="true" />
+          <span>Providers</span>
           {typeof readyProviderCount === "number" && (
-            <span
-              style={{
-                fontSize: "10px",
-                padding: "1px 6px",
-                borderRadius: "999px",
-                backgroundColor: "var(--rs-card)",
-                color: "var(--rs-accent)",
-                fontWeight: 700,
-              }}
-            >
-              {readyProviderCount}
-            </span>
+            <span className="rs-topbar-count">{readyProviderCount}</span>
           )}
-        </Button>
+        </button>
 
-        <Button
-          variant="secondary"
-          size="md"
+        <button
+          type="button"
+          className={`rs-topbar-btn${justSaved ? " is-saved" : isDirty ? " is-dirty" : ""}`}
           onClick={onSave}
           disabled={isSaving}
           title={isDirty ? "Unsaved changes — click to save" : "Save workflow"}
-          style={{
-            backgroundColor: justSaved ? "#065f46" : "var(--rs-border)",
-            borderColor: justSaved
-              ? "#10b981"
-              : isDirty
-              ? "var(--rs-warning)"
-              : "var(--rs-border-strong)",
-            fontSize: "13px",
-          }}
         >
           {isSaving ? (
             <RefreshCw size={14} className="ragshell-spin" aria-hidden="true" />
           ) : justSaved ? (
-            <Check size={14} color="#34d399" aria-hidden="true" />
+            <Check size={14} aria-hidden="true" />
           ) : (
             <Save size={14} aria-hidden="true" />
           )}
-          {justSaved ? "Saved" : "Save"}
+          <span>{justSaved ? "Saved" : "Save"}</span>
           {isDirty && !justSaved && (
-            <span
-              aria-label="Unsaved changes"
-              style={{
-                width: "6px",
-                height: "6px",
-                borderRadius: "999px",
-                backgroundColor: "var(--rs-warning)",
-                display: "inline-block",
-              }}
-            />
+            <span className="rs-topbar-dirty-dot" aria-label="Unsaved changes" />
           )}
-        </Button>
+        </button>
 
         {graphMode === "query" && onOpenChat && (
-          <Button
-            variant="secondary"
-            size="md"
+          <button
+            type="button"
+            className={`rs-topbar-btn${viewMode === "run" ? " is-chat-active" : ""}`}
             onClick={onOpenChat}
             aria-pressed={viewMode === "run"}
-            title="Open Chat panel directly without running a default query"
-            style={{
-              backgroundColor: viewMode === "run" ? "#0c4a6e" : undefined,
-              borderColor: viewMode === "run" ? "var(--rs-accent)" : undefined,
-              color: viewMode === "run" ? "#e0f2fe" : undefined,
-              fontSize: "13px",
-              fontWeight: 600,
-            }}
+            title="Open Chat screen"
           >
-            <MessageSquare
-              size={14}
-              color={viewMode === "run" ? "#38bdf8" : "var(--rs-accent)"}
-              aria-hidden="true"
-            />
-            Chat
-          </Button>
+            <MessageSquare size={14} aria-hidden="true" />
+            <span>Chat</span>
+          </button>
         )}
 
-        <Button
-          variant="success"
-          size="md"
-          onClick={onRun}
-          disabled={isRunning || isCancelling}
-          title={
-            isCancelling
-              ? "Cancelling active run..."
-              : graphMode === "ingestion"
-              ? "Run ingestion pipeline"
-              : "Re-run active query or open Chat"
-          }
-          style={{
-            padding: "6px 16px",
-            fontSize: "13px",
-            fontWeight: 600,
-            cursor: isRunning || isCancelling ? "wait" : "pointer",
-          }}
-        >
-          <Play size={14} fill="#ffffff" aria-hidden="true" />
-          {isCancelling ? "Cancelling..." : isRunning ? "Running..." : "Run"}
-        </Button>
+        {isRunning && onCancelRun ? (
+          <button
+            type="button"
+            className="rs-theme-btn rs-theme-btn-danger rs-topbar-run-btn"
+            onClick={onCancelRun}
+            disabled={isCancelling}
+            title={isCancelling ? "Stopping active run..." : "Stop active run"}
+          >
+            <Square size={12} fill="currentColor" aria-hidden="true" />
+            <span>{isCancelling ? "Stopping..." : "Stop"}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="rs-theme-btn rs-theme-btn-primary rs-topbar-run-btn"
+            onClick={onRun}
+            disabled={isRunning || isCancelling}
+            title={
+              isCancelling
+                ? "Cancelling active run..."
+                : graphMode === "ingestion"
+                ? "Run ingestion pipeline on canvas"
+                : "Run workflow on canvas"
+            }
+          >
+            <Play size={14} fill="currentColor" aria-hidden="true" />
+            <span>{isCancelling ? "Cancelling..." : isRunning ? "Running..." : "Run"}</span>
+          </button>
+        )}
       </div>
     </header>
   );
 });
 
 TopBar.displayName = "TopBar";
-

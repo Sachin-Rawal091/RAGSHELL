@@ -266,13 +266,13 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
         style={{
           width: "min(760px, 95vw)",
           maxHeight: "88vh",
-          backgroundColor: "#0f172a",
-          border: "1px solid #334155",
+          backgroundColor: "var(--bg-primary)",
+          border: "1px solid var(--border-subtle)",
           borderRadius: "12px",
           display: "flex",
           flexDirection: "column",
           overflow: "hidden",
-          color: "#f8fafc",
+          color: "var(--text-primary)",
           boxShadow: "0 20px 50px rgba(0, 0, 0, 0.55)",
         }}
       >
@@ -280,15 +280,15 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
         <div
           style={{
             padding: "14px 18px",
-            borderBottom: "1px solid #334155",
+            borderBottom: "1px solid var(--border-subtle)",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            backgroundColor: "#131f33",
+            backgroundColor: "var(--bg-secondary)",
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-            <Layers size={18} color="#38bdf8" aria-hidden="true" />
+            <Layers size={18} color="var(--accent-primary)" aria-hidden="true" />
             <h2 id="wrap-repo-title" style={{ margin: 0, fontSize: "15px", fontWeight: 700 }}>
               Wrap External Python RAG Repository
             </h2>
@@ -300,7 +300,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
             style={{
               background: "none",
               border: "none",
-              color: "#94a3b8",
+              color: "var(--text-secondary)",
               cursor: "pointer",
               padding: "4px",
             }}
@@ -311,15 +311,15 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
 
         {/* Body */}
         <div style={{ padding: "16px 18px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "14px" }}>
-          <div style={{ fontSize: "12px", color: "#94a3b8", lineHeight: 1.5 }}>
+          <div style={{ fontSize: "12px", color: "var(--text-secondary)", lineHeight: 1.5 }}>
             Register any local Python RAG repository cleanly in its own virtualenv as a reusable Ragshell node under{" "}
-            <strong style={{ color: "#e2e8f0" }}>Wrappers</strong>. Persisted wrappers lazy-start on first run and never store secrets in SQLite.
+            <strong style={{ color: "var(--text-primary)" }}>Wrappers</strong>. Persisted wrappers lazy-start on first run and never store secrets in SQLite.
           </div>
 
           {/* Form Grid */}
-          <div style={{ display: "flex", flexDirection: "column", gap: "10px", padding: "12px", backgroundColor: "#131c31", borderRadius: "8px", border: "1px solid #293548" }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: "10px", padding: "12px", backgroundColor: "var(--bg-secondary)", borderRadius: "8px", border: "1px solid var(--surface-hover)" }}>
             <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-              <label htmlFor="wrap-repo-dir" style={{ fontSize: "11px", fontWeight: 600, color: "#cbd5e1" }}>
+              <label htmlFor="wrap-repo-dir" style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-secondary)" }}>
                 Repository Directory
               </label>
               <div style={{ display: "flex", gap: "6px" }}>
@@ -334,11 +334,11 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                   placeholder="D:\path\to\my-rag-repo"
                   style={{
                     flex: 1,
-                    backgroundColor: "#0f172a",
-                    border: "1px solid #334155",
+                    backgroundColor: "var(--bg-primary)",
+                    border: "1px solid var(--border-subtle)",
                     borderRadius: "6px",
                     padding: "7px 10px",
-                    color: "#f8fafc",
+                    color: "var(--text-primary)",
                     fontSize: "12px",
                   }}
                 />
@@ -350,10 +350,10 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                     alignItems: "center",
                     gap: "5px",
                     padding: "7px 10px",
-                    backgroundColor: "#1e293b",
-                    border: "1px solid #334155",
+                    backgroundColor: "var(--surface-elevated)",
+                    border: "1px solid var(--border-subtle)",
                     borderRadius: "6px",
-                    color: "#38bdf8",
+                    color: "var(--accent-primary)",
                     fontSize: "12px",
                     cursor: "pointer",
                   }}
@@ -366,7 +366,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
               <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                <label htmlFor="wrap-entrypoint" style={{ fontSize: "11px", fontWeight: 600, color: "#cbd5e1" }}>
+                <label htmlFor="wrap-entrypoint" style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-secondary)" }}>
                   Worker Entrypoint (.py)
                 </label>
                 <div style={{ display: "flex", gap: "6px" }}>
@@ -381,11 +381,11 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                     placeholder="ragshell_node.py"
                     style={{
                       flex: 1,
-                      backgroundColor: "#0f172a",
-                      border: "1px solid #334155",
+                      backgroundColor: "var(--bg-primary)",
+                      border: "1px solid var(--border-subtle)",
                       borderRadius: "6px",
                       padding: "6px 9px",
-                      color: "#f8fafc",
+                      color: "var(--text-primary)",
                       fontSize: "12px",
                     }}
                   />
@@ -398,10 +398,10 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                       alignItems: "center",
                       gap: "4px",
                       padding: "6px 9px",
-                      backgroundColor: "#1e293b",
-                      border: "1px solid #334155",
+                      backgroundColor: "var(--surface-elevated)",
+                      border: "1px solid var(--border-subtle)",
                       borderRadius: "6px",
-                      color: "#cbd5e1",
+                      color: "var(--text-secondary)",
                       fontSize: "11px",
                       cursor: "pointer",
                     }}
@@ -413,7 +413,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
               </div>
 
               <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                <label htmlFor="wrap-worker-name" style={{ fontSize: "11px", fontWeight: 600, color: "#cbd5e1" }}>
+                <label htmlFor="wrap-worker-name" style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-secondary)" }}>
                   Display Name (optional)
                 </label>
                 <input
@@ -423,11 +423,11 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                   onChange={(e) => setWorkerName(e.target.value)}
                   placeholder="My Hybrid RAG Repo"
                   style={{
-                    backgroundColor: "#0f172a",
-                    border: "1px solid #334155",
+                    backgroundColor: "var(--bg-primary)",
+                    border: "1px solid var(--border-subtle)",
                     borderRadius: "6px",
                     padding: "6px 9px",
-                    color: "#f8fafc",
+                    color: "var(--text-primary)",
                     fontSize: "12px",
                   }}
                 />
@@ -436,7 +436,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
               <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                <label htmlFor="wrap-python-exe" style={{ fontSize: "11px", fontWeight: 600, color: "#cbd5e1" }}>
+                <label htmlFor="wrap-python-exe" style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-secondary)" }}>
                   Virtualenv Python (auto-detects .venv if blank)
                 </label>
                 <div style={{ display: "flex", gap: "6px" }}>
@@ -451,11 +451,11 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                     placeholder="Auto-detect .venv / venv"
                     style={{
                       flex: 1,
-                      backgroundColor: "#0f172a",
-                      border: "1px solid #334155",
+                      backgroundColor: "var(--bg-primary)",
+                      border: "1px solid var(--border-subtle)",
                       borderRadius: "6px",
                       padding: "6px 9px",
-                      color: "#f8fafc",
+                      color: "var(--text-primary)",
                       fontSize: "12px",
                     }}
                   />
@@ -464,10 +464,10 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                     onClick={handleBrowsePython}
                     style={{
                       padding: "6px 9px",
-                      backgroundColor: "#1e293b",
-                      border: "1px solid #334155",
+                      backgroundColor: "var(--surface-elevated)",
+                      border: "1px solid var(--border-subtle)",
                       borderRadius: "6px",
-                      color: "#94a3b8",
+                      color: "var(--text-secondary)",
                       fontSize: "11px",
                       cursor: "pointer",
                     }}
@@ -478,7 +478,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
               </div>
 
               <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                <label htmlFor="wrap-secret-refs" style={{ fontSize: "11px", fontWeight: 600, color: "#cbd5e1" }}>
+                <label htmlFor="wrap-secret-refs" style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-secondary)" }}>
                   Keychain Secret Refs (comma-separated)
                 </label>
                 <input
@@ -497,17 +497,17 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                       .join(", ") || "provider:openai_cloud"
                   }
                   style={{
-                    backgroundColor: "#0f172a",
-                    border: "1px solid #334155",
+                    backgroundColor: "var(--bg-primary)",
+                    border: "1px solid var(--border-subtle)",
                     borderRadius: "6px",
                     padding: "6px 9px",
-                    color: "#f8fafc",
+                    color: "var(--text-primary)",
                     fontSize: "12px",
                   }}
                 />
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-                <label htmlFor="wrap-env-passthrough" style={{ fontSize: "11px", fontWeight: 600, color: "#cbd5e1" }}>
+                <label htmlFor="wrap-env-passthrough" style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-secondary)" }}>
                   Optional Env Passthrough (comma-separated, e.g. CUDA_*, HF_HOME, XDG_*)
                 </label>
                 <input
@@ -517,11 +517,11 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                   onChange={(e) => setEnvPassthroughRaw(e.target.value)}
                   placeholder="CUDA_VISIBLE_DEVICES, HF_HOME"
                   style={{
-                    backgroundColor: "#0f172a",
-                    border: "1px solid #334155",
+                    backgroundColor: "var(--bg-primary)",
+                    border: "1px solid var(--border-subtle)",
                     borderRadius: "6px",
                     padding: "6px 9px",
-                    color: "#f8fafc",
+                    color: "var(--text-primary)",
                     fontSize: "12px",
                   }}
                 />
@@ -533,10 +533,10 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
               style={{
                 padding: "7px 10px",
                 backgroundColor: "rgba(30, 41, 59, 0.85)",
-                border: "1px solid #334155",
+                border: "1px solid var(--border-subtle)",
                 borderRadius: "6px",
                 fontSize: "11px",
-                color: "#94a3b8",
+                color: "var(--text-secondary)",
                 lineHeight: 1.4,
               }}
             >
@@ -544,7 +544,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
             </div>
 
             <div style={{ display: "flex", alignItems: "center", gap: "16px", flexWrap: "wrap", paddingTop: "2px" }}>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "11px", color: "#cbd5e1", cursor: "pointer" }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "11px", color: "var(--text-secondary)", cursor: "pointer" }}>
                 <input
                   type="checkbox"
                   checked={allowProxyEnv}
@@ -552,7 +552,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                 />
                 Allow HTTP_PROXY / HTTPS_PROXY env
               </label>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "11px", color: "#cbd5e1", cursor: "pointer" }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "11px", color: "var(--text-secondary)", cursor: "pointer" }}>
                 <input
                   type="checkbox"
                   checked={installSdkConsent}
@@ -560,7 +560,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                 />
                 Allow installing bundled ragshell-sdk if missing in .venv
               </label>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "11px", color: "#94a3b8", cursor: "pointer" }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "11px", color: "var(--text-secondary)", cursor: "pointer" }}>
                 <input
                   type="checkbox"
                   checked={cacheable}
@@ -579,8 +579,8 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                   alignItems: "center",
                   gap: "6px",
                   padding: "7px 14px",
-                  backgroundColor: submitting || !repoPath.trim() ? "#334155" : "#2563eb",
-                  color: "#ffffff",
+                  backgroundColor: submitting || !repoPath.trim() ? "var(--surface-panel)" : "var(--accent-primary)",
+                  color: submitting || !repoPath.trim() ? "var(--text-muted)" : "var(--on-accent)",
                   border: "none",
                   borderRadius: "6px",
                   fontSize: "12px",
@@ -604,7 +604,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                 border: "1px solid rgba(245, 158, 11, 0.5)",
                 borderRadius: "8px",
                 fontSize: "12px",
-                color: "#fde68a",
+                color: "var(--status-warning)",
                 display: "flex",
                 flexDirection: "column",
                 gap: "8px",
@@ -614,7 +614,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                 <AlertTriangle size={14} aria-hidden="true" />
                 ragshell-sdk is not installed in {pendingConsent.python_executable}
               </div>
-              <div style={{ fontFamily: "monospace", fontSize: "11px", color: "#fef3c7", wordBreak: "break-all" }}>
+              <div style={{ fontFamily: "monospace", fontSize: "11px", color: "var(--status-warning)", wordBreak: "break-all" }}>
                 {pendingConsent.install_command.join(" ")}
               </div>
               <div>
@@ -624,8 +624,8 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                   onClick={() => void submitRegistration(true)}
                   style={{
                     padding: "6px 12px",
-                    backgroundColor: "#d97706",
-                    color: "#ffffff",
+                    backgroundColor: "var(--status-warning)",
+                    color: "var(--bg-preset-obsidian)",
                     border: "none",
                     borderRadius: "6px",
                     fontSize: "11px",
@@ -648,7 +648,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                 border: "1px solid rgba(239, 68, 68, 0.5)",
                 borderRadius: "8px",
                 fontSize: "12px",
-                color: "#fecaca",
+                color: "var(--status-error)",
               }}
             >
               {errorMessage}
@@ -664,7 +664,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                 border: "1px solid rgba(34, 197, 94, 0.5)",
                 borderRadius: "8px",
                 fontSize: "12px",
-                color: "#bbf7d0",
+                color: "var(--status-success)",
               }}
             >
               {statusMessage}
@@ -674,7 +674,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
           {/* Existing Registered Wrappers */}
           <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <span style={{ fontSize: "12px", fontWeight: 700, color: "#cbd5e1", textTransform: "uppercase" }}>
+              <span style={{ fontSize: "12px", fontWeight: 700, color: "var(--text-secondary)", textTransform: "uppercase" }}>
                 Registered Repo Workers ({workers.length})
               </span>
               <button
@@ -687,7 +687,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                   gap: "4px",
                   background: "none",
                   border: "none",
-                  color: "#38bdf8",
+                  color: "var(--accent-primary)",
                   fontSize: "11px",
                   cursor: "pointer",
                 }}
@@ -698,7 +698,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
             </div>
 
             {workers.length === 0 ? (
-              <div style={{ fontSize: "12px", color: "#64748b", fontStyle: "italic" }}>
+              <div style={{ fontSize: "12px", color: "var(--text-muted)", fontStyle: "italic" }}>
                 No wrapped repositories registered yet.
               </div>
             ) : (
@@ -707,8 +707,8 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                   key={w.worker_id}
                   style={{
                     padding: "10px",
-                    backgroundColor: "#131c31",
-                    border: "1px solid #293548",
+                    backgroundColor: "var(--bg-secondary)",
+                    border: "1px solid var(--surface-hover)",
                     borderRadius: "8px",
                     display: "flex",
                     flexDirection: "column",
@@ -717,7 +717,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                 >
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                      <span style={{ fontSize: "13px", fontWeight: 700, color: "#f8fafc" }}>
+                      <span style={{ fontSize: "13px", fontWeight: 700, color: "var(--text-primary)" }}>
                         {w.worker_id}
                       </span>
                       <span
@@ -725,14 +725,14 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                           fontSize: "10px",
                           padding: "1px 6px",
                           borderRadius: "4px",
-                          backgroundColor: w.alive ? "#064e3b" : "#1e293b",
-                          color: w.alive ? "#6ee7b7" : "#94a3b8",
+                          backgroundColor: w.alive ? "color-mix(in srgb, var(--status-success) 18%, var(--bg-primary))" : "var(--surface-elevated)",
+                          color: w.alive ? "var(--status-success)" : "var(--text-secondary)",
                         }}
                       >
                         {w.alive ? `Running :${w.port}` : "Sleeping (lazy start)"}
                       </span>
                       {w.approved ? (
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: "3px", fontSize: "10px", color: "#4ade80" }}>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: "3px", fontSize: "10px", color: "var(--status-success)" }}>
                           <CheckCircle2 size={11} />
                           Approved
                         </span>
@@ -746,10 +746,10 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                             gap: "3px",
                             fontSize: "10px",
                             padding: "2px 6px",
-                            backgroundColor: "#7c2d12",
-                            border: "1px solid #f59e0b",
+                            backgroundColor: "color-mix(in srgb, var(--status-warning) 18%, var(--bg-primary))",
+                            border: "1px solid var(--status-warning)",
                             borderRadius: "4px",
-                            color: "#fde68a",
+                            color: "var(--status-warning)",
                             cursor: "pointer",
                           }}
                         >
@@ -769,10 +769,10 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                           alignItems: "center",
                           gap: "4px",
                           padding: "4px 8px",
-                          backgroundColor: "#1e293b",
-                          border: "1px solid #334155",
+                          backgroundColor: "var(--surface-elevated)",
+                          border: "1px solid var(--border-subtle)",
                           borderRadius: "5px",
-                          color: "#cbd5e1",
+                          color: "var(--text-secondary)",
                           fontSize: "11px",
                           cursor: "pointer",
                         }}
@@ -788,10 +788,10 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                           display: "inline-flex",
                           alignItems: "center",
                           padding: "4px 7px",
-                          backgroundColor: "#1e293b",
-                          border: "1px solid #334155",
+                          backgroundColor: "var(--surface-elevated)",
+                          border: "1px solid var(--border-subtle)",
                           borderRadius: "5px",
-                          color: "#f87171",
+                          color: "var(--status-error)",
                           cursor: "pointer",
                         }}
                       >
@@ -801,7 +801,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                   </div>
 
                   {w.repo_path && (
-                    <div style={{ fontSize: "10px", color: "#94a3b8", fontFamily: "monospace", wordBreak: "break-all" }}>
+                    <div style={{ fontSize: "10px", color: "var(--text-secondary)", fontFamily: "monospace", wordBreak: "break-all" }}>
                       repo: {w.repo_path}
                     </div>
                   )}
@@ -810,7 +810,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                     <div
                       style={{
                         fontSize: "10px",
-                        color: w.approved ? "#94a3b8" : "#fde68a",
+                        color: w.approved ? "var(--text-secondary)" : "var(--status-warning)",
                         fontFamily: "monospace",
                         wordBreak: "break-all",
                         padding: w.approved ? "0" : "4px 6px",
@@ -831,11 +831,11 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
                       style={{
                         margin: "4px 0 0 0",
                         padding: "8px",
-                        backgroundColor: "#020617",
-                        border: "1px solid #1e293b",
+                        backgroundColor: "var(--bg-tertiary)",
+                        border: "1px solid var(--surface-elevated)",
                         borderRadius: "5px",
                         fontSize: "10px",
-                        color: "#cbd5e1",
+                        color: "var(--text-secondary)",
                         maxHeight: "140px",
                         overflowY: "auto",
                         whiteSpace: "pre-wrap",

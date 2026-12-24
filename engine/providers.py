@@ -86,6 +86,7 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
         default_chat_model="gemini/gemini-3.5-flash-lite",
         chat_models=(
             "gemini/gemini-3.5-flash-lite",
+            "gemini/gemini-3.1-pro-preview",
             "gemini/gemini-3.5-flash",
             "gemini/gemini-3.6-flash",
             "gemini/gemini-flash-latest",
@@ -315,6 +316,16 @@ _KNOWN_EMBEDDING_DIMS = (
 )
 
 
+def release_static_model_cost_cache() -> bool:
+    """Drop the backup model_cost dict once LiteLLM's live copy is loaded (~23.5 MB RAM)."""
+    global _STATIC_MODEL_COST_CACHE
+    with _MODEL_COST_LOCK:
+        if _STATIC_MODEL_COST_CACHE is None:
+            return False
+        _STATIC_MODEL_COST_CACHE = None
+        return True
+
+
 def _get_model_cost_map() -> dict[str, Any]:
     """Return LiteLLM's model_cost dict without forcing an eager 5s `import litellm`.
 
@@ -326,6 +337,8 @@ def _get_model_cost_map() -> dict[str, Any]:
 
     litellm_mod = sys.modules.get("litellm")
     if litellm_mod is not None:
+        if _STATIC_MODEL_COST_CACHE is not None:
+            release_static_model_cost_cache()
         mc = getattr(litellm_mod, "model_cost", None)
         return mc if isinstance(mc, dict) else {}
 
@@ -355,6 +368,7 @@ def _get_model_cost_map() -> dict[str, Any]:
             pass
 
         try:
+            os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
             import litellm
 
             mc = getattr(litellm, "model_cost", None)

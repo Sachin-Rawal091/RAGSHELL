@@ -307,6 +307,7 @@ async def _execute_control_flow_graph(
     skipped_nodes: set[str] = set()
     last_trigger_seq: dict[str, int] = {n.id: 0 for n in graph.nodes}
     last_skip_seq: dict[str, int] = {n.id: 0 for n in graph.nodes}
+    last_retry_query: dict[str, str] = {}
     canonical_state: dict[str, Any] = {}
     step_seq = 0
     total_executions = 0
@@ -411,7 +412,7 @@ async def _execute_control_flow_graph(
         if not ready_nodes:
             break
 
-        async def _invoke_one(nid: str) -> tuple[str, int, dict[str, Any]]:
+        async def _invoke_one(nid: str) -> tuple[str, int, dict[str, Any], dict[str, Any]]:
             inc = in_edges_all[nid]
             trigger_seq = max((es.seq for es in inc if es.status == "active"), default=-1)
             node_inputs: dict[str, Any] = {}
@@ -431,7 +432,7 @@ async def _execute_control_flow_graph(
                         node_inputs[pname] = latest_edge.value
 
             outs = await wrapped_map[nid](node_inputs)
-            return nid, trigger_seq, outs or {}
+            return nid, trigger_seq, node_inputs, outs or {}
 
         wave_tasks = [asyncio.create_task(_invoke_one(nid)) for nid in ready_nodes]
         try:
@@ -443,7 +444,7 @@ async def _execute_control_flow_graph(
             await asyncio.gather(*wave_tasks, return_exceptions=True)
             raise
 
-        for nid, trigger_seq, outs in results:
+        for nid, trigger_seq, node_inputs, outs in results:
             executed_count[nid] += 1
             total_executions += 1
             last_trigger_seq[nid] = max(trigger_seq, last_trigger_seq[nid])
@@ -451,11 +452,36 @@ async def _execute_control_flow_graph(
             mfst = manifests[nid]
             node_type = node_by_id[nid].type
 
+            route = outs.get(CONTROL_ROUTE_KEY)
+            if node_type == "loop_node" and route == "retry":
+                clean_retry = str(outs.get("retry_query") or "").strip()
+                if nid in last_retry_query and clean_retry == last_retry_query[nid]:
+                    # Stop repeating identical retries: pull context/query from loop inputs
+                    # because loop_node's retry output omits final_context and final_query.
+                    route = "done"
+                    outs = {
+                        **outs,
+                        CONTROL_ROUTE_KEY: "done",
+                        "final_context": node_inputs.get("context") or [],
+                        "final_query": str(node_inputs.get("query") or ""),
+                    }
+                    emit(
+                        RunEvent(
+                            type=RunEventType.PROGRESS,
+                            node_id=nid,
+                            data={
+                                "reason": "unchanged_query_stop",
+                                "query": clean_retry,
+                            },
+                        )
+                    )
+                else:
+                    last_retry_query[nid] = clean_retry
+
             for p in mfst.outputs:
                 if p.name in outs:
                     canonical_state[_state_key(nid, p.name)] = outs.get(p.name)
 
-            route = outs.get(CONTROL_ROUTE_KEY)
             if node_type == "router_node" and route in ("primary", "fallback"):
                 active_prefix = f"{route}_"
                 for es in out_edges[nid]:

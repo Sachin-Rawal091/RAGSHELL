@@ -45,6 +45,18 @@ _SAFE_TRACE_METADATA_KEYS = frozenset(
         "method",
         "mode",
         "status",
+        # Non-text evidence coordinates & context-only token diagnostics (safe in redacted mode)
+        "source_spans",
+        "page",
+        "start_char",
+        "end_char",
+        "start_ms",
+        "end_ms",
+        "frame_idx",
+        "context_tokens",
+        "context_char_count",
+        "context_chunk_count",
+        "context_token_source",
     }
 )
 
@@ -225,6 +237,7 @@ CREATE TABLE IF NOT EXISTS index_record (
     embedder_model  TEXT NOT NULL,
     dimension       INTEGER NOT NULL,
     chunker_hash    TEXT NOT NULL,
+    prefix_scheme   TEXT NOT NULL DEFAULT '',
     uri             TEXT,
     status          TEXT NOT NULL DEFAULT 'fresh',
     document_count  INTEGER DEFAULT 0,
@@ -382,6 +395,7 @@ class RunStore:
                 self._conn.execute("PRAGMA synchronous=NORMAL")
                 self._conn.execute("PRAGMA busy_timeout=5000")
                 self._conn.execute("PRAGMA mmap_size=67108864")
+                self._tighten_db_permissions()
             self._conn.execute("PRAGMA temp_store=MEMORY")
             self._conn.execute("PRAGMA cache_size=-16000")
             self._conn.executescript(_SCHEMA)
@@ -563,6 +577,10 @@ class RunStore:
                 "UPDATE index_record SET uri = ?, status = 'legacy' WHERE uri IS NULL OR uri = ''",
                 (canon_default_uri,),
             )
+        if "prefix_scheme" not in idx_cols:
+            self._conn.execute(
+                "ALTER TABLE index_record ADD COLUMN prefix_scheme TEXT NOT NULL DEFAULT ''"
+            )
 
         ww_cols = {
             r["name"] for r in self._conn.execute("PRAGMA table_info(wrapped_worker)").fetchall()
@@ -575,6 +593,24 @@ class RunStore:
         if "allow_proxy_env" not in ww_cols:
             self._conn.execute(
                 "ALTER TABLE wrapped_worker ADD COLUMN allow_proxy_env INTEGER NOT NULL DEFAULT 0"
+            )
+        wc_cols = {
+            r["name"]
+            for r in self._conn.execute("PRAGMA table_info(workflow_comparison)").fetchall()
+        }
+        if "dataset_name" not in wc_cols:
+            self._conn.execute("ALTER TABLE workflow_comparison ADD COLUMN dataset_name TEXT")
+        wcc_cols = {
+            r["name"]
+            for r in self._conn.execute("PRAGMA table_info(workflow_comparison_case)").fetchall()
+        }
+        if "relevance_judgments_json" not in wcc_cols:
+            self._conn.execute(
+                "ALTER TABLE workflow_comparison_case ADD COLUMN relevance_judgments_json TEXT"
+            )
+        if "evaluator_results_json" not in wcc_cols:
+            self._conn.execute(
+                "ALTER TABLE workflow_comparison_case ADD COLUMN evaluator_results_json TEXT"
             )
         self._conn.commit()
         self._rebuild_node_run_with_cascade_if_needed()
@@ -1189,6 +1225,7 @@ class RunStore:
         chunk_count: int = 0,
         record_id: str | None = None,
         uri: str | None = None,
+        prefix_scheme: str = "",
     ) -> None:
         rec_id = record_id or collection_name
         now = datetime.now(timezone.utc).isoformat()
@@ -1197,12 +1234,14 @@ class RunStore:
                 """
                 INSERT INTO index_record (
                     id, workflow_id, collection_name, embedder_model, dimension,
-                    chunker_hash, uri, status, document_count, chunk_count, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    chunker_hash, prefix_scheme, uri, status, document_count, chunk_count,
+                    updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(collection_name) DO UPDATE SET
                     embedder_model=excluded.embedder_model,
                     dimension=excluded.dimension,
                     chunker_hash=excluded.chunker_hash,
+                    prefix_scheme=excluded.prefix_scheme,
                     uri=COALESCE(excluded.uri, index_record.uri),
                     status=excluded.status,
                     document_count=excluded.document_count,
@@ -1216,6 +1255,7 @@ class RunStore:
                     embedder_model,
                     dimension,
                     chunker_hash,
+                    prefix_scheme,
                     uri,
                     status,
                     document_count,
@@ -1385,6 +1425,12 @@ class RunStore:
         d["judge"] = self._decode_json_field(d.pop("judge_json", None), None)
         d["operational_a"] = self._decode_json_field(d.pop("operational_a_json", None), None)
         d["operational_b"] = self._decode_json_field(d.pop("operational_b_json", None), None)
+        d["relevance_judgments"] = self._decode_json_field(
+            d.pop("relevance_judgments_json", None), None
+        )
+        d["evaluator_results"] = self._decode_json_field(
+            d.pop("evaluator_results_json", None), None
+        )
         return d
 
     def _decode_trial_row(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -1441,6 +1487,7 @@ class RunStore:
         has_side_effects: bool,
         alignment: dict[str, Any],
         cases: list[dict[str, Any]],
+        dataset_name: str | None = None,
     ) -> dict[str, Any]:
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
@@ -1455,11 +1502,11 @@ class RunStore:
                     judge_prompt_version, judge_schema_version, client_request_id,
                     request_fingerprint, status, index_compatibility,
                     corpus_snapshot_consistent, corpus_snapshot_state, snapshot_policy,
-                    has_side_effects, alignment_json, created_at
+                    has_side_effects, alignment_json, dataset_name, created_at
                 )
                 VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -1494,16 +1541,19 @@ class RunStore:
                     snapshot_policy,
                     1 if has_side_effects else 0,
                     json.dumps(alignment, separators=(",", ":"), default=str),
+                    dataset_name,
                     now,
                 ),
             )
             for idx, c in enumerate(cases):
+                rel_j = c.get("relevance_judgments")
                 self._conn.execute(
                     """
                     INSERT INTO workflow_comparison_case (
-                        id, comparison_id, case_index, query, expected_answer, status
+                        id, comparison_id, case_index, query, expected_answer,
+                        relevance_judgments_json, status
                     )
-                    VALUES (?, ?, ?, ?, ?, 'pending')
+                    VALUES (?, ?, ?, ?, ?, ?, 'pending')
                     """,
                     (
                         c["id"],
@@ -1511,6 +1561,9 @@ class RunStore:
                         idx,
                         c["query"],
                         c.get("expected_answer"),
+                        json.dumps(rel_j, separators=(",", ":"), default=str)
+                        if rel_j is not None
+                        else None,
                     ),
                 )
             self._conn.commit()
@@ -1650,6 +1703,7 @@ class RunStore:
         judge: dict[str, Any] | None = None,
         operational_a: dict[str, Any] | None = None,
         operational_b: dict[str, Any] | None = None,
+        evaluator_results: dict[str, Any] | None = None,
         error: str | None = None,
     ) -> None:
         with self._lock:
@@ -1662,6 +1716,7 @@ class RunStore:
                     judge_json = ?,
                     operational_a_json = ?,
                     operational_b_json = ?,
+                    evaluator_results_json = ?,
                     error = ?
                 WHERE id = ?
                 """,
@@ -1681,6 +1736,9 @@ class RunStore:
                     else None,
                     json.dumps(operational_b, separators=(",", ":"), default=str)
                     if operational_b is not None
+                    else None,
+                    json.dumps(evaluator_results, separators=(",", ":"), default=str)
+                    if evaluator_results is not None
                     else None,
                     error,
                     case_id,
@@ -1967,6 +2025,24 @@ class RunStore:
             self._conn.execute("DELETE FROM workflow_comparison WHERE id = ?", (comparison_id,))
             self._conn.commit()
             return True, None
+
+    def _tighten_db_permissions(self) -> None:
+        """Restrict SQLite DB and sidecar files to owner-only (0o600) on POSIX hosts."""
+        if os.name == "nt" or self._is_memory:
+            return
+        for suffix in ("", "-wal", "-shm"):
+            candidate = f"{self._db_path}{suffix}"
+            if os.path.exists(candidate):
+                try:
+                    os.chmod(candidate, 0o600)
+                except OSError:
+                    pass
+
+    def __enter__(self) -> "RunStore":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     def close(self) -> None:
         with self._lock:

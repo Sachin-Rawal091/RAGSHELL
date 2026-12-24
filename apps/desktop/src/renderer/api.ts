@@ -1,3 +1,4 @@
+import { fetchWithTimeout } from "./utils/httpUtils";
 import {
   ComparisonDetail,
   ComparisonListItem,
@@ -131,17 +132,21 @@ export async function getEngineConfig(): Promise<{ apiUrl: string; token: string
   throw new Error("Ragshell engine IPC bridge is unavailable outside the Electron desktop shell.");
 }
 
-async function request(endpoint: string, options: RequestInit = {}): Promise<any> {
+async function request(
+  endpoint: string,
+  options: RequestInit & { timeoutMs?: number } = {}
+): Promise<any> {
   const { apiUrl, token } = await getEngineConfig();
   const headers = {
     "Content-Type": "application/json",
     Authorization: `Bearer ${token}`,
     ...(options.headers || {}),
   };
-  const response = await fetch(`${apiUrl}${endpoint}`, {
-    ...options,
-    headers,
-  });
+  const response = await fetchWithTimeout(
+    `${apiUrl}${endpoint}`,
+    { ...options, headers },
+    endpoint
+  );
   if (!response.ok) {
     const errorText = await response.text();
     let parsed: Record<string, unknown> | undefined;
@@ -153,7 +158,29 @@ async function request(endpoint: string, options: RequestInit = {}): Promise<any
     } catch {
       parsed = undefined;
     }
-    throw new ApiError(response.status, `API Error ${response.status}: ${errorText}`, parsed);
+    let detailText = errorText;
+    if (parsed) {
+      if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+        detailText = parsed.detail.trim();
+      } else if (Array.isArray(parsed.detail)) {
+        const msgs = parsed.detail
+          .map((item) => {
+            if (item && typeof item === "object" && "msg" in item) {
+              const loc = Array.isArray((item as { loc?: unknown }).loc)
+                ? (item as { loc: unknown[] }).loc.join(".")
+                : "";
+              const msg = String((item as { msg: unknown }).msg ?? "");
+              return loc ? `${loc}: ${msg}` : msg;
+            }
+            return typeof item === "string" ? item : JSON.stringify(item);
+          })
+          .filter(Boolean);
+        if (msgs.length > 0) {
+          detailText = msgs.join("; ");
+        }
+      }
+    }
+    throw new ApiError(response.status, `API Error ${response.status}: ${detailText}`, parsed);
   }
   return response.json();
 }
@@ -235,6 +262,30 @@ export async function fetchTemplate(id: string): Promise<WorkflowTemplateDetail>
 
 export async function fetchIndices(): Promise<any[]> {
   return request("/indices");
+}
+
+export interface IndexedChunkPreview {
+  chunk_id: string;
+  asset_id: string;
+  file_name: string;
+  source: string;
+  page: number | null;
+  source_spans: number[][] | null;
+  text_preview: string;
+}
+
+export async function fetchIndexChunks(
+  collectionName: string,
+  options: { q?: string; limit?: number; offset?: number } = {}
+): Promise<{ items: IndexedChunkPreview[]; total: number; truncated: boolean }> {
+  const params = new URLSearchParams();
+  if (options.q?.trim()) params.set("q", options.q.trim());
+  if (typeof options.limit === "number") params.set("limit", String(options.limit));
+  if (typeof options.offset === "number") params.set("offset", String(options.offset));
+  const qs = params.toString();
+  return request(
+    `/indices/${encodeURIComponent(collectionName)}/chunks${qs ? `?${qs}` : ""}`
+  );
 }
 
 export async function deleteIndex(collectionName: string): Promise<any> {

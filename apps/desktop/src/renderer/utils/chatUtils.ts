@@ -127,15 +127,16 @@ export function shouldSubmitChatComposerKey(evt: {
 }
 
 export interface TopBarRunDecision {
-  viewMode: "run";
+  viewMode: "builder" | "run";
   shouldExecute: boolean;
   queryText: string;
 }
 
 /**
- * Decide what clicking TopBar Run should do without falling back to a hardcoded dummy prompt.
- * Ingestion workflows execute immediately; query workflows open Chat ready for input unless
- * an explicit prior query is already present to re-run.
+ * Decide what clicking TopBar Run should do without falling back to a hardcoded dummy prompt
+ * and without redirecting away from the Builder canvas to Chat.
+ * Both ingestion and query workflows execute directly on the canvas (reusing any explicit
+ * draft or prior query text when present, or passing an empty string otherwise).
  */
 export function resolveTopBarRunAction(params: {
   graphMode: "query" | "ingestion";
@@ -145,7 +146,7 @@ export function resolveTopBarRunAction(params: {
 }): TopBarRunDecision {
   if (params.graphMode === "ingestion") {
     return {
-      viewMode: "run",
+      viewMode: "builder",
       shouldExecute: true,
       queryText: "",
     };
@@ -155,17 +156,10 @@ export function resolveTopBarRunAction(params: {
     params.runSnapshotQuery?.trim() ||
     params.latestTurnQuery?.trim() ||
     "";
-  if (existingQuery) {
-    return {
-      viewMode: "run",
-      shouldExecute: true,
-      queryText: existingQuery,
-    };
-  }
   return {
-    viewMode: "run",
-    shouldExecute: false,
-    queryText: "",
+    viewMode: "builder",
+    shouldExecute: true,
+    queryText: existingQuery,
   };
 }
 

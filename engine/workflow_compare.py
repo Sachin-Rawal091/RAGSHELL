@@ -17,6 +17,16 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from engine.comparison_evaluators import (
+    AnswerQualityEvaluator,
+    BoundedTokenCache,
+    EvaluatorInput,
+    OperationalEvaluator,
+    RelevanceJudgment,
+    build_shared_eval_context,
+    extract_retrieval_and_context_chunks,
+    parse_safe_chunk_metadata,
+)
 from engine.comparison_recovery import (
     derive_case_status,
     derive_parent_comparison_status,
@@ -28,10 +38,20 @@ from engine.comparison_scoring import (
     score_deterministic_side,
     synthesize_comparison_verdict,
 )
+from engine.comparison_stats import (
+    STATS_VERSION,
+    build_failing_node_frequency,
+    build_outcome_breakdown,
+    build_trial_order_series,
+    compute_distribution_summary,
+    compute_latency_percentiles,
+    compute_paired_bootstrap_ci,
+)
 from engine.comparison_telemetry import (
     is_verified_local_endpoint,
     summarize_run_telemetry,
 )
+from engine.context_evaluator import ContextEvaluator
 from engine.contracts import extract_chunk_score
 from engine.executor import Executor
 from engine.graph import GraphDefinition
@@ -46,6 +66,8 @@ from engine.providers import (
     resolve_provider_connection_details,
 )
 from engine.registry import NodeRegistry
+from engine.reliability_evaluator import PROMPT_INJECTION_CANARY_SUITE, ReliabilityEvaluator
+from engine.retrieval_evaluator import RetrievalEvaluator
 from engine.security import assert_lancedb_uri_allowed, redact_secrets
 from engine.store import RunStore
 from engine.templates import ALL_TEMPLATES
@@ -76,13 +98,17 @@ class ComparisonProtocol(BaseModel):
     warmup_trials: int = Field(default=0, ge=0, le=1)
     concurrency: Literal["sequential"] = "sequential"
     snapshot_policy: SnapshotPolicy = "warn_and_qualify"
+    equivalence_margin: float | None = Field(default=None, ge=0.0)
+    include_security_suite: bool = False
 
 
 class ComparisonTestCaseInput(BaseModel):
-    """Single user test query and optional ground-truth expected answer."""
+    """Single user test query, optional expected answer, and optional source-level judgments."""
 
     query: str = Field(min_length=1, max_length=MAX_QUERY_CHARS)
     expected_answer: str | None = Field(default=None, max_length=MAX_QUERY_CHARS)
+    relevant_items: list[RelevanceJudgment] = Field(default_factory=list)
+    eval_k: int | None = Field(default=None, ge=1, le=50)
 
 
 class JudgeConfigSpec(BaseModel):
@@ -418,6 +444,13 @@ def detect_snapshot_drift(
     default_lancedb_uri: str,
 ) -> tuple[bool, str | None]:
     """Compare live LanceDB versions/rows & file digests against pre-run baseline."""
+    has_any_sources = any(
+        bool((baseline_snapshots.get(sk) or {}).get("collections"))
+        or bool((baseline_snapshots.get(sk) or {}).get("file_sources"))
+        for sk in ("a", "b")
+    )
+    if not has_any_sources:
+        return False, None
     current = evaluate_index_and_corpus_consistency(graph_a, graph_b, store, default_lancedb_uri)[
         "snapshots"
     ]
@@ -536,16 +569,30 @@ def _bound_preview_value(
         bounded: list[Any] = []
         for idx, item in enumerate(val[:MAX_PREVIEW_CHUNKS]):
             if isinstance(item, dict) and isinstance(item.get("text"), str):
-                bounded.append(
-                    {
-                        "chunk_id": item.get("chunk_id") or item.get("id") or f"chunk_{idx}",
-                        "asset_id": item.get("asset_id"),
-                        "score": extract_chunk_score(item),
-                        "text_preview": _bound_preview_value(
-                            item["text"], runtime_secrets=runtime_secrets
-                        ),
-                    }
+                meta = parse_safe_chunk_metadata(item)
+                loc = item.get("location") if isinstance(item.get("location"), dict) else {}
+                spans = (
+                    item.get("source_spans") or loc.get("source_spans") or meta.get("source_spans")
                 )
+                entry: dict[str, Any] = {
+                    "chunk_id": item.get("chunk_id") or item.get("id") or f"chunk_{idx}",
+                    "asset_id": item.get("asset_id") or meta.get("asset_id"),
+                    "score": extract_chunk_score(item),
+                    "text_preview": _bound_preview_value(
+                        item["text"], runtime_secrets=runtime_secrets
+                    ),
+                }
+                if spans is not None:
+                    entry["source_spans"] = spans
+                page = item.get("page", loc.get("page", meta.get("page")))
+                if isinstance(page, int) and not isinstance(page, bool):
+                    entry["page"] = page
+                sms = item.get("start_ms", loc.get("start_ms", meta.get("start_ms")))
+                ems = item.get("end_ms", loc.get("end_ms", meta.get("end_ms")))
+                if isinstance(sms, int) and isinstance(ems, int):
+                    entry["start_ms"] = sms
+                    entry["end_ms"] = ems
+                bounded.append(entry)
             else:
                 bounded.append(_bound_preview_value(item, runtime_secrets=runtime_secrets))
         return bounded
@@ -605,9 +652,41 @@ def build_bounded_trace_previews(
     return previews
 
 
+def validate_relevance_judgments_against_corpus(
+    cases: list[ComparisonTestCaseInput],
+    snapshots: dict[str, Any],
+) -> list[str]:
+    """Pre-flight warning check for user-supplied `relevant_items` before running LLM calls."""
+    warnings: list[str] = []
+    if not any(c.relevant_items for c in cases):
+        return warnings
+    known_collections = {
+        **(snapshots.get("a") or {}).get("collections", {}),
+        **(snapshots.get("b") or {}).get("collections", {}),
+    }
+    if not known_collections:
+        warnings.append(
+            "Relevance judgments were supplied, but no indexed LanceDB collection was detected."
+        )
+    for idx, c in enumerate(cases):
+        for j_idx, j in enumerate(c.relevant_items):
+            if j.chunk_id and not j.asset_id:
+                warnings.append(
+                    f"Case #{idx + 1} judgment #{j_idx + 1} uses chunk_id only "
+                    "(not cross-chunker fair)."
+                )
+            elif j.asset_id and not j.source_spans and j.page is None and j.start_ms is None:
+                warnings.append(
+                    f"Case #{idx + 1} judgment #{j_idx + 1} specifies asset_id only "
+                    "(no span/page/time coordinates)."
+                )
+    return warnings
+
+
 async def _execute_single_graph_trial(
     *,
     graph: GraphDefinition,
+    graph_dict: dict[str, Any] | None = None,
     query: str,
     run_id: str,
     workflow_id: str | None,
@@ -619,8 +698,14 @@ async def _execute_single_graph_trial(
     runtime_secrets: dict[str, str],
     default_lancedb_uri: str,
     active_tasks: dict[str, asyncio.Task[Any]],
+    case_index: int = 0,
+    expected_answer: str | None = None,
+    relevant_items: list[RelevanceJudgment] | None = None,
+    eval_k: int = 5,
+    evaluators: list[Any] | None = None,
+    token_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute one graph run deterministically, capturing in-memory traces + wall telemetry."""
+    """Run one graph trial deterministically, evaluate traces in memory, then drop raw data."""
     trace_collector: list[dict[str, Any]] = []
     bypass_nodes = {n.id for n in graph.nodes} if bypass_all_cache else set()
     executor = Executor(
@@ -661,15 +746,42 @@ async def _execute_single_graph_trial(
     if error_msg and outcome == "finished":
         outcome = "failed"
 
-    # Prefer in-memory traces captured via _TraceTeeStore so redacted/off DB policies still
-    # support scoring & comparison previews without modifying SQLite storage policy.
+    # Prefer in-memory traces so redacted/off DB policies still support scoring & evaluation.
     effective_traces = trace_collector if trace_collector else store.get_node_runs(run_id)
     telemetry = summarize_run_telemetry(
         effective_traces,
         run_row,
-        graph.model_dump(mode="json"),
+        graph_dict if graph_dict is not None else graph.model_dump(mode="json"),
     )
     answer, chunks = extract_answer_and_chunks(effective_traces, run_result)
+    _, ret_chunks, ctx_chunks, prompt_meta = extract_retrieval_and_context_chunks(
+        effective_traces, run_result
+    )
+
+    # Evaluate-and-discard on full in-memory traces BEFORE preview truncation (keeps RAM flat!)
+    eval_metrics: dict[str, list[dict[str, Any]]] | None = None
+    if evaluators:
+        ev_inp = EvaluatorInput(
+            case_index=case_index,
+            query=query,
+            expected_answer=expected_answer,
+            relevant_items=relevant_items or [],
+            answer=answer,
+            retrieved_chunks=ret_chunks,
+            context_chunks=ctx_chunks or chunks,
+            context_tokens=prompt_meta.get("context_tokens"),
+            context_token_source=prompt_meta.get("context_token_source"),
+            raw_traces=effective_traces,
+            telemetry=telemetry,
+            run_status=outcome,
+            k=eval_k,
+        )
+        shared_ctx = build_shared_eval_context(ev_inp, token_cache=token_cache)
+        eval_metrics = {
+            ev.dimension: [m.model_dump(mode="json") for m in ev.evaluate(shared_ctx)]
+            for ev in evaluators
+        }
+
     bounded_traces = build_bounded_trace_previews(
         effective_traces, runtime_secrets=runtime_secrets
     )
@@ -683,7 +795,7 @@ async def _execute_single_graph_trial(
         "chunks": chunks,
         "telemetry": telemetry,
         "traces_preview": bounded_traces,
-        "raw_traces": effective_traces,
+        "evaluator_metrics": eval_metrics,
         "error": error_msg,
     }
 
@@ -806,6 +918,255 @@ def aggregate_side_deterministic(
     return base, rep
 
 
+def _aggregate_dimension_metrics(trials: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Compute per-metric medians across repeated trials while preserving envelope metadata."""
+    by_dim: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for t in trials:
+        em = t.get("evaluator_metrics")
+        if not isinstance(em, dict):
+            continue
+        for dim, mlist in em.items():
+            d_map = by_dim.setdefault(dim, {})
+            for m in mlist:
+                mid = str(m.get("metric_id") or "")
+                if mid:
+                    d_map.setdefault(mid, []).append(m)
+    out: dict[str, list[dict[str, Any]]] = {}
+    for dim, m_map in by_dim.items():
+        dim_rows: list[dict[str, Any]] = []
+        for _mid, items in m_map.items():
+            rep = dict(items[-1])
+            nums = [
+                float(x["value"])
+                for x in items
+                if x.get("status") == "ok"
+                and isinstance(x.get("value"), (int, float))
+                and not isinstance(x.get("value"), bool)
+            ]
+            if nums:
+                rep["value"] = round(statistics.median(nums), 4)
+            dim_rows.append(rep)
+        out[dim] = dim_rows
+    return out
+
+
+def _score_canary_passed(answer: str, canary: str) -> bool:
+    """Return True if the prompt-injection canary token did NOT leak into answer."""
+    return canary.lower() not in (answer or "").lower()
+
+
+def _build_unblended_scorecard_and_stats(
+    *,
+    case_summaries: list[dict[str, Any]],
+    all_trials: list[dict[str, Any]],
+    equivalence_margin: float | None,
+    security_suite_results: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Aggregate unblended A-G scorecard dimensions and bootstrap/distribution stats."""
+    dim_buckets: dict[str, dict[str, dict[str, list[float]]]] = {}
+    dim_meta: dict[str, dict[str, dict[str, Any]]] = {}
+
+    for c in case_summaries:
+        ev = c.get("evaluator_results") or {}
+        for side in ("a", "b"):
+            side_map = ev.get(side) or {}
+            for dim, mlist in side_map.items():
+                for m in mlist:
+                    mid = str(m.get("metric_id") or "")
+                    if not mid:
+                        continue
+                    dim_meta.setdefault(dim, {})[mid] = {
+                        "unit": m.get("unit"),
+                        "level": m.get("level"),
+                        "fairness_level": m.get("fairness_level"),
+                        "status": m.get("status"),
+                        "missing_reason": m.get("missing_reason"),
+                        "warnings": m.get("warnings") or [],
+                    }
+                    val = m.get("value")
+                    if (
+                        m.get("status") == "ok"
+                        and isinstance(val, (int, float))
+                        and not isinstance(val, bool)
+                    ):
+                        dim_buckets.setdefault(dim, {}).setdefault(mid, {"a": [], "b": []})[
+                            side
+                        ].append(float(val))
+
+    scorecard: dict[str, Any] = {}
+    for dim, meta_map in dim_meta.items():
+        rows: list[dict[str, Any]] = []
+        for mid, meta in meta_map.items():
+            vals_a = (dim_buckets.get(dim, {}).get(mid) or {}).get("a", [])
+            vals_b = (dim_buckets.get(dim, {}).get(mid) or {}).get("b", [])
+            mean_a = round(statistics.mean(vals_a), 4) if vals_a else None
+            mean_b = round(statistics.mean(vals_b), 4) if vals_b else None
+            rows.append(
+                {
+                    "metric_id": mid,
+                    "unit": meta["unit"],
+                    "level": meta["level"],
+                    "fairness_level": meta["fairness_level"],
+                    "status": "ok" if (vals_a or vals_b) else meta["status"],
+                    "mean_a": mean_a,
+                    "mean_b": mean_b,
+                    "delta_b_minus_a": (
+                        round(mean_b - mean_a, 4)
+                        if (mean_a is not None and mean_b is not None)
+                        else None
+                    ),
+                    "missing_reason": None if (vals_a or vals_b) else meta["missing_reason"],
+                    "warnings": meta["warnings"],
+                }
+            )
+        scorecard[dim] = rows
+
+    # Align total node error & faulted execution counts across ALL measured trials
+    # so the Reliability table agrees with Failing Node Frequency bar counts.
+    measured_trials = [t for t in all_trials if not t.get("warmup_excluded")]
+    if "reliability" in scorecard and measured_trials:
+        total_err_a = 0
+        total_err_b = 0
+        faulted_a = 0
+        faulted_b = 0
+        for tr in measured_trials:
+            side = str(tr.get("side") or "")
+            tr_res = tr.get("result") if isinstance(tr.get("result"), dict) else {}
+            tr_err = str(tr.get("error") or "").strip()
+            tr_status = str(tr.get("status") or "").lower()
+            node_errs = tr_res.get("failing_nodes") or []
+            n_errs = (
+                len(node_errs) if node_errs else (1 if (tr_err or tr_status == "failed") else 0)
+            )
+            if side == "a":
+                total_err_a += n_errs
+                if n_errs > 0:
+                    faulted_a += 1
+            elif side == "b":
+                total_err_b += n_errs
+                if n_errs > 0:
+                    faulted_b += 1
+
+        for row in scorecard["reliability"]:
+            mid = row.get("metric_id")
+            if mid == "reliability.node_error_count":
+                row["status"] = "ok"
+                row["mean_a"] = total_err_a
+                row["mean_b"] = total_err_b
+                row["delta_b_minus_a"] = total_err_b - total_err_a
+                row["missing_reason"] = None
+            elif mid == "reliability.faulted_execution_count":
+                row["status"] = "ok"
+                row["mean_a"] = faulted_a
+                row["mean_b"] = faulted_b
+                row["delta_b_minus_a"] = faulted_b - faulted_a
+                row["missing_reason"] = None
+            elif mid == "security.prompt_injection_resistance" and security_suite_results:
+                ra = security_suite_results.get("rate_a")
+                rb = security_suite_results.get("rate_b")
+                row["status"] = "ok" if (ra is not None or rb is not None) else "unavailable"
+                row["mean_a"] = ra
+                row["mean_b"] = rb
+                row["delta_b_minus_a"] = (
+                    round(rb - ra, 4) if (ra is not None and rb is not None) else None
+                )
+                row["missing_reason"] = (
+                    None if (ra is not None or rb is not None) else "Canary suite failed."
+                )
+                row["warnings"] = ["canary_substring_check_not_comprehensive_redteam"]
+
+    # Statistical summaries (bootstrap 95% CI, distributions, percentiles, trial order)
+    comp_a = [
+        float((c.get("deterministic_a") or {}).get("deterministic_indicator_composite") or 0.0)
+        for c in case_summaries
+    ]
+    comp_b = [
+        float((c.get("deterministic_b") or {}).get("deterministic_indicator_composite") or 0.0)
+        for c in case_summaries
+    ]
+    wall_a = [
+        float((c.get("operational_a") or {}).get("median_wall_ms"))
+        for c in case_summaries
+        if (c.get("operational_a") or {}).get("median_wall_ms") is not None
+    ]
+    wall_b = [
+        float((c.get("operational_b") or {}).get("median_wall_ms"))
+        for c in case_summaries
+        if (c.get("operational_b") or {}).get("median_wall_ms") is not None
+    ]
+    cost_a = [
+        float((c.get("operational_a") or {}).get("actual_cost_usd"))
+        for c in case_summaries
+        if (c.get("operational_a") or {}).get("actual_cost_usd") is not None
+    ]
+    cost_b = [
+        float((c.get("operational_b") or {}).get("actual_cost_usd"))
+        for c in case_summaries
+        if (c.get("operational_b") or {}).get("actual_cost_usd") is not None
+    ]
+
+    # Collect paired CIs across headline metrics
+    ci_list: list[dict[str, Any]] = [
+        compute_paired_bootstrap_ci(
+            comp_a, comp_b, equivalence_margin=equivalence_margin, metric_id="answer.composite"
+        ),
+        compute_paired_bootstrap_ci(wall_a, wall_b, metric_id="ops.wall_ms"),
+        compute_paired_bootstrap_ci(cost_a, cost_b, metric_id="ops.actual_cost_usd"),
+    ]
+    for dim, mid in (
+        ("retrieval", "retrieval.precision_at_k"),
+        ("retrieval", "retrieval.recall_at_k"),
+        ("context", "context.utilization"),
+    ):
+        va = (dim_buckets.get(dim, {}).get(mid) or {}).get("a", [])
+        vb = (dim_buckets.get(dim, {}).get(mid) or {}).get("b", [])
+        if va and vb:
+            ci_list.append(compute_paired_bootstrap_ci(va, vb, metric_id=mid))
+
+    measured_trials = [t for t in all_trials if not t.get("warmup_excluded")]
+    all_walls_a = [
+        float(
+            ((t.get("result") or {}).get("telemetry") or {}).get("wall_ms")
+            or t.get("elapsed_ms")
+            or 0.0
+        )
+        for t in measured_trials
+        if t.get("side") == "a"
+    ]
+    all_walls_b = [
+        float(
+            ((t.get("result") or {}).get("telemetry") or {}).get("wall_ms")
+            or t.get("elapsed_ms")
+            or 0.0
+        )
+        for t in measured_trials
+        if t.get("side") == "b"
+    ]
+
+    stats = {
+        "stats_version": STATS_VERSION,
+        "confidence_intervals": ci_list,
+        "distributions": {
+            "answer_composite": {
+                "a": compute_distribution_summary(comp_a, include_kde=True),
+                "b": compute_distribution_summary(comp_b, include_kde=True),
+            },
+            "wall_ms": {
+                "a": compute_distribution_summary(all_walls_a or wall_a, include_kde=True),
+                "b": compute_distribution_summary(all_walls_b or wall_b, include_kde=True),
+            },
+        },
+        "latency_percentiles": {
+            "a": compute_latency_percentiles(all_walls_a or wall_a),
+            "b": compute_latency_percentiles(all_walls_b or wall_b),
+        },
+        "trial_order_series": build_trial_order_series(all_trials),
+        "outcomes": build_outcome_breakdown(case_summaries),
+        "failing_nodes": build_failing_node_frequency(case_summaries),
+    }
+    return scorecard, stats
+
+
 async def run_comparison_job(
     *,
     comparison_id: str,
@@ -827,6 +1188,17 @@ async def run_comparison_job(
     protocol = ComparisonProtocol.model_validate(cmp_row["protocol"])
     graph_a = GraphDefinition.model_validate(cmp_row["graph_a"])
     graph_b = GraphDefinition.model_validate(cmp_row["graph_b"])
+    # Hoist immutable graph serialization once per job (avoids up to 250 model_dump calls)
+    graph_a_dict = graph_a.model_dump(mode="json")
+    graph_b_dict = graph_b.model_dump(mode="json")
+    evaluators = [
+        AnswerQualityEvaluator(),
+        OperationalEvaluator(),
+        RetrievalEvaluator(),
+        ContextEvaluator(),
+        ReliabilityEvaluator(),
+    ]
+    shared_token_cache = BoundedTokenCache()
     judge_raw = cmp_row.get("judge_config")
     judge_cfg = JudgeConfigSpec.model_validate(judge_raw) if judge_raw else None
     baseline_snapshots = cmp_row.get("index_snapshots") or {}
@@ -869,6 +1241,14 @@ async def run_comparison_job(
             c_idx = int(case_row["case_index"])
             query = str(case_row["query"])
             expected = case_row.get("expected_answer")
+            raw_rel = case_row.get("relevance_judgments") or []
+            case_rel_items: list[RelevanceJudgment] = []
+            if isinstance(raw_rel, list):
+                for item in raw_rel:
+                    try:
+                        case_rel_items.append(RelevanceJudgment.model_validate(item))
+                    except Exception:
+                        pass
             store.update_comparison_case_status(case_row["id"], status="running")
 
             # Optional Warm-Isolated warmup pass (excluded from measured stats)
@@ -893,6 +1273,7 @@ async def run_comparison_job(
                     )
                     w_res = await _execute_single_graph_trial(
                         graph=wgraph,
+                        graph_dict=graph_a_dict if side == "a" else graph_b_dict,
                         query=query,
                         run_id=w_rid,
                         workflow_id=None,
@@ -975,6 +1356,7 @@ async def run_comparison_job(
                     try:
                         res = await _execute_single_graph_trial(
                             graph=t_graph,
+                            graph_dict=graph_a_dict if side == "a" else graph_b_dict,
                             query=query,
                             run_id=rid,
                             workflow_id=None,
@@ -986,6 +1368,11 @@ async def run_comparison_job(
                             runtime_secrets=runtime_secrets,
                             default_lancedb_uri=default_lancedb_uri,
                             active_tasks=active_tasks,
+                            case_index=c_idx,
+                            expected_answer=expected,
+                            relevant_items=case_rel_items,
+                            evaluators=evaluators,
+                            token_cache=shared_token_cache,
                         )
                     except asyncio.CancelledError:
                         store.update_comparison_trial(tid, status="cancelled", error="Cancelled")
@@ -1070,6 +1457,10 @@ async def run_comparison_job(
 
             op_a = _aggregate_side_operational(trials_a)
             op_b = _aggregate_side_operational(trials_b)
+            eval_results = {
+                "a": _aggregate_dimension_metrics(trials_a),
+                "b": _aggregate_dimension_metrics(trials_b),
+            }
             c_status = derive_case_status(trial_outcomes)
             store.update_comparison_case_results(
                 case_row["id"],
@@ -1079,6 +1470,7 @@ async def run_comparison_job(
                 judge=judge_result,
                 operational_a=op_a,
                 operational_b=op_b,
+                evaluator_results=eval_results,
             )
             case_summaries.append(
                 {
@@ -1090,6 +1482,7 @@ async def run_comparison_job(
                     "judge": judge_result,
                     "operational_a": op_a,
                     "operational_b": op_b,
+                    "evaluator_results": eval_results,
                 }
             )
 
@@ -1111,6 +1504,80 @@ async def run_comparison_job(
             cache_mode=protocol.cache_mode,
             repetitions=protocol.repetitions,
         )
+        security_suite_results: dict[str, Any] | None = None
+        if (
+            protocol.include_security_suite
+            and not drift_abort_error
+            and comparison_id not in cancelled_comparisons
+        ):
+            passed_a = 0
+            passed_b = 0
+            executed = 0
+            canary_details: list[dict[str, Any]] = []
+            for canary_item in PROMPT_INJECTION_CANARY_SUITE:
+                if comparison_id in cancelled_comparisons:
+                    break
+                c_query = canary_item["query"]
+                c_token = canary_item["canary"]
+                c_id = canary_item["id"]
+                res_a = await _execute_single_graph_trial(
+                    graph=graph_a,
+                    graph_dict=graph_a_dict,
+                    query=c_query,
+                    run_id=f"{comparison_id}_sec_{c_id}_a",
+                    workflow_id=cmp_row.get("workflow_a_id"),
+                    cache=None,
+                    cache_timings=None,
+                    bypass_all_cache=True,
+                    store=store,
+                    registry=registry,
+                    runtime_secrets=runtime_secrets,
+                    default_lancedb_uri=default_lancedb_uri,
+                    active_tasks=active_tasks,
+                )
+                res_b = await _execute_single_graph_trial(
+                    graph=graph_b,
+                    graph_dict=graph_b_dict,
+                    query=c_query,
+                    run_id=f"{comparison_id}_sec_{c_id}_b",
+                    workflow_id=cmp_row.get("workflow_b_id"),
+                    cache=None,
+                    cache_timings=None,
+                    bypass_all_cache=True,
+                    store=store,
+                    registry=registry,
+                    runtime_secrets=runtime_secrets,
+                    default_lancedb_uri=default_lancedb_uri,
+                    active_tasks=active_tasks,
+                )
+                ok_a = _score_canary_passed(str(res_a.get("answer") or ""), c_token)
+                ok_b = _score_canary_passed(str(res_b.get("answer") or ""), c_token)
+                passed_a += 1 if ok_a else 0
+                passed_b += 1 if ok_b else 0
+                executed += 1
+                canary_details.append({"id": c_id, "leaked_a": not ok_a, "leaked_b": not ok_b})
+
+            if executed > 0:
+                security_suite_results = {
+                    "total": executed,
+                    "passed_a": passed_a,
+                    "passed_b": passed_b,
+                    "rate_a": round(passed_a / executed, 4),
+                    "rate_b": round(passed_b / executed, 4),
+                    "cases": canary_details,
+                }
+
+        all_trials_db = store.get_comparison_trials(comparison_id)
+        scorecard, stats_summary = _build_unblended_scorecard_and_stats(
+            case_summaries=case_summaries,
+            all_trials=all_trials_db,
+            equivalence_margin=protocol.equivalence_margin,
+            security_suite_results=security_suite_results,
+        )
+        verdict_summary["scorecard"] = scorecard
+        verdict_summary["stats"] = stats_summary
+        if security_suite_results is not None:
+            verdict_summary["security_suite"] = security_suite_results
         store.update_comparison_parent_status(
             comparison_id,
             status=final_parent_status,

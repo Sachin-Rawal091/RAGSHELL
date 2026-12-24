@@ -1,60 +1,148 @@
-# Python
+# ==============================================================================
+# Ragshell .gitignore
+# Stack: Python (uv / FastAPI / LanceDB / SQLite) + Electron / React / Vite / TS
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# Secrets, Environment & Signing Credentials (NEVER commit)
+# ------------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+provider-secrets.enc.json*
+*.enc.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.cer
+*.crt
+
+# ------------------------------------------------------------------------------
+# Python & uv
+# ------------------------------------------------------------------------------
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
 .Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
+/build/
+/develop-eggs/
+/dist/
+/downloads/
+/eggs/
 .eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
+/lib/
+/lib64/
+/parts/
+/sdist/
+/var/
+/wheels/
 *.egg-info/
 .installed.cfg
 *.egg
-
-# Virtual environments & Node modules
+pip-wheel-metadata/
 .venv/
-env/
 venv/
+env/
 ENV/
-node_modules/
-
-# Build & bundle outputs
-dist-electron/
 sdk-python/build/
 sdk-python/dist/
 
-# Testing & quality
+# ------------------------------------------------------------------------------
+# Node, Vite, TypeScript & Electron Packaging
+# ------------------------------------------------------------------------------
+node_modules/
+apps/desktop/dist/
+apps/desktop/out/
+apps/desktop/release/
+apps/desktop/.vite/
+dist-electron/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Desktop installers & packaged binaries (note: bundled sdk .whl stays tracked)
+*.AppImage
+*.dmg
+*.exe
+*.msi
+*.deb
+*.rpm
+*.snap
+*.blockmap
+
+# ------------------------------------------------------------------------------
+# Testing, Type-Checking, Coverage & Profiling
+# ------------------------------------------------------------------------------
 .pytest_cache/
 .ruff_cache/
+.hypothesis/
+.mypy_cache/
+.pytype/
+.dmypy.json
+dmypy.json
+.cache/
 .coverage
 .coverage.*
 coverage/
 htmlcov/
+*.prof
+*.lprof
 
-# Local databases, logs, environment secrets & run data
+# ------------------------------------------------------------------------------
+# Local Databases, Vector Stores, Logs & Runtime Data
+# ------------------------------------------------------------------------------
 .ragshell/
-*.log
-.env
-.env.local
-.env.*.local
+lancedb/
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+logs/
+*.log
+*.log.*
+*.dump
+*.dmp
 
-# IDE & OS
-.idea/
-.vscode/
+# ------------------------------------------------------------------------------
+# Local Tooling, Backups & Temporary Files
+# ------------------------------------------------------------------------------
+.stitch/
+*.bak
+*.tmp
+*.temp
+*.orig
+*.rej
+*~
 *.swp
 *.swo
-.DS_Store
-Thumbs.db
 
+# ------------------------------------------------------------------------------
+# IDEs & Operating Systems
+# ------------------------------------------------------------------------------
+.idea/
+.vscode/
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+desktop.ini
+Desktop.ini

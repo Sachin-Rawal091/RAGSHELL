@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ipaddress
 import math
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -329,11 +330,11 @@ def compute_critical_path_ms(
             adj[src].append(tgt)
             in_deg[tgt] += 1
 
-    queue = [nid for nid, deg in in_deg.items() if deg == 0]
+    queue = deque(nid for nid, deg in in_deg.items() if deg == 0)
     best: dict[str, float] = {nid: durations[nid] for nid in durations}
     visited = 0
     while queue:
-        cur = queue.pop(0)
+        cur = queue.popleft()
         visited += 1
         cur_w = best[cur]
         for nxt in adj.get(cur, ()):

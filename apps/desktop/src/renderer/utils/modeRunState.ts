@@ -34,6 +34,7 @@ import { extractSourcesFromNodeRuns } from "./ingestionSource";
 
 export const MAX_LIVE_EVENTS = 500;
 export const MAX_INGESTION_RUNS = 40;
+export const MAX_CHAT_TURNS = 40;
 
 export interface PendingLaunchState {
   runId: string;
@@ -79,6 +80,7 @@ export type RunStateAction =
       snapshot: RunFlowSnapshot;
       submittedQuery: string;
       replaceRunId?: string;
+      recordChatTurn?: boolean;
       nodeCount: number;
       startedAt: number;
       initialEvents?: RunEvent[];
@@ -671,14 +673,16 @@ function applySingleModeAction(
       let nextDraftQuery = state.draftQuery;
 
       if (targetMode === "query") {
-        nextChatTurns = upsertChatTurnStart(
-          state.chatTurns,
-          runId,
-          action.submittedQuery,
-          action.startedAt,
-          action.replaceRunId
-        );
-        nextDraftQuery = "";
+        if (action.recordChatTurn !== false) {
+          nextChatTurns = upsertChatTurnStart(
+            state.chatTurns,
+            runId,
+            action.submittedQuery,
+            action.startedAt,
+            action.replaceRunId
+          ).slice(-MAX_CHAT_TURNS);
+          nextDraftQuery = "";
+        }
       } else {
         const nextRec: IngestionRunRecord = {
           runId,

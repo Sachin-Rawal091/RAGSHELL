@@ -60,6 +60,7 @@ def phase3_env(tmp_path: Path):
         chunker_hash="hash_p3",
         status="fresh",
         chunk_count=2,
+        prefix_scheme="nomic_search_v1",
     )
 
     return {

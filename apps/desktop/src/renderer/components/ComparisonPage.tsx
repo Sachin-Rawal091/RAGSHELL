@@ -1,5 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, Check, Copy, History, Trash2, AlertTriangle, Sparkles } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Check,
+  Copy,
+  History,
+  Play,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
 import {
   authorizeExternalJudgeTransfer,
   cancelComparison,
@@ -19,6 +29,8 @@ import type {
   ComparisonProtocol,
   ComparisonTestCaseInput,
   JudgeConfigSpec,
+  ProviderCatalogEntry,
+  ProviderModelsResponse,
   ProviderProfileRecord,
   SwapPlanItem,
   WorkflowSummary,
@@ -27,17 +39,17 @@ import type {
 import { Button, Badge } from "./ui/primitives";
 import { WorkflowSelector } from "./comparison/WorkflowSelector";
 import { TestCaseEditor } from "./comparison/TestCaseEditor";
-import { ComparisonSummary } from "./comparison/ComparisonSummary";
-import { WorkflowDiff } from "./comparison/WorkflowDiff";
-import { CaseResults } from "./comparison/CaseResults";
-import { ComponentAttribution } from "./comparison/ComponentAttribution";
-import { DecisionSummary } from "./comparison/DecisionSummary";
+import { ComparisonDashboard } from "./comparison/ComparisonDashboard";
 
 interface ComparisonPageProps {
   initialWorkflowARef: string;
   initialWorkflowBRef: string;
   initialComparisonId: string;
   providerProfiles: ProviderProfileRecord[];
+  providerCatalog?: ProviderCatalogEntry[];
+  discoveredModelsByProfile?: Record<string, ProviderModelsResponse>;
+  loadingModelsProfileId?: string | null;
+  onLoadProfileModels?: (profileId: string, force?: boolean) => Promise<void> | void;
   onUrlParamsChange: (params: { a: string; b: string; cid: string }) => void;
   onBackToBuilder: () => void;
 }
@@ -56,6 +68,10 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
   initialWorkflowBRef,
   initialComparisonId,
   providerProfiles,
+  providerCatalog = [],
+  discoveredModelsByProfile = {},
+  loadingModelsProfileId = null,
+  onLoadProfileModels,
   onUrlParamsChange,
   onBackToBuilder,
 }) => {
@@ -95,6 +111,20 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
   const [historyItems, setHistoryItems] = useState<ComparisonListItem[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [setupExpanded, setSetupExpanded] = useState(true);
+  const hasAutoCollapsedRef = useRef(false);
+
+  useEffect(() => {
+    if (
+      comparison &&
+      !hasAutoCollapsedRef.current &&
+      comparison.status !== "queued" &&
+      comparison.status !== "running"
+    ) {
+      setSetupExpanded(false);
+      hasAutoCollapsedRef.current = true;
+    }
+  }, [comparison]);
 
   const pollTimerRef = useRef<number | null>(null);
 
@@ -285,10 +315,26 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
   const handleRunComparison = async () => {
     const validCases = cases
       .filter((c) => c.query.trim().length > 0)
-      .map((c) => ({
-        query: c.query.trim(),
-        expected_answer: c.expected_answer?.trim() || null,
-      }));
+      .map((c) => {
+        const cleanEvidence = (c.relevant_items ?? [])
+          .map((item) => ({
+            asset_id: item.asset_id?.trim() || null,
+            chunk_id: item.chunk_id?.trim() || null,
+            page: item.page && item.page >= 1 ? Math.floor(item.page) : null,
+            source_spans:
+              item.source_spans && item.source_spans.length > 0 ? item.source_spans : null,
+            start_ms: item.start_ms ?? null,
+            end_ms: item.end_ms ?? null,
+            grade: typeof item.grade === "number" ? item.grade : 3,
+            coord_semantics: "0based_end_exclusive" as const,
+          }))
+          .filter((item) => Boolean(item.asset_id || item.chunk_id));
+        return {
+          query: c.query.trim(),
+          expected_answer: c.expected_answer?.trim() || null,
+          ...(cleanEvidence.length > 0 ? { relevant_items: cleanEvidence } : {}),
+        };
+      });
     if (validCases.length === 0 || !workflowARef || !workflowBRef) return;
 
     setIsLaunching(true);
@@ -465,7 +511,7 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
 
       {/* Scrollable Workspace */}
       <main style={{ flex: 1, overflowY: "auto", padding: "16px 20px" }}>
-        <div style={{ maxWidth: "1280px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "16px" }}>
+        <div style={{ maxWidth: "1360px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "14px" }}>
           {historyOpen && (
             <section aria-label="Comparison History" className="rs-cmp-card">
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
@@ -539,37 +585,98 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
             </div>
           )}
 
-          {/* 1. Workflow Selectors & Test Inputs */}
-          <WorkflowSelector
-            workflowARef={workflowARef}
-            workflowBRef={workflowBRef}
-            savedWorkflows={savedWorkflows}
-            templates={templates}
-            protocol={protocol}
-            judgeConfig={judgeConfig}
-            providerProfiles={providerProfiles}
-            preview={preview}
-            previewLoading={previewLoading}
-            previewError={previewError}
-            disabled={Boolean(isRunning)}
-            onChangeWorkflowA={handleWorkflowAChange}
-            onChangeWorkflowB={handleWorkflowBChange}
-            onSwapSides={handleSwapSides}
-            onChangeProtocol={setProtocol}
-            onChangeJudgeConfig={setJudgeConfig}
-            onAuthorizeJudge={handleAuthorizeJudge}
-            authorizingJudge={authorizingJudge}
-          />
+          {/* 1. Workflow Selectors & Test Inputs (collapses cleanly after results load) */}
+          {comparison && !setupExpanded ? (
+            <div className="rs-cmp-setup-bar" aria-label="Comparison setup summary">
+              <div className="rs-cmp-setup-bar-copy">
+                <span style={{ color: "var(--text-secondary)" }}>Comparing:</span>
+                <span className="rs-cmp-side-badge rs-cmp-side-badge-a">A</span>
+                <strong>{comparison.name_a}</strong>
+                <span style={{ color: "var(--text-secondary)" }}>vs</span>
+                <span className="rs-cmp-side-badge rs-cmp-side-badge-b">B</span>
+                <strong>{comparison.name_b}</strong>
+                <span className="rs-cmp-setup-sep" aria-hidden="true">&middot;</span>
+                <span className="rs-cmp-setup-meta">
+                  {comparison.cases.length} case{comparison.cases.length === 1 ? "" : "s"} &middot;{" "}
+                  {comparison.protocol.repetitions} run{comparison.protocol.repetitions === 1 ? "" : "s"} each &middot;{" "}
+                  {comparison.protocol.cache_mode} cache
+                </span>
+              </div>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm"
+                  onClick={() => setSetupExpanded(true)}
+                >
+                  <SlidersHorizontal size={12} aria-hidden="true" />
+                  <span>Edit Setup</span>
+                </button>
+                <button
+                  type="button"
+                  className="rs-theme-btn rs-theme-btn-primary rs-theme-btn-sm"
+                  disabled={!workflowARef || !workflowBRef || Boolean(previewError) || Boolean(isRunning)}
+                  onClick={() => {
+                    hasAutoCollapsedRef.current = false;
+                    void handleRunComparison();
+                  }}
+                >
+                  <Play size={12} fill="currentColor" aria-hidden="true" />
+                  <span>{isRunning ? "Running..." : "Run Again"}</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <WorkflowSelector
+                workflowARef={workflowARef}
+                workflowBRef={workflowBRef}
+                savedWorkflows={savedWorkflows}
+                templates={templates}
+                protocol={protocol}
+                judgeConfig={judgeConfig}
+                providerProfiles={providerProfiles}
+                providerCatalog={providerCatalog}
+                discoveredModelsByProfile={discoveredModelsByProfile}
+                loadingModelsProfileId={loadingModelsProfileId}
+                onLoadProfileModels={onLoadProfileModels}
+                preview={preview}
+                previewLoading={previewLoading}
+                previewError={previewError}
+                disabled={Boolean(isRunning)}
+                onChangeWorkflowA={handleWorkflowAChange}
+                onChangeWorkflowB={handleWorkflowBChange}
+                onSwapSides={handleSwapSides}
+                onChangeProtocol={setProtocol}
+                onChangeJudgeConfig={setJudgeConfig}
+                onAuthorizeJudge={handleAuthorizeJudge}
+                authorizingJudge={authorizingJudge}
+              />
 
-          <TestCaseEditor
-            cases={cases}
-            onChangeCases={setCases}
-            onRun={handleRunComparison}
-            onCancel={handleCancel}
-            canRun={Boolean(workflowARef && workflowBRef && !previewError)}
-            isRunning={Boolean(isRunning)}
-            isCancelling={isCancelling}
-          />
+              <TestCaseEditor
+                cases={cases}
+                onChangeCases={setCases}
+                onRun={() => {
+                  hasAutoCollapsedRef.current = false;
+                  void handleRunComparison();
+                }}
+                onCancel={handleCancel}
+                canRun={Boolean(workflowARef && workflowBRef && !previewError)}
+                isRunning={Boolean(isRunning)}
+                isCancelling={isCancelling}
+              />
+              {comparison && (
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <button
+                    type="button"
+                    className="rs-theme-btn rs-theme-btn-ghost rs-theme-btn-sm"
+                    onClick={() => setSetupExpanded(false)}
+                  >
+                    Hide Setup
+                  </button>
+                </div>
+              )}
+            </>
+          )}
 
           {/* Empty state starter pair suggestion */}
           {!workflowARef || !workflowBRef ? (
@@ -591,39 +698,19 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
             </div>
           ) : null}
 
-          {/* 2. Summary (when comparison exists) */}
-          {comparison && <ComparisonSummary comparison={comparison} />}
-
-          {/* 3. Side-by-Side Component Diff (live from preview or persisted comparison) */}
-          {activeAlignment && (
-            <WorkflowDiff
-              alignment={activeAlignment}
+          {/* 5-Tab Evaluation, Statistical, Topology & Test Cases Dashboard */}
+          {(comparison || activeAlignment) && (
+            <ComparisonDashboard
+              comparison={comparison}
+              activeAlignment={activeAlignment}
               nameA={comparison?.name_a ?? preview?.name_a ?? "Workflow A"}
               nameB={comparison?.name_b ?? preview?.name_b ?? "Workflow B"}
-            />
-          )}
-
-          {/* 4. Case & Intermediate Outputs */}
-          {comparison && comparison.cases.length > 0 && (
-            <CaseResults
-              comparison={comparison}
               selectedCaseIndex={selectedCaseIndex}
               onSelectCaseIndex={setSelectedCaseIndex}
+              runningSwapPlanId={runningSwapPlanId}
+              swapError={swapError}
+              onRunSwap={handleRunSwap}
             />
-          )}
-
-          {/* 5. Counterfactual Swap Attribution & Decision Summary */}
-          {comparison && (
-            <>
-              <ComponentAttribution
-                comparison={comparison}
-                selectedCaseIndex={selectedCaseIndex}
-                runningSwapPlanId={runningSwapPlanId}
-                swapError={swapError}
-                onRunSwap={handleRunSwap}
-              />
-              <DecisionSummary comparison={comparison} />
-            </>
           )}
         </div>
       </main>

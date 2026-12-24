@@ -131,9 +131,9 @@ export const ComponentAttribution: React.FC<ComponentAttributionProps> = ({
                               style={{
                                 color:
                                   dScore != null && dScore > 0
-                                    ? "#6ee7b7"
+                                    ? "var(--status-success)"
                                     : dScore != null && dScore < 0
-                                    ? "#fca5a5"
+                                    ? "var(--status-error)"
                                     : "var(--rs-fg)",
                               }}
                             >
@@ -144,7 +144,7 @@ export const ComponentAttribution: React.FC<ComponentAttributionProps> = ({
                           </span>
                         )}
                         {latestSwap && latestSwap.status !== "finished" && (
-                          <span style={{ fontSize: "11px", color: "#fca5a5" }}>
+                          <span style={{ fontSize: "11px", color: "var(--status-error)" }}>
                             {latestSwap.status}: {latestSwap.error || "Swap failed"}
                           </span>
                         )}

@@ -11,6 +11,7 @@ import {
   OnEdgesChange,
   OnConnectStart,
   OnConnectEnd,
+  ReactFlowInstance,
   applyNodeChanges,
   applyEdgeChanges,
   BackgroundVariant,
@@ -60,6 +61,7 @@ interface CanvasProps {
   onNodeSelect: (nodeId: string | null) => void;
   onDropNode: (nodeType: string, position: { x: number; y: number }) => void;
   onDeleteNode?: (nodeId: string) => void;
+  canvasBackground?: "dots" | "grid" | "plain";
 }
 
 export const Canvas: React.FC<CanvasProps> = React.memo(({
@@ -71,8 +73,10 @@ export const Canvas: React.FC<CanvasProps> = React.memo(({
   onNodeSelect,
   onDropNode,
   onDeleteNode,
+  canvasBackground = "dots",
 }) => {
   const nodeTypes = useMemo(() => ({ customNode: CustomNode }), []);
+  const rfInstanceRef = useRef<ReactFlowInstance | null>(null);
   const [activeConnection, setActiveConnection] =
     useState<ActiveConnectionInfo | null>(null);
 
@@ -237,11 +241,26 @@ export const Canvas: React.FC<CanvasProps> = React.memo(({
       const nodeType = event.dataTransfer.getData("application/ragshell-node");
       if (!nodeType) return;
 
-      const reactFlowBounds = event.currentTarget.getBoundingClientRect();
-      const position = {
-        x: event.clientX - reactFlowBounds.left - 100,
-        y: event.clientY - reactFlowBounds.top - 20,
-      };
+      const rf = rfInstanceRef.current;
+      let position: { x: number; y: number };
+      if (rf) {
+        // Convert viewport screen coordinates into React Flow canvas coordinates
+        // (accounts for current pan offset and zoom level) and center the node header under the cursor.
+        const flowPos = rf.screenToFlowPosition({
+          x: event.clientX,
+          y: event.clientY,
+        });
+        position = {
+          x: flowPos.x - 110,
+          y: flowPos.y - 20,
+        };
+      } else {
+        const reactFlowBounds = event.currentTarget.getBoundingClientRect();
+        position = {
+          x: event.clientX - reactFlowBounds.left - 110,
+          y: event.clientY - reactFlowBounds.top - 20,
+        };
+      }
 
       onDropNode(nodeType, position);
     },
@@ -256,6 +275,9 @@ export const Canvas: React.FC<CanvasProps> = React.memo(({
     >
       <ConnectionPreviewContext.Provider value={previewContextValue}>
         <ReactFlow
+          onInit={(instance) => {
+            rfInstanceRef.current = instance;
+          }}
           nodes={nodes}
           edges={styledEdges}
           onNodesChange={handleNodesChange}
@@ -280,28 +302,28 @@ export const Canvas: React.FC<CanvasProps> = React.memo(({
           deleteKeyCode={["Backspace", "Delete"]}
           fitView
         >
-          <Background variant={BackgroundVariant.Dots} gap={16} size={1} color="#334155" />
+          {canvasBackground !== "plain" && (
+            <Background
+              variant={
+                canvasBackground === "grid"
+                  ? BackgroundVariant.Lines
+                  : BackgroundVariant.Dots
+              }
+              gap={canvasBackground === "grid" ? 28 : 20}
+              size={canvasBackground === "grid" ? 1 : 1.5}
+              color="var(--border-subtle)"
+              style={{ opacity: "var(--canvas-pattern-opacity, 1)" } as React.CSSProperties}
+            />
+          )}
           <Controls />
         </ReactFlow>
       </ConnectionPreviewContext.Provider>
 
       <div
+        className="rs-canvas-hint"
         style={{
-          position: "absolute",
-          bottom: "12px",
-          left: "50%",
-          transform: "translateX(-50%)",
-          backgroundColor: "rgba(15, 23, 42, 0.94)",
-          border: activeConnection
-            ? `1px solid ${getPortColor(activeConnection.portType)}`
-            : "1px solid #334155",
-          color: activeConnection ? "#f8fafc" : "#94a3b8",
-          padding: "5px 12px",
-          borderRadius: "9999px",
-          fontSize: "11px",
-          pointerEvents: "none",
-          whiteSpace: "nowrap",
-          zIndex: 5,
+          borderColor: activeConnection ? getPortColor(activeConnection.portType) : undefined,
+          color: activeConnection ? "var(--text-primary)" : undefined,
         }}
       >
         {activeConnection

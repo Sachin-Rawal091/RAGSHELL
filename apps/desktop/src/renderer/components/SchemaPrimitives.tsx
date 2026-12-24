@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import {
   SEPARATOR_PRESETS,
   appendSeparatorEntry,
@@ -13,6 +14,56 @@ import {
   parseStringArrayInput,
   ResolvedPropertySchema,
 } from "../utils/ingestionSource";
+
+export interface CollapsibleSectionProps {
+  id: string;
+  title: string;
+  badgeText?: string;
+  isOpen: boolean;
+  onToggle: () => void;
+  children: React.ReactNode;
+}
+
+/**
+ * Accessible UI-only collapsible section accordion for schema config inspectors.
+ * Fold state lives purely in UI state and is never written into workflow data.
+ */
+export const CollapsibleSection: React.FC<CollapsibleSectionProps> = ({
+  id,
+  title,
+  badgeText,
+  isOpen,
+  onToggle,
+  children,
+}) => {
+  const panelId = `${id}-panel`;
+  return (
+    <section className={`rs-cfg-section${isOpen ? " is-open" : ""}`}>
+      <button
+        type="button"
+        className="rs-cfg-section-trigger"
+        aria-expanded={isOpen}
+        aria-controls={panelId}
+        onClick={onToggle}
+      >
+        <span className="rs-cfg-section-title-group">
+          {isOpen ? (
+            <ChevronDown size={14} aria-hidden="true" />
+          ) : (
+            <ChevronRight size={14} aria-hidden="true" />
+          )}
+          <span className="rs-cfg-section-title">{title}</span>
+        </span>
+        {badgeText && <span className="rs-cfg-section-badge">{badgeText}</span>}
+      </button>
+      {isOpen && (
+        <div id={panelId} className="rs-cfg-section-body">
+          {children}
+        </div>
+      )}
+    </section>
+  );
+};
 
 export interface NumberFieldProps {
   id?: string;
@@ -100,15 +151,7 @@ export const NumberField: React.FC<NumberFieldProps> = ({
       onFocus={() => setFocused(true)}
       onBlur={handleBlur}
       onChange={handleChange}
-      style={{
-        backgroundColor: compact ? "#1e293b" : "#0f172a",
-        border: highlighted ? "1px solid #38bdf8" : "1px solid #334155",
-        borderRadius: compact ? "4px" : "6px",
-        padding: compact ? "3px 6px" : "6px 10px",
-        color: "#f8fafc",
-        fontSize: compact ? "11px" : "13px",
-        outline: "none",
-      }}
+      className={`rs-cfg-control${compact ? " is-compact" : ""}${highlighted ? " is-highlighted" : ""}`}
     />
   );
 };
@@ -161,16 +204,9 @@ export const StringArrayField: React.FC<StringArrayFieldProps> = ({
       onFocus={() => setFocused(true)}
       onBlur={handleBlur}
       onChange={handleChange}
-      style={{
-        backgroundColor: compact ? "#1e293b" : "#0f172a",
-        border: highlighted ? "1px solid #38bdf8" : "1px solid #334155",
-        borderRadius: compact ? "4px" : "6px",
-        padding: compact ? "3px 6px" : "6px 10px",
-        color: "#f8fafc",
-        fontSize: compact ? "11px" : "12px",
-        fontFamily: "monospace",
-        outline: "none",
-      }}
+      className={`rs-cfg-control rs-cfg-mono${compact ? " is-compact" : ""}${
+        highlighted ? " is-highlighted" : ""
+      }`}
     />
   );
 };
@@ -203,90 +239,32 @@ export const SeparatorsListField: React.FC<SeparatorsListFieldProps> = ({
   return (
     <div
       id={id}
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: compact ? "4px" : "6px",
-        padding: compact ? "6px" : "8px",
-        backgroundColor: compact ? "#1e293b" : "#0f172a",
-        border: highlighted ? "1px solid #38bdf8" : "1px solid #334155",
-        borderRadius: "6px",
-      }}
+      className={`rs-cfg-sep-box${compact ? " is-compact" : ""}${
+        highlighted ? " is-highlighted" : ""
+      }`}
     >
-      <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+      <div className="rs-cfg-sep-list">
         {entries.length === 0 ? (
-          <div style={{ fontSize: "11px", color: "#94a3b8", fontStyle: "italic" }}>
+          <div className="rs-cfg-empty-note">
             No custom separators; character boundary fallback applies automatically.
           </div>
         ) : (
           entries.map((sep, idx) => {
             const desc = describeSeparatorToken(sep);
             return (
-              <div
-                key={`${idx}-${desc.escaped}`}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "6px",
-                  padding: compact ? "3px 6px" : "4px 8px",
-                  backgroundColor: "#020617",
-                  border: "1px solid #1e293b",
-                  borderRadius: "4px",
-                  fontSize: compact ? "11px" : "12px",
-                }}
-              >
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: "6px",
-                    minWidth: 0,
-                    overflow: "hidden",
-                  }}
-                >
-                  <span style={{ color: "#64748b", fontSize: "10px", fontFamily: "monospace" }}>
-                    #{idx + 1}
-                  </span>
-                  <span
-                    style={{
-                      color: "#e2e8f0",
-                      whiteSpace: "nowrap",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                    }}
-                  >
-                    {desc.label}
-                  </span>
-                  <code
-                    style={{
-                      padding: "1px 5px",
-                      backgroundColor: "#1e293b",
-                      color: "#7dd3fc",
-                      borderRadius: "3px",
-                      fontSize: "10px",
-                      fontFamily: "monospace",
-                      whiteSpace: "pre",
-                    }}
-                  >
-                    {desc.escaped}
-                  </code>
+              <div key={`${idx}-${desc.escaped}`} className="rs-cfg-sep-row">
+                <div className="rs-cfg-sep-meta">
+                  <span className="rs-cfg-sep-idx">#{idx + 1}</span>
+                  <span className="rs-cfg-sep-label">{desc.label}</span>
+                  <code className="rs-cfg-sep-code">{desc.escaped}</code>
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: "3px", flexShrink: 0 }}>
+                <div className="rs-cfg-sep-actions">
                   <button
                     type="button"
                     aria-label={`Move separator ${idx + 1} up`}
                     disabled={idx === 0}
                     onClick={() => onChange(moveSeparatorEntry(entries, idx, -1))}
-                    style={{
-                      padding: "1px 5px",
-                      backgroundColor: "#1e293b",
-                      color: idx === 0 ? "#475569" : "#cbd5e1",
-                      border: "1px solid #334155",
-                      borderRadius: "3px",
-                      fontSize: "10px",
-                      cursor: idx === 0 ? "not-allowed" : "pointer",
-                    }}
+                    className="rs-cfg-mini-btn"
                   >
                     ↑
                   </button>
@@ -295,15 +273,7 @@ export const SeparatorsListField: React.FC<SeparatorsListFieldProps> = ({
                     aria-label={`Move separator ${idx + 1} down`}
                     disabled={idx === entries.length - 1}
                     onClick={() => onChange(moveSeparatorEntry(entries, idx, 1))}
-                    style={{
-                      padding: "1px 5px",
-                      backgroundColor: "#1e293b",
-                      color: idx === entries.length - 1 ? "#475569" : "#cbd5e1",
-                      border: "1px solid #334155",
-                      borderRadius: "3px",
-                      fontSize: "10px",
-                      cursor: idx === entries.length - 1 ? "not-allowed" : "pointer",
-                    }}
+                    className="rs-cfg-mini-btn"
                   >
                     ↓
                   </button>
@@ -311,15 +281,7 @@ export const SeparatorsListField: React.FC<SeparatorsListFieldProps> = ({
                     type="button"
                     aria-label={`Remove separator ${idx + 1}`}
                     onClick={() => onChange(removeSeparatorEntry(entries, idx))}
-                    style={{
-                      padding: "1px 5px",
-                      backgroundColor: "rgba(127, 29, 29, 0.4)",
-                      color: "#fca5a5",
-                      border: "1px solid rgba(239, 68, 68, 0.35)",
-                      borderRadius: "3px",
-                      fontSize: "10px",
-                      cursor: "pointer",
-                    }}
+                    className="rs-cfg-mini-btn is-danger"
                   >
                     ×
                   </button>
@@ -330,22 +292,12 @@ export const SeparatorsListField: React.FC<SeparatorsListFieldProps> = ({
         )}
       </div>
 
-      <div style={{ display: "flex", gap: "4px", alignItems: "center", flexWrap: "wrap" }}>
+      <div className="rs-cfg-inline-row">
         <select
           aria-label="Separator preset"
           value={presetVal}
           onChange={(e) => setPresetVal(e.target.value)}
-          style={{
-            flex: 1,
-            minWidth: "120px",
-            backgroundColor: "#020617",
-            border: "1px solid #334155",
-            borderRadius: "4px",
-            padding: "4px 6px",
-            color: "#e2e8f0",
-            fontSize: "11px",
-            outline: "none",
-          }}
+          className="rs-cfg-control is-compact rs-cfg-flex-1"
         >
           {SEPARATOR_PRESETS.map((p) => (
             <option key={p.label} value={p.value}>
@@ -356,27 +308,17 @@ export const SeparatorsListField: React.FC<SeparatorsListFieldProps> = ({
         <button
           type="button"
           onClick={() => onChange(appendSeparatorEntry(entries, presetVal))}
-          style={{
-            padding: "4px 8px",
-            backgroundColor: "#1e293b",
-            color: "#7dd3fc",
-            border: "1px solid #334155",
-            borderRadius: "4px",
-            fontSize: "11px",
-            fontWeight: 600,
-            cursor: "pointer",
-            whiteSpace: "nowrap",
-          }}
+          className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm"
         >
           + Preset
         </button>
       </div>
 
-      <div style={{ display: "flex", gap: "4px", alignItems: "center" }}>
+      <div className="rs-cfg-inline-row">
         <input
           type="text"
           value={customDraft}
-          placeholder="Custom escaped token (e.g. \n, ### , \t)"
+          placeholder="Custom escaped token (e.g. \n, \t)"
           onChange={(e) => setCustomDraft(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
@@ -384,33 +326,12 @@ export const SeparatorsListField: React.FC<SeparatorsListFieldProps> = ({
               handleAddCustom();
             }
           }}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            backgroundColor: "#020617",
-            border: "1px solid #334155",
-            borderRadius: "4px",
-            padding: "4px 6px",
-            color: "#f8fafc",
-            fontSize: "11px",
-            fontFamily: "monospace",
-            outline: "none",
-          }}
+          className="rs-cfg-control rs-cfg-mono is-compact rs-cfg-flex-1"
         />
         <button
           type="button"
           onClick={handleAddCustom}
-          style={{
-            padding: "4px 8px",
-            backgroundColor: "#2563eb",
-            color: "#ffffff",
-            border: "none",
-            borderRadius: "4px",
-            fontSize: "11px",
-            fontWeight: 600,
-            cursor: "pointer",
-            whiteSpace: "nowrap",
-          }}
+          className="rs-theme-btn rs-theme-btn-primary rs-theme-btn-sm"
         >
           + Add
         </button>
@@ -472,7 +393,7 @@ export const JsonValueField: React.FC<JsonValueFieldProps> = ({
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "3px" }}>
+    <div className="rs-cfg-field-stack">
       <textarea
         id={id}
         rows={compact ? 2 : 3}
@@ -487,23 +408,11 @@ export const JsonValueField: React.FC<JsonValueFieldProps> = ({
           setDraft(e.target.value);
           tryCommit(e.target.value);
         }}
-        style={{
-          backgroundColor: compact ? "#1e293b" : "#0f172a",
-          border: jsonError
-            ? "1px solid #f87171"
-            : highlighted
-            ? "1px solid #38bdf8"
-            : "1px solid #334155",
-          borderRadius: compact ? "4px" : "6px",
-          padding: compact ? "4px 6px" : "6px 8px",
-          color: "#f8fafc",
-          fontSize: compact ? "11px" : "12px",
-          fontFamily: "monospace",
-          outline: "none",
-          resize: "vertical",
-        }}
+        className={`rs-cfg-control rs-cfg-textarea rs-cfg-mono${compact ? " is-compact" : ""}${
+          jsonError ? " is-error" : highlighted ? " is-highlighted" : ""
+        }`}
       />
-      {jsonError && <span style={{ fontSize: "10px", color: "#fca5a5" }}>{jsonError}</span>}
+      {jsonError && <span className="rs-cfg-field-error">{jsonError}</span>}
     </div>
   );
 };
@@ -552,15 +461,9 @@ export const SchemaBasicInput: React.FC<SchemaBasicInputProps> = ({
             onChange(rawStr);
           }
         }}
-        style={{
-          backgroundColor: compact ? "#1e293b" : "#0f172a",
-          border: highlighted ? "1px solid #38bdf8" : "1px solid #334155",
-          borderRadius: compact ? "4px" : "6px",
-          padding: compact ? "3px 5px" : "6px 10px",
-          color: "#f8fafc",
-          fontSize: compact ? "11px" : "12px",
-          outline: "none",
-        }}
+        className={`rs-cfg-control${compact ? " is-compact" : ""}${
+          highlighted ? " is-highlighted" : ""
+        }`}
       >
         {propSchema.enum!.map((opt: unknown) => (
           <option key={String(opt)} value={String(opt)}>
@@ -575,14 +478,7 @@ export const SchemaBasicInput: React.FC<SchemaBasicInputProps> = ({
     return (
       <label
         htmlFor={id}
-        style={{
-          display: "inline-flex",
-          alignItems: "center",
-          gap: "8px",
-          cursor: "pointer",
-          fontSize: compact ? "11px" : "13px",
-          color: "#e2e8f0",
-        }}
+        className={`rs-cfg-checkbox-label${compact ? " is-compact" : ""}`}
       >
         <input
           id={id}
@@ -671,17 +567,9 @@ export const SchemaBasicInput: React.FC<SchemaBasicInputProps> = ({
         rows={compact ? 2 : 4}
         value={value === null || value === undefined ? "" : String(value)}
         onChange={(e) => onChange(e.target.value)}
-        style={{
-          backgroundColor: compact ? "#1e293b" : "#0f172a",
-          border: highlighted ? "1px solid #38bdf8" : "1px solid #334155",
-          borderRadius: compact ? "4px" : "6px",
-          padding: compact ? "4px 6px" : "8px",
-          color: "#f8fafc",
-          fontSize: compact ? "11px" : "12px",
-          fontFamily: "monospace",
-          outline: "none",
-          resize: "vertical",
-        }}
+        className={`rs-cfg-control rs-cfg-textarea rs-cfg-mono${compact ? " is-compact" : ""}${
+          highlighted ? " is-highlighted" : ""
+        }`}
       />
     );
   }
@@ -695,15 +583,9 @@ export const SchemaBasicInput: React.FC<SchemaBasicInputProps> = ({
       onChange={(e) =>
         onChange(propSchema.nullable && e.target.value === "" ? null : e.target.value)
       }
-      style={{
-        backgroundColor: compact ? "#1e293b" : "#0f172a",
-        border: highlighted ? "1px solid #38bdf8" : "1px solid #334155",
-        borderRadius: compact ? "4px" : "6px",
-        padding: compact ? "3px 6px" : "6px 10px",
-        color: "#f8fafc",
-        fontSize: compact ? "11px" : "13px",
-        outline: "none",
-      }}
+      className={`rs-cfg-control${compact ? " is-compact" : ""}${
+        highlighted ? " is-highlighted" : ""
+      }`}
     />
   );
 };

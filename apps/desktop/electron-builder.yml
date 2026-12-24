@@ -1,0 +1,50 @@
+# Ragshell Desktop — Packaging Configuration Skeleton (AUD-02)
+# NOTE: No packaging dependency (electron-builder) is installed yet.
+# See docs/RELEASE.md for the Python runtime bundling, code signing, and auto-update checklist.
+
+appId: com.ragshell.desktop
+productName: Ragshell
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+
+extraResources:
+  # Populate via CI packaging step (PyInstaller/uv bundled runtime) before running electron-builder
+  - from: ../../sdk-python
+    to: sdk-python
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  signAndEditExecutable: true
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
+
+mac:
+  category: public.app-category.developer-tools
+  target:
+    - dmg
+    - zip
+  hardenedRuntime: true
+  gatekeeperAssess: false
+
+linux:
+  category: Development
+  target:
+    - AppImage
+    - deb
+
+publish:
+  provider: generic
+  url: https://REPLACE_WITH_SIGNED_RELEASE_HOST/updates

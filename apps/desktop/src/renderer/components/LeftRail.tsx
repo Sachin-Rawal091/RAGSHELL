@@ -21,6 +21,7 @@ import {
   Sliders,
   X,
   ChevronsUpDown,
+  ChevronLeft,
 } from "lucide-react";
 
 interface LeftRailProps {
@@ -34,6 +35,9 @@ interface LeftRailProps {
   onDeleteIndex?: (collectionName: string) => void;
   activeTab?: LeftRailTab;
   onTabChange?: (tab: LeftRailTab) => void;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
+  onExpandToTab?: (tab: LeftRailTab) => void;
 }
 
 const CATEGORY_ICONS: Record<string, React.ReactNode> = {
@@ -83,6 +87,9 @@ export const LeftRail: React.FC<LeftRailProps> = React.memo(({
   onDeleteIndex,
   activeTab: controlledTab,
   onTabChange,
+  collapsed = false,
+  onToggleCollapse,
+  onExpandToTab,
 }) => {
   const [internalTab, setInternalTab] = useState<LeftRailTab>(controlledTab ?? "components");
   const activeTab = controlledTab ?? internalTab;
@@ -96,7 +103,6 @@ export const LeftRail: React.FC<LeftRailProps> = React.memo(({
   const [searchQuery, setSearchQuery] = useState("");
   const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
 
-  // Filter manifests by search query
   const filteredManifests = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return manifests;
@@ -108,7 +114,6 @@ export const LeftRail: React.FC<LeftRailProps> = React.memo(({
     );
   }, [manifests, searchQuery]);
 
-  // Group manifests by category, maintaining canonical order
   const grouped = useMemo(() => {
     const map: Record<string, NodeManifest[]> = {};
     for (const m of filteredManifests) {
@@ -116,15 +121,12 @@ export const LeftRail: React.FC<LeftRailProps> = React.memo(({
       if (!map[cat]) map[cat] = [];
       map[cat].push(m);
     }
-
-    // Sort keys based on CATEGORY_ORDER
     const ordered: Record<string, NodeManifest[]> = {};
     for (const cat of CATEGORY_ORDER) {
       if (map[cat] && map[cat].length > 0) {
         ordered[cat] = map[cat];
       }
     }
-    // Add any remaining categories not in CATEGORY_ORDER
     for (const cat of Object.keys(map)) {
       if (!ordered[cat] && map[cat].length > 0) {
         ordered[cat] = map[cat];
@@ -157,102 +159,109 @@ export const LeftRail: React.FC<LeftRailProps> = React.memo(({
     return cats.length > 0 && cats.every((c) => collapsedCategories[c]);
   }, [grouped, collapsedCategories]);
 
-  return (
-    <aside
-      style={{
-        width: "270px",
-        backgroundColor: "#1e293b",
-        borderRight: "1px solid #334155",
-        display: "flex",
-        flexDirection: "column",
-        height: "100%",
-        userSelect: "none",
-      }}
-    >
-      {/* Tabs */}
-      <div
-        style={{
-          display: "flex",
-          borderBottom: "1px solid #334155",
-          backgroundColor: "#0f172a",
-        }}
-      >
+  if (collapsed) {
+    return (
+      <aside className="rs-strip rs-strip-left" aria-label="Collapsed component palette">
         <button
-          onClick={() => setActiveTab("components")}
-          style={{
-            flex: 1,
-            padding: "10px",
-            fontSize: "13px",
-            fontWeight: 500,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: "6px",
-            backgroundColor: activeTab === "components" ? "#1e293b" : "transparent",
-            color: activeTab === "components" ? "#38bdf8" : "#94a3b8",
-            border: "none",
-            borderBottom: activeTab === "components" ? "2px solid #38bdf8" : "2px solid transparent",
-            cursor: "pointer",
-          }}
+          type="button"
+          className="rs-strip-btn"
+          aria-label="Expand component palette"
+          title="Expand palette"
+          onClick={onToggleCollapse}
         >
-          <Layers size={14} />
-          Components
+          <ChevronRight size={16} aria-hidden="true" />
         </button>
 
         <button
-          onClick={() => setActiveTab("data")}
-          style={{
-            flex: 1,
-            padding: "10px",
-            fontSize: "13px",
-            fontWeight: 500,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: "6px",
-            backgroundColor: activeTab === "data" ? "#1e293b" : "transparent",
-            color: activeTab === "data" ? "#38bdf8" : "#94a3b8",
-            border: "none",
-            borderBottom: activeTab === "data" ? "2px solid #38bdf8" : "2px solid transparent",
-            cursor: "pointer",
-          }}
+          type="button"
+          className="rs-strip-vertical-label"
+          aria-label="Expand component palette"
+          onClick={onToggleCollapse}
         >
-          <Database size={14} />
-          Data
+          Components
+        </button>
+
+        <div className="rs-strip-icons">
+          <button
+            type="button"
+            className={`rs-strip-btn${activeTab === "components" ? " is-active" : ""}`}
+            aria-label="Open Components palette"
+            title="Components"
+            onClick={() => (onExpandToTab ? onExpandToTab("components") : onToggleCollapse?.())}
+          >
+            <Layers size={15} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className={`rs-strip-btn${activeTab === "data" ? " is-active" : ""}`}
+            aria-label="Open Data panel"
+            title="Data"
+            onClick={() => (onExpandToTab ? onExpandToTab("data") : onToggleCollapse?.())}
+          >
+            <Database size={15} aria-hidden="true" />
+          </button>
+        </div>
+      </aside>
+    );
+  }
+
+  return (
+    <aside className="rs-palette-shell" aria-label="Component palette">
+      {/* Header + Collapse Button & Tabs */}
+      <div className="rs-palette-header">
+        <span className="rs-palette-title">
+          {activeTab === "components" ? "Components" : "Data"}
+        </span>
+        {onToggleCollapse && (
+          <button
+            type="button"
+            className="rs-strip-btn"
+            aria-label="Collapse component palette"
+            title="Collapse palette"
+            onClick={onToggleCollapse}
+          >
+            <ChevronLeft size={16} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+
+      <div className="rs-palette-tabs" role="tablist" aria-label="Palette mode">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "components"}
+          onClick={() => setActiveTab("components")}
+          className={`rs-palette-tab${activeTab === "components" ? " is-active" : ""}`}
+        >
+          <Layers size={13} aria-hidden="true" />
+          <span>Components</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "data"}
+          onClick={() => setActiveTab("data")}
+          className={`rs-palette-tab${activeTab === "data" ? " is-active" : ""}`}
+        >
+          <Database size={13} aria-hidden="true" />
+          <span>Data</span>
         </button>
       </div>
 
       {/* Content Area */}
-      <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column" }}>
+      <div className="rs-palette-scroll">
         {activeTab === "components" ? (
-          <div style={{ padding: "10px", display: "flex", flexDirection: "column", gap: "8px" }}>
-            {/* Search and Quick Actions */}
-            <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  backgroundColor: "#0f172a",
-                  border: "1px solid #334155",
-                  borderRadius: "6px",
-                  padding: "4px 8px",
-                  gap: "6px",
-                }}
-              >
-                <Search size={13} color="#64748b" />
+          <div className="rs-palette-section">
+            <div className="rs-palette-search-group">
+              <div className="rs-palette-search-box">
+                <Search size={13} className="rs-palette-search-icon" aria-hidden="true" />
                 <input
                   type="text"
                   placeholder="Filter components..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  style={{
-                    flex: 1,
-                    backgroundColor: "transparent",
-                    border: "none",
-                    outline: "none",
-                    fontSize: "12px",
-                    color: "#f8fafc",
-                  }}
+                  className="rs-palette-search-input"
                 />
                 {searchQuery && (
                   <button
@@ -260,221 +269,85 @@ export const LeftRail: React.FC<LeftRailProps> = React.memo(({
                     aria-label="Clear component search"
                     title="Clear search"
                     onClick={() => setSearchQuery("")}
-                    style={{
-                      background: "none",
-                      border: "none",
-                      color: "#94a3b8",
-                      cursor: "pointer",
-                      padding: 0,
-                      display: "flex",
-                      alignItems: "center",
-                    }}
+                    className="rs-palette-clear-btn"
                   >
                     <X size={12} aria-hidden="true" />
                   </button>
                 )}
               </div>
 
-              {/* Sub-header with count, + Wrap Repo, & expand/collapse all */}
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  padding: "0 2px",
-                  gap: "6px",
-                }}
-              >
-                <span style={{ fontSize: "11px", color: "#64748b", fontWeight: 500 }}>
-                  {filteredManifests.length} component{filteredManifests.length === 1 ? "" : "s"}
+              <div className="rs-palette-subheader">
+                <span className="rs-palette-count">
+                  {filteredManifests.length} item{filteredManifests.length === 1 ? "" : "s"}
                 </span>
-                <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                <div className="rs-palette-subactions">
                   {onOpenWrapRepo && (
                     <button
                       type="button"
                       onClick={onOpenWrapRepo}
                       title="Wrap an external Python RAG repository as a canvas node"
-                      style={{
-                        background: "#1e293b",
-                        border: "1px solid #334155",
-                        borderRadius: "4px",
-                        fontSize: "10px",
-                        fontWeight: 600,
-                        color: "#38bdf8",
-                        cursor: "pointer",
-                        padding: "2px 6px",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: "3px",
-                      }}
+                      className="rs-palette-wrap-btn"
                     >
                       <Plus size={11} aria-hidden="true" />
                       Wrap Repo
                     </button>
                   )}
                   <button
+                    type="button"
                     onClick={allCollapsed ? expandAll : collapseAll}
-                    style={{
-                      background: "none",
-                      border: "none",
-                      fontSize: "11px",
-                      color: "#38bdf8",
-                      cursor: "pointer",
-                      padding: "2px 4px",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: "3px",
-                    }}
+                    className="rs-palette-collapse-btn"
                   >
-                    <ChevronsUpDown size={12} />
-                    {allCollapsed ? "Expand All" : "Collapse All"}
+                    <ChevronsUpDown size={12} aria-hidden="true" />
+                    {allCollapsed ? "Expand" : "Collapse"}
                   </button>
                 </div>
               </div>
             </div>
 
-            {/* Dropdown / Accordion Categories */}
-            <div style={{ display: "flex", flexDirection: "column", gap: "6px", marginTop: "4px" }}>
+            <div className="rs-palette-groups">
               {Object.keys(grouped).length === 0 ? (
-                <div
-                  style={{
-                    padding: "16px 8px",
-                    textAlign: "center",
-                    color: "#64748b",
-                    fontSize: "12px",
-                  }}
-                >
-                  No components match "{searchQuery}"
+                <div className="rs-palette-empty-msg">
+                  No components match &ldquo;{searchQuery}&rdquo;
                 </div>
               ) : (
                 Object.entries(grouped).map(([category, items]) => {
-                  // If searching, keep expanded so user finds items immediately
                   const isCollapsed = !searchQuery && Boolean(collapsedCategories[category]);
 
                   return (
-                    <div
-                      key={category}
-                      style={{
-                        backgroundColor: "#131f33",
-                        border: "1px solid #293548",
-                        borderRadius: "6px",
-                        overflow: "hidden",
-                        transition: "border-color 0.15s ease",
-                      }}
-                    >
-                      {/* Accordion Dropdown Header */}
-                      <div
+                    <div key={category} className="rs-palette-group">
+                      <button
+                        type="button"
+                        aria-expanded={!isCollapsed}
                         onClick={() => toggleCategory(category)}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          padding: "7px 10px",
-                          backgroundColor: isCollapsed ? "#131f33" : "#172339",
-                          cursor: "pointer",
-                          transition: "background-color 0.15s ease",
-                        }}
-                        onMouseEnter={(e) => {
-                          e.currentTarget.style.backgroundColor = "#1e293b";
-                        }}
-                        onMouseLeave={(e) => {
-                          e.currentTarget.style.backgroundColor = isCollapsed ? "#131f33" : "#172339";
-                        }}
+                        className={`rs-palette-group-header${isCollapsed ? " is-collapsed" : ""}`}
                       >
-                        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                          <span style={{ color: "#38bdf8", display: "flex", alignItems: "center" }}>
+                        <span className="rs-palette-group-left">
+                          <span className="rs-palette-group-icon" aria-hidden="true">
                             {CATEGORY_ICONS[category] || <Layers size={14} />}
                           </span>
-                          <span
-                            style={{
-                              fontSize: "11px",
-                              fontWeight: 700,
-                              textTransform: "uppercase",
-                              letterSpacing: "0.05em",
-                              color: "#cbd5e1",
-                            }}
-                          >
+                          <span className="rs-palette-group-label">
                             {CATEGORY_LABELS[category] || category}
                           </span>
-                          <span
-                            style={{
-                              fontSize: "10px",
-                              padding: "1px 6px",
-                              backgroundColor: "#0f172a",
-                              borderRadius: "10px",
-                              color: "#94a3b8",
-                              fontWeight: 600,
-                            }}
-                          >
-                            {items.length}
-                          </span>
-                        </div>
-
-                        <span
-                          style={{
-                            color: "#94a3b8",
-                            display: "flex",
-                            alignItems: "center",
-                            transition: "transform 0.15s ease",
-                          }}
-                        >
+                          <span className="rs-palette-group-count">{items.length}</span>
+                        </span>
+                        <span className="rs-palette-group-chevron" aria-hidden="true">
                           {isCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
                         </span>
-                      </div>
+                      </button>
 
-                      {/* Dropdown Content */}
                       {!isCollapsed && (
-                        <div
-                          style={{
-                            padding: "6px 8px 8px 8px",
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: "5px",
-                            backgroundColor: "#0c1322",
-                            borderTop: "1px solid #1e293b",
-                          }}
-                        >
+                        <div className="rs-palette-group-items">
                           {items.map((manifest) => (
                             <div
                               key={manifest.id}
                               draggable
                               onDragStart={(e) => onDragStartNode(e, manifest.id)}
-                              style={{
-                                padding: "7px 10px",
-                                backgroundColor: "#1e293b",
-                                border: "1px solid #334155",
-                                borderRadius: "5px",
-                                fontSize: "12px",
-                                fontWeight: 500,
-                                color: "#f1f5f9",
-                                cursor: "grab",
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                transition: "all 0.15s ease",
-                              }}
-                              onMouseEnter={(e) => {
-                                e.currentTarget.style.borderColor = "#38bdf8";
-                                e.currentTarget.style.backgroundColor = "#243248";
-                              }}
-                              onMouseLeave={(e) => {
-                                e.currentTarget.style.borderColor = "#334155";
-                                e.currentTarget.style.backgroundColor = "#1e293b";
-                              }}
+                              className="rs-palette-item"
                             >
-                              <span style={{ textTransform: "capitalize" }}>
+                              <span className="rs-palette-item-name">
                                 {manifest.id.replace(/_/g, " ")}
                               </span>
-                              <span
-                                style={{
-                                  fontSize: "9px",
-                                  padding: "2px 5px",
-                                  backgroundColor: "#0f172a",
-                                  borderRadius: "4px",
-                                  color: "#94a3b8",
-                                  fontWeight: 600,
-                                }}
-                              >
+                              <span className="rs-palette-item-ports">
                                 {manifest.inputs.length} in / {manifest.outputs.length} out
                               </span>
                             </div>
@@ -488,156 +361,77 @@ export const LeftRail: React.FC<LeftRailProps> = React.memo(({
             </div>
           </div>
         ) : (
-          /* Data Tab (Confirmed Decision L3) */
-          <div style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "12px" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
-              <span style={{ fontSize: "11px", fontWeight: 700, color: "#64748b", textTransform: "uppercase" }}>
-                Indices ({indices.length})
-              </span>
-              <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
+          <div className="rs-palette-section rs-palette-data-section">
+            <div className="rs-palette-data-header">
+              <span className="rs-palette-data-title">Indices ({indices.length})</span>
+              <div className="rs-palette-data-actions">
                 {onAddFolderNode && (
                   <button
+                    type="button"
                     onClick={onAddFolderNode}
                     title="Browse for a local folder to ingest"
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: "4px",
-                      padding: "3px 7px",
-                      backgroundColor: "#2563eb",
-                      color: "#ffffff",
-                      border: "none",
-                      borderRadius: "4px",
-                      fontSize: "11px",
-                      fontWeight: 600,
-                      cursor: "pointer",
-                    }}
+                    className="rs-theme-btn rs-theme-btn-primary rs-theme-btn-sm"
                   >
-                    <FolderPlus size={12} />
-                    + Folder
+                    <FolderPlus size={12} aria-hidden="true" />
+                    Folder
                   </button>
                 )}
                 {onAddFileNode && (
                   <button
+                    type="button"
                     onClick={onAddFileNode}
                     title="Browse for a local file to ingest"
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: "4px",
-                      padding: "3px 7px",
-                      backgroundColor: "#334155",
-                      color: "#f8fafc",
-                      border: "1px solid #475569",
-                      borderRadius: "4px",
-                      fontSize: "11px",
-                      fontWeight: 600,
-                      cursor: "pointer",
-                    }}
+                    className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm"
                   >
-                    <FilePlus size={12} />
-                    + File
+                    <FilePlus size={12} aria-hidden="true" />
+                    File
                   </button>
                 )}
               </div>
             </div>
 
             {indices.length === 0 ? (
-              <div
-                style={{
-                  padding: "16px 10px",
-                  backgroundColor: "#0f172a",
-                  border: "1px dashed #475569",
-                  borderRadius: "6px",
-                  textAlign: "center",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "8px",
-                }}
-              >
-                <Database size={24} color="#64748b" style={{ margin: "0 auto" }} />
-                <div style={{ fontSize: "12px", color: "#cbd5e1", fontWeight: 500 }}>
-                  No vector indices yet
-                </div>
-                <div style={{ fontSize: "11px", color: "#64748b" }}>
+              <div className="rs-palette-empty-card">
+                <Database size={22} className="rs-palette-empty-icon" aria-hidden="true" />
+                <div className="rs-palette-empty-title">No vector indices yet</div>
+                <div className="rs-palette-empty-desc">
                   Switch to Ingestion Graph and run an ingestion pipeline to index documents.
                 </div>
               </div>
             ) : (
               indices.map((idx) => {
-                const statusColor =
+                const badgeClass =
                   idx.status === "fresh"
-                    ? "#34d399"
+                    ? "rs-theme-badge-success"
                     : idx.status === "stale" || idx.status === "legacy"
-                    ? "#fde047"
-                    : "#fca5a5";
-                const statusBg =
-                  idx.status === "fresh"
-                    ? "#065f46"
-                    : idx.status === "stale" || idx.status === "legacy"
-                    ? "#854d0e"
-                    : "#991b1b";
+                    ? "rs-theme-badge-warning"
+                    : "rs-theme-badge-error";
 
                 return (
-                  <div
-                    key={idx.id || idx.collection_name}
-                    style={{
-                      padding: "10px",
-                      backgroundColor: "#0f172a",
-                      border: "1px solid #334155",
-                      borderRadius: "6px",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: "6px",
-                    }}
-                  >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <span style={{ fontWeight: 600, fontSize: "13px", color: "#f8fafc" }}>
-                        {idx.collection_name}
-                      </span>
-                      <span
-                        style={{
-                          fontSize: "10px",
-                          padding: "1px 6px",
-                          backgroundColor: statusBg,
-                          color: statusColor,
-                          borderRadius: "4px",
-                          fontWeight: 600,
-                          textTransform: "uppercase",
-                        }}
-                      >
-                        {idx.status}
-                      </span>
+                  <div key={idx.id || idx.collection_name} className="rs-palette-index-card">
+                    <div className="rs-palette-index-head">
+                      <span className="rs-palette-index-name">{idx.collection_name}</span>
+                      <span className={`rs-theme-badge ${badgeClass}`}>{idx.status}</span>
                     </div>
 
-                    <div style={{ fontSize: "11px", color: "#94a3b8" }}>
-                      Model: <span style={{ color: "#38bdf8" }}>{idx.embedder_model}</span> (dim {idx.dimension})
+                    <div className="rs-palette-index-meta">
+                      Model: <span className="rs-palette-index-model">{idx.embedder_model}</span>{" "}
+                      (dim {idx.dimension})
                     </div>
 
-                    <div style={{ fontSize: "11px", color: "#64748b" }}>
-                      {idx.chunk_count} chunks • {idx.document_count} docs
+                    <div className="rs-palette-index-stats">
+                      {idx.chunk_count} chunks &bull; {idx.document_count} docs
                     </div>
 
-                    <div style={{ display: "flex", gap: "8px", marginTop: "4px" }}>
+                    <div className="rs-palette-index-actions">
                       {onReindex && (
                         <button
+                          type="button"
                           onClick={() => onReindex(idx.collection_name)}
-                          style={{
-                            flex: 1,
-                            padding: "4px",
-                            backgroundColor: "#1e293b",
-                            border: "1px solid #334155",
-                            borderRadius: "4px",
-                            color: "#38bdf8",
-                            fontSize: "11px",
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            gap: "4px",
-                            cursor: "pointer",
-                          }}
+                          className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm rs-palette-index-reindex"
                         >
-                          <RefreshCw size={11} /> Re-index
+                          <RefreshCw size={11} aria-hidden="true" />
+                          Re-index
                         </button>
                       )}
                       {onDeleteIndex && (
@@ -646,17 +440,9 @@ export const LeftRail: React.FC<LeftRailProps> = React.memo(({
                           aria-label={`Delete index ${idx.collection_name}`}
                           title={`Delete index ${idx.collection_name}`}
                           onClick={() => onDeleteIndex(idx.collection_name)}
-                          style={{
-                            padding: "4px 8px",
-                            backgroundColor: "#1e293b",
-                            border: "1px solid #334155",
-                            borderRadius: "4px",
-                            color: "#ef4444",
-                            fontSize: "11px",
-                            cursor: "pointer",
-                          }}
+                          className="rs-wf-icon-btn is-danger"
                         >
-                          <Trash2 size={11} aria-hidden="true" />
+                          <Trash2 size={12} aria-hidden="true" />
                         </button>
                       )}
                     </div>

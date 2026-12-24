@@ -8,6 +8,7 @@ import type {
   SubscribeRunEventsOptions,
 } from "../types";
 import {
+  MAX_LIVE_EVENTS,
   buildGraphDefinition,
   buildRunFlowSnapshot,
   createInitialModeRunStates,
@@ -75,6 +76,7 @@ export interface LaunchRunParams {
   workflowName: string;
   queryText?: string;
   replaceRunId?: string;
+  recordChatTurn?: boolean;
   fromNodeId?: string;
   bypassCache?: boolean;
   draftBackupOnReject?: string;
@@ -399,6 +401,9 @@ export class RunController {
     if (isPending) {
       const existing = this.buffers.get(runId) ?? { runId, tokens: [], events: [] };
       existing.events.push(event);
+      if (existing.events.length > MAX_LIVE_EVENTS) {
+        existing.events.splice(0, existing.events.length - MAX_LIVE_EVENTS);
+      }
       if (event.type === "token") {
         const tok = extractTokenText(event.data);
         if (tok !== null) existing.tokens.push(tok);
@@ -410,6 +415,9 @@ export class RunController {
     if (event.type === "token") {
       const existing = this.buffers.get(runId) ?? { runId, tokens: [], events: [] };
       existing.events.push(event);
+      if (existing.events.length > MAX_LIVE_EVENTS) {
+        existing.events.splice(0, existing.events.length - MAX_LIVE_EVENTS);
+      }
       const tok = extractTokenText(event.data);
       if (tok !== null) existing.tokens.push(tok);
       this.buffers.set(runId, existing);
@@ -682,6 +690,7 @@ export class RunController {
       workflowName,
       queryText = "",
       replaceRunId,
+      recordChatTurn = true,
       fromNodeId,
       bypassCache = false,
       draftBackupOnReject,
@@ -782,6 +791,7 @@ export class RunController {
                 snapshot,
                 submittedQuery: snapshotQueryText,
                 replaceRunId,
+                recordChatTurn,
                 nodeCount: graphDef.nodes.length,
                 startedAt,
                 initialEvents: buffered,
@@ -825,6 +835,7 @@ export class RunController {
         snapshot,
         submittedQuery: snapshotQueryText,
         replaceRunId,
+        recordChatTurn,
         nodeCount: graphDef.nodes.length,
         startedAt,
         initialEvents: buffered,

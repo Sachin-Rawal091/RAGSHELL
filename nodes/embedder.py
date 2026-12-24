@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -79,6 +79,33 @@ class LiteLLMEmbedderConfig(BaseModel):
             "a tokenizer)"
         ),
     )
+    nomic_prefix_role: Literal["auto", "query", "document"] = Field(
+        default="auto",
+        description=(
+            "Prefix role for nomic-embed-* models: 'auto' uses 'search_query: ' for query "
+            "inputs and 'search_document: ' for chunks; override to benchmark HyDE passages."
+        ),
+    )
+
+
+NOMIC_PREFIX_SCHEME = "nomic_search_v1"
+
+
+def _is_nomic_embed_model(model: str) -> bool:
+    return "nomic-embed" in (model or "").lower()
+
+
+def _apply_nomic_prefix(texts: list[str], *, role: Literal["query", "document"]) -> list[str]:
+    """Prepend Nomic task prefix without double-prefixing or mutating caller objects."""
+    prefix = "search_query: " if role == "query" else "search_document: "
+    out: list[str] = []
+    for text in texts:
+        stripped = text.lstrip()
+        if stripped.lower().startswith(("search_query:", "search_document:")):
+            out.append(text)
+        else:
+            out.append(f"{prefix}{text}")
+    return out
 
 
 LITELLM_EMBEDDER_MANIFEST = NodeManifest(
@@ -215,11 +242,15 @@ async def litellm_embedder_run(
                 or f"Provider {resolved_provider!r} does not support embeddings."
             )
     resolved_model = str(resolved.get("model") or cfg.model)
+    prefix_scheme = NOMIC_PREFIX_SCHEME if _is_nomic_embed_model(resolved_model) else ""
 
     texts: list[str] = []
+    is_query_input = True
     if "query" in inputs and str(inputs["query"] or "").strip():
         texts = [str(inputs["query"])]
+        is_query_input = True
     elif "chunks" in inputs:
+        is_query_input = False
         chunks = inputs["chunks"] or []
         if not chunks:
             fp = EmbeddingFingerprint(
@@ -227,6 +258,7 @@ async def litellm_embedder_run(
                 embedder_model=resolved_model,
                 dimension=cfg.dimension,
                 chunker_hash=cfg.chunker_hash,
+                prefix_scheme=prefix_scheme,
             )
             return {
                 "embeddings": {
@@ -252,6 +284,7 @@ async def litellm_embedder_run(
                 embedder_model=resolved_model,
                 dimension=cfg.dimension,
                 chunker_hash=cfg.chunker_hash,
+                prefix_scheme=prefix_scheme,
             )
             return {
                 "embeddings": {
@@ -275,6 +308,7 @@ async def litellm_embedder_run(
                 embedder_model=resolved_model,
                 dimension=cfg.dimension,
                 chunker_hash=cfg.chunker_hash,
+                prefix_scheme=prefix_scheme,
             )
             return {
                 "embeddings": {
@@ -283,6 +317,15 @@ async def litellm_embedder_run(
                 }
             }
         texts = [raw_query]
+        is_query_input = True
+
+    if prefix_scheme:
+        effective_role: Literal["query", "document"] = (
+            cfg.nomic_prefix_role
+            if cfg.nomic_prefix_role != "auto"
+            else ("query" if is_query_input else "document")
+        )
+        texts = _apply_nomic_prefix(texts, role=effective_role)
 
     total_chars = sum(len(t) for t in texts)
     if len(texts) > 25 or total_chars > 15_000:
@@ -379,6 +422,7 @@ async def litellm_embedder_run(
         embedder_model=resolved_model,
         dimension=detected_dim,
         chunker_hash=chunker_hash,
+        prefix_scheme=prefix_scheme,
     )
 
     return {

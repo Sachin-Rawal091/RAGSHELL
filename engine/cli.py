@@ -64,18 +64,17 @@ def run(graph_file: Path, user_input: str, db_path: str) -> None:
     graph = GraphDefinition.model_validate(raw)
 
     registry = _default_registry()
-    store = RunStore(db_path)
+    with RunStore(db_path) as store:
+        executor = Executor(graph, registry, store)
 
-    executor = Executor(graph, registry, store)
-
-    try:
-        result = executor.compile_and_run(
-            inputs={"query": user_input},
-            emit=_print_event,
-        )
-    except Exception as exc:
-        click.echo(f"Error: {exc}", err=True)
-        sys.exit(1)
+        try:
+            result = executor.compile_and_run(
+                inputs={"query": user_input},
+                emit=_print_event,
+            )
+        except Exception as exc:
+            click.echo(f"Error: {exc}", err=True)
+            sys.exit(1)
 
     # Print the answer — look for any key ending with ``__answer``.
     for key, value in result.items():
@@ -177,9 +176,10 @@ def serve(
         require_boot_nonce=require_boot_nonce,
     )
 
-    warmup_timer = threading.Timer(0.35, _warmup_runtime)
-    warmup_timer.daemon = True
-    warmup_timer.start()
+    if (os.environ.get("RAGSHELL_EAGER_WARMUP") or "").strip() == "1":
+        warmup_timer = threading.Timer(0.35, _warmup_runtime)
+        warmup_timer.daemon = True
+        warmup_timer.start()
 
     ready_line = json.dumps({"port": actual_port, "host": host, "pid": os.getpid()})
     click.echo(f"RAGSHELL_ENGINE_READY {ready_line}")
@@ -192,6 +192,7 @@ def serve(
         server.run(sockets=[sock])
     finally:
         sock.close()
+        store.close()
 
 
 if __name__ == "__main__":

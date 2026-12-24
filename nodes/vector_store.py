@@ -8,14 +8,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from engine.contracts import PortType, VectorStoreDescriptor, VectorStoreInterface
+from engine.contracts import (
+    EmbeddingFingerprint,
+    FingerprintMismatchError,
+    Modality,
+    PortType,
+    VectorStoreDescriptor,
+    VectorStoreInterface,
+)
+from engine.events import RunEvent, RunEventType
 from engine.manifest import NodeCategory, NodeManifest, PortDef
 from engine.paths import resolve_lancedb_uri
 from engine.registry import RunContext, lazy_import_attr
@@ -24,6 +33,8 @@ from engine.security import (
     validate_filter_column,
     validate_resource_id,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _get_lancedb() -> Any:
@@ -147,10 +158,29 @@ class LanceDBStore(VectorStoreInterface):
         """Drop the backing LanceDB table if it exists."""
         return await asyncio.to_thread(self._drop_table_sync)
 
+    def _ensure_fts_index_sync(self, tbl: Any, *, replace: bool = False) -> bool:
+        """Create or refresh a native Rust LanceDB FTS index on the ``text`` column."""
+        try:
+            from lancedb.index import FTS
+
+            available = {f.name for f in tbl.schema}
+            if "text" not in available:
+                return False
+            tbl.create_index("text", config=FTS(with_position=False), replace=replace)
+            return True
+        except Exception as exc:
+            logger.warning(
+                "Could not build LanceDB FTS index on table '%s': %s",
+                self.table_name,
+                exc,
+            )
+            return False
+
     def _upsert_sync(self, rows: list[dict[str, Any]]) -> None:
         tbl = self._open_existing_table_sync(use_cache=False)
         if tbl is None:
             created = self._db.create_table(self.table_name, data=rows)
+            self._ensure_fts_index_sync(created, replace=True)
             _cache_table_handle(self._norm_uri, self.table_name, created)
             return
 
@@ -164,6 +194,7 @@ class LanceDBStore(VectorStoreInterface):
                 data=rows,
                 mode="overwrite",
             )
+            self._ensure_fts_index_sync(created, replace=True)
             _cache_table_handle(self._norm_uri, self.table_name, created)
             return
 
@@ -173,6 +204,7 @@ class LanceDBStore(VectorStoreInterface):
             .when_not_matched_insert_all()
             .execute(rows)
         )
+        self._ensure_fts_index_sync(tbl, replace=True)
         _cache_table_handle(self._norm_uri, self.table_name, tbl)
 
     async def upsert(self, rows: list[dict[str, Any]]) -> None:
@@ -186,12 +218,13 @@ class LanceDBStore(VectorStoreInterface):
         vector: list[float],
         k: int,
         filter: dict[str, Any] | None = None,
+        metric: Literal["cosine", "l2", "dot"] = "cosine",
     ) -> list[dict[str, Any]]:
         tbl = self._open_existing_table_sync()
         if tbl is None:
             return []
         try:
-            q = tbl.search(vector).limit(k)
+            q = tbl.search(vector).metric(metric).limit(k)
             if filter:
                 q = q.where(_build_filter_expr(filter))
             return q.to_list()
@@ -200,7 +233,7 @@ class LanceDBStore(VectorStoreInterface):
             tbl = self._open_existing_table_sync(use_cache=False)
             if tbl is None:
                 return []
-            q = tbl.search(vector).limit(k)
+            q = tbl.search(vector).metric(metric).limit(k)
             if filter:
                 q = q.where(_build_filter_expr(filter))
             return q.to_list()
@@ -210,8 +243,57 @@ class LanceDBStore(VectorStoreInterface):
         vector: list[float],
         k: int,
         filter: dict[str, Any] | None = None,
+        metric: Literal["cosine", "l2", "dot"] = "cosine",
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._query_sync, vector, k, filter)
+        return await asyncio.to_thread(self._query_sync, vector, k, filter, metric)
+
+    def search_fts_sync(
+        self,
+        query: str,
+        k: int,
+        filter: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Run native Rust LanceDB full-text BM25 search across the entire table."""
+        q_str = str(query or "").strip()
+        if not q_str:
+            return []
+        tbl = self._open_existing_table_sync()
+        if tbl is None:
+            return []
+
+        def _exec(active_tbl: Any) -> list[dict[str, Any]]:
+            q = active_tbl.search(q_str, query_type="fts").limit(k)
+            if filter:
+                q = q.where(_build_filter_expr(filter))
+            return q.to_list()
+
+        try:
+            rows = _exec(tbl)
+        except Exception:
+            _invalidate_table_handle(self._norm_uri, self.table_name)
+            tbl = self._open_existing_table_sync(use_cache=False)
+            if tbl is None:
+                return []
+            # Lazily build FTS index for legacy tables that predate Stage 2.
+            self._ensure_fts_index_sync(tbl, replace=True)
+            rows = _exec(tbl)
+
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            raw_score = float(item.get("_score") or 0.0)
+            item["bm25_score"] = round(raw_score, 4)
+            item["_distance"] = round(1.0 / (1.0 + max(0.0, raw_score)), 4)
+            results.append(item)
+        return results
+
+    async def search_fts(
+        self,
+        query: str,
+        k: int,
+        filter: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.search_fts_sync, query, k, filter)
 
     def _delete_sync(self, filter: dict[str, Any]) -> None:
         tbl = self._open_existing_table_sync()
@@ -317,6 +399,95 @@ class LanceDBStoreConfig(BaseModel):
     uri: str = Field(default=".ragshell/lancedb", description="Local folder for LanceDB data")
     table_name: str = Field(default="default_table", description="Table name for vector storage")
     top_k: int = Field(default=4, ge=1, le=50)
+    metric: Literal["cosine", "l2", "dot"] = Field(
+        default="cosine",
+        description="Distance metric for query mode",
+    )
+
+
+def validate_index_fingerprint(
+    table_name: str,
+    index_record: dict[str, Any] | None,
+    query_fp: dict[str, Any],
+    *,
+    query_dim: int,
+    ctx: RunContext,
+) -> None:
+    """Validate dimension, model, prefix_scheme (blocking), and chunker_hash (advisory)."""
+    if not index_record:
+        return
+
+    q_model = query_fp.get("embedder_model")
+    q_dim = query_fp.get("dimension") or query_dim
+    q_chunker = query_fp.get("chunker_hash") or ""
+    q_prefix = query_fp.get("prefix_scheme") or ""
+
+    idx_model = index_record.get("embedder_model")
+    idx_dim = index_record.get("dimension")
+    idx_chunker = index_record.get("chunker_hash") or ""
+    idx_prefix = index_record.get("prefix_scheme") or ""
+
+    expected_fp = EmbeddingFingerprint(
+        modality=Modality.TEXT,
+        embedder_model=idx_model or "unknown",
+        dimension=idx_dim or 0,
+        chunker_hash=idx_chunker,
+        prefix_scheme=idx_prefix,
+    )
+    actual_fp = EmbeddingFingerprint(
+        modality=Modality.TEXT,
+        embedder_model=q_model or "unknown",
+        dimension=q_dim or 0,
+        chunker_hash=q_chunker,
+        prefix_scheme=q_prefix,
+    )
+
+    # 1. Dimension mismatch
+    if idx_dim and q_dim and idx_dim != q_dim:
+        raise FingerprintMismatchError(
+            f"Embedding dimension mismatch on index '{table_name}': "
+            f"index was created with dimension {idx_dim} ({idx_model}), "
+            f"but query uses dimension {q_dim} ({q_model}). "
+            f"Please re-index your documents or match the query embedder.",
+            expected=expected_fp,
+            actual=actual_fp,
+        )
+
+    # 2. Model mismatch
+    if idx_model and q_model and idx_model != q_model:
+        raise FingerprintMismatchError(
+            f"Embedding model mismatch on index '{table_name}': "
+            f"index was created with model '{idx_model}' (dim {idx_dim}), "
+            f"but query uses '{q_model}' (dim {q_dim}). "
+            f"Please re-index your documents or match the query embedder.",
+            expected=expected_fp,
+            actual=actual_fp,
+        )
+
+    # 3. Prefix scheme mismatch (e.g. legacy unprefixed Nomic vs nomic_search_v1)
+    if idx_prefix != q_prefix:
+        raise FingerprintMismatchError(
+            f"Embedding prefix scheme mismatch on index '{table_name}': "
+            f"index was created with prefix_scheme='{idx_prefix or 'none'}' ({idx_model}), "
+            f"but query uses prefix_scheme='{q_prefix or 'none'}' ({q_model}). "
+            f"Delete index '{table_name}' and re-ingest all documents.",
+            expected=expected_fp,
+            actual=actual_fp,
+        )
+
+    # 4. Chunker hash advisory (e.g. token-v1 / recursive-v1 vs v2 upgrade)
+    if idx_chunker and q_chunker and idx_chunker != q_chunker:
+        ctx.emit(
+            RunEvent(
+                type=RunEventType.PROGRESS,
+                node_id=ctx.node_id,
+                data=(
+                    f"Index '{table_name}' chunker_hash ({idx_chunker}) differs "
+                    f"from active query chunker_hash ({q_chunker}); consider "
+                    "re-indexing for consistent chunk boundaries and citations."
+                ),
+            )
+        )
 
 
 LANCEDB_STORE_MANIFEST = NodeManifest(
@@ -383,10 +554,41 @@ async def lancedb_store_run(
                 }
             )
 
+        fp = embeddings_data.get("fingerprint") or {}
+        incoming_prefix_scheme = fp.get("prefix_scheme") or ""
+
+        # Block partial re-ingest across prefix schemes (including orphan tables with no record).
+        table_exists = await asyncio.to_thread(store._table_exists)
+        existing_record = ctx.store.get_index_record(cfg.table_name) if ctx.store else None
+        if table_exists:
+            old_scheme = (existing_record or {}).get("prefix_scheme") or ""
+            if old_scheme != incoming_prefix_scheme:
+                raise FingerprintMismatchError(
+                    f"Cannot ingest into existing index '{cfg.table_name}': "
+                    f"existing table uses prefix_scheme='{old_scheme or 'none'}' "
+                    f"but incoming embeddings use prefix_scheme="
+                    f"'{incoming_prefix_scheme or 'none'}'. "
+                    f"Delete index '{cfg.table_name}' and re-ingest all documents to avoid "
+                    "mixing prefixed and unprefixed vectors.",
+                    expected=EmbeddingFingerprint(
+                        modality=Modality.TEXT,
+                        embedder_model=(existing_record or {}).get("embedder_model") or "unknown",
+                        dimension=int((existing_record or {}).get("dimension") or 0),
+                        chunker_hash=(existing_record or {}).get("chunker_hash") or "",
+                        prefix_scheme=old_scheme,
+                    ),
+                    actual=EmbeddingFingerprint(
+                        modality=Modality.TEXT,
+                        embedder_model=fp.get("embedder_model") or "unknown",
+                        dimension=int(fp.get("dimension") or (len(vectors[0]) if vectors else 0)),
+                        chunker_hash=fp.get("chunker_hash") or "",
+                        prefix_scheme=incoming_prefix_scheme,
+                    ),
+                )
+
         await store.upsert(rows)
 
         # Record index fingerprint in SQLite store (D10, Hard Rule 7)
-        fp = embeddings_data.get("fingerprint") or {}
         if ctx.store:
             doc_count = len({r.get("asset_id") for r in rows if r.get("asset_id")})
             ctx.store.save_index_record(
@@ -398,6 +600,7 @@ async def lancedb_store_run(
                 document_count=doc_count,
                 chunk_count=len(rows),
                 uri=canon_uri,
+                prefix_scheme=incoming_prefix_scheme,
             )
 
         trace_rows = [
@@ -415,7 +618,16 @@ async def lancedb_store_run(
     # Query mode: incoming query embeddings exist
     if vectors and len(vectors) > 0:
         query_vector = vectors[0]
-        results = await store.query(query_vector, k=cfg.top_k)
+        if ctx.store:
+            index_record = ctx.store.get_index_record(cfg.table_name)
+            validate_index_fingerprint(
+                cfg.table_name,
+                index_record,
+                embeddings_data.get("fingerprint") or {},
+                query_dim=len(query_vector),
+                ctx=ctx,
+            )
+        results = await store.query(query_vector, k=cfg.top_k, metric=cfg.metric)
         return {"context": results}
 
     return {"context": []}

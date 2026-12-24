@@ -53,8 +53,23 @@ models = {
     "config_loop_node.json": LoopNodeConfig,
 }
 
-for filename, model_cls in models.items():
-    schema = model_cls.model_json_schema()
-    target = SCHEMAS_DIR / filename
-    target.write_text(json.dumps(schema, indent=2) + "\n")
-    print(f"Exported: {target}")
+
+def export_all(output_dir: Path = SCHEMAS_DIR) -> list[Path]:
+    """Export all Pydantic JSON schemas into *output_dir* and return written paths."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    for filename, model_cls in models.items():
+        schema = model_cls.model_json_schema()
+        target = output_dir / filename
+        target.write_text(json.dumps(schema, indent=2) + "\n", encoding="utf-8")
+        written.append(target)
+        print(f"Exported: {target}")
+    return written
+
+
+def main() -> None:
+    export_all()
+
+
+if __name__ == "__main__":
+    main()

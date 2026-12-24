@@ -1,6 +1,12 @@
 {
   "version": 1,
   "skills": {
+    "napkin": {
+      "source": "github/awesome-copilot",
+      "sourceType": "github",
+      "skillPath": "skills/napkin/SKILL.md",
+      "computedHash": "333e4b2870be463bb1bdc84862d152800c44ccbfe3758157b8cbee9c2538db7a"
+    },
     "performance-optimization": {
       "source": "addyosmani/agent-skills",
       "sourceType": "github",
@@ -18,6 +24,18 @@
       "sourceType": "github",
       "skillPath": "skills/requesting-code-review/SKILL.md",
       "computedHash": "acfbd9ddcef34bbf414cba4091f7595688dd0da4ba814a39774d6a6a0e8f870e"
+    },
+    "reuse-before-build": {
+      "source": "Ai-Eastern/reuse-before-build",
+      "sourceType": "github",
+      "skillPath": "skills/reuse-before-build/SKILL.md",
+      "computedHash": "1eba61b4704699f57f1a8f67ef09ce96e259c042813e009c9a46be0b1e080c57"
+    },
+    "security-audit": {
+      "source": "cloudflare/security-audit-skill",
+      "sourceType": "github",
+      "skillPath": "skills/security-audit/SKILL.md",
+      "computedHash": "4ec5848818a9c1571164bcfc803ff240352931a762946f57625c909b874305ce"
     },
     "systematic-debugging": {
       "source": "obra/superpowers",

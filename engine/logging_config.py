@@ -186,6 +186,16 @@ def resolve_log_directory(explicit_dir: Path | str | None = None) -> Path:
     return (resolve_runtime_paths().data_dir / "logs").resolve()
 
 
+def _chmod_owner_only(path: Path, mode: int) -> None:
+    """Apply restrictive POSIX permissions (best effort; no-op on Windows)."""
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def _attach_rotating_handler(
     target_logger: logging.Logger,
     *,
@@ -211,6 +221,7 @@ def _attach_rotating_handler(
         backupCount=LOG_BACKUP_COUNT,
         encoding="utf-8",
     )
+    _chmod_owner_only(log_file, 0o600)
     handler.setLevel(level)
     handler.addFilter(redacting_filter)
     handler.setFormatter(formatter)
@@ -227,6 +238,7 @@ def configure_logging(
     """Attach a 5 MiB x 5 rotating, secret-redacting file handler safely without duplication."""
     target_dir = resolve_log_directory(log_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
+    _chmod_owner_only(target_dir, 0o700)
     log_file = target_dir / "ragshell-engine.log"
 
     canonical_target = str(log_file.resolve())

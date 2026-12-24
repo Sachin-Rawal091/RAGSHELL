@@ -50,7 +50,16 @@ uv run ragshell run graph.json --input "your question"
 | `RAGSHELL_MAX_RUNS` | unset (disabled) | Optional count-based automatic historical run pruning |
 | `RAGSHELL_ENABLE_DOCS` | unset (`0`) | Set to `1` to enable FastAPI `/docs`, `/redoc`, and `/openapi.json` |
 
+## Supported Platforms
+
+- **Windows 10/11 (x64):** Primary tested runtime.
+- **macOS / Linux:** Cross-platform storage, signal, and packaging code paths exist, but live runtime verification on macOS and Linux is pending before GA release.
+
+> **Legacy DB note:** Earlier development runs created `ragshell.db` inside the repository root. Automatic migration copies it non-destructively into the OS `userData` directory (`%APPDATA%\Ragshell\ragshell.db` on Windows). You may archive or delete the repo-root `ragshell.db` once verified.
+
 ## Documentation
 
 - [Security Policy & Trust Boundaries](SECURITY.md)
+- [Privacy & Local Data Handling](PRIVACY.md)
+- [Release & Packaging Guide](docs/RELEASE.md)
 - [Changelog](CHANGELOG.md)

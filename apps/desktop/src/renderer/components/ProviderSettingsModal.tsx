@@ -136,9 +136,9 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
 
   const baseUrlField = (
     <div style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
-      <label style={{ fontSize: "12px", color: "#cbd5e1", fontWeight: 500 }}>
+      <label style={{ fontSize: "12px", color: "var(--text-secondary)", fontWeight: 500 }}>
         Endpoint Base URL{" "}
-        <span style={{ color: "#64748b", fontSize: "11px" }}>
+        <span style={{ color: "var(--text-muted)", fontSize: "11px" }}>
           {showDirectBaseUrl ? "(local / custom endpoint)" : "(optional proxy / gateway override)"}
         </span>
       </label>
@@ -148,11 +148,11 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
         value={baseUrl}
         onChange={(e) => setBaseUrl(e.target.value)}
         style={{
-          backgroundColor: "#0f172a",
-          border: "1px solid #334155",
+          backgroundColor: "var(--bg-primary)",
+          border: "1px solid var(--border-subtle)",
           borderRadius: "6px",
           padding: "7px 10px",
-          color: "#f8fafc",
+          color: "var(--text-primary)",
           fontSize: "13px",
         }}
       />
@@ -368,13 +368,13 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
         style={{
           width: "min(860px, 100%)",
           maxHeight: "86vh",
-          backgroundColor: "#1e293b",
-          border: "1px solid #334155",
+          backgroundColor: "var(--surface-elevated)",
+          border: "1px solid var(--border-subtle)",
           borderRadius: "12px",
           display: "flex",
           flexDirection: "column",
           overflow: "hidden",
-          color: "#f8fafc",
+          color: "var(--text-primary)",
           boxShadow: "0 20px 50px rgba(0, 0, 0, 0.55)",
         }}
       >
@@ -382,15 +382,15 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
         <div
           style={{
             padding: "14px 18px",
-            backgroundColor: "#0f172a",
-            borderBottom: "1px solid #334155",
+            backgroundColor: "var(--bg-primary)",
+            borderBottom: "1px solid var(--border-subtle)",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-            <KeyRound size={18} color="#38bdf8" aria-hidden="true" />
+            <KeyRound size={18} color="var(--accent-primary)" aria-hidden="true" />
             <div>
               <h2
                 id="providers-modal-title"
@@ -398,7 +398,7 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
               >
                 Hybrid Providers & API Keys
               </h2>
-              <div style={{ fontSize: "11px", color: "#94a3b8" }}>
+              <div style={{ fontSize: "11px", color: "var(--text-secondary)" }}>
                 Mix Local Ollama & Cloud providers (Gemini, Groq, OpenAI, Anthropic, OpenRouter) via OS Keychain or .env
               </div>
             </div>
@@ -415,9 +415,9 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                 alignItems: "center",
                 gap: "5px",
                 padding: "5px 10px",
-                backgroundColor: "#334155",
-                color: "#e2e8f0",
-                border: "1px solid #475569",
+                backgroundColor: "var(--border-subtle)",
+                color: "var(--text-primary)",
+                border: "1px solid color-mix(in srgb, var(--text-secondary) 55%, var(--border-subtle))",
                 borderRadius: "6px",
                 fontSize: "11px",
                 fontWeight: 600,
@@ -434,7 +434,7 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
               style={{
                 background: "none",
                 border: "none",
-                color: "#94a3b8",
+                color: "var(--text-secondary)",
                 cursor: "pointer",
                 padding: "6px",
                 borderRadius: "6px",
@@ -452,8 +452,8 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
           <div
             style={{
               width: "255px",
-              backgroundColor: "#0f172a",
-              borderRight: "1px solid #334155",
+              backgroundColor: "var(--bg-primary)",
+              borderRight: "1px solid var(--border-subtle)",
               padding: "12px",
               display: "flex",
               flexDirection: "column",
@@ -464,11 +464,11 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
             <div
               style={{
                 fontSize: "10px",
-                color: "#94a3b8",
+                color: "var(--text-secondary)",
                 padding: "6px 8px",
-                backgroundColor: "#1e293b",
+                backgroundColor: "var(--surface-elevated)",
                 borderRadius: "6px",
-                border: "1px solid #334155",
+                border: "1px solid var(--border-subtle)",
                 lineHeight: 1.4,
               }}
             >
@@ -479,12 +479,12 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
               <div>
                 <strong>OS Keychain:</strong>{" "}
                 {keychainCorruptedError ? (
-                  <span style={{ color: "#f87171" }}>
+                  <span style={{ color: "var(--status-error)" }}>
                     Store corrupted (failed closed — restore backup or re-save keys)
                   </span>
                 ) : keychainReady ? (
                   keychainWeakFallback ? (
-                    <span style={{ color: "#fbbf24" }}>
+                    <span style={{ color: "var(--status-warning)" }}>
                       Weak fallback ({keychainBackend || "basic_text"} — unlock Secret Service keyring; avoid storing keys)
                     </span>
                   ) : (
@@ -514,9 +514,9 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                     textAlign: "left",
                     padding: "9px 10px",
                     borderRadius: "7px",
-                    border: isSelected ? "1px solid #38bdf8" : "1px solid #334155",
-                    backgroundColor: isSelected ? "rgba(56, 189, 248, 0.12)" : "#1e293b",
-                    color: "#f8fafc",
+                    border: isSelected ? "1px solid var(--accent-primary)" : "1px solid var(--border-subtle)",
+                    backgroundColor: isSelected ? "rgba(56, 189, 248, 0.12)" : "var(--surface-elevated)",
+                    color: "var(--text-primary)",
                     cursor: "pointer",
                     display: "flex",
                     flexDirection: "column",
@@ -540,7 +540,7 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                       {badge.label}
                     </span>
                   </div>
-                  <div style={{ fontSize: "10px", color: "#94a3b8", fontFamily: "monospace" }}>
+                  <div style={{ fontSize: "10px", color: "var(--text-secondary)", fontFamily: "monospace" }}>
                     {prof.id}
                   </div>
                 </button>
@@ -558,9 +558,9 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                 gap: "6px",
                 padding: "8px 10px",
                 borderRadius: "7px",
-                border: creatingCustom ? "1px solid #38bdf8" : "1px dashed #475569",
+                border: creatingCustom ? "1px solid var(--accent-primary)" : "1px dashed color-mix(in srgb, var(--text-secondary) 55%, var(--border-subtle))",
                 backgroundColor: creatingCustom ? "rgba(56, 189, 248, 0.12)" : "transparent",
-                color: "#38bdf8",
+                color: "var(--accent-primary)",
                 fontSize: "12px",
                 fontWeight: 600,
                 cursor: "pointer",
@@ -590,7 +590,7 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                     : activeSpec?.label || activeProfile?.id}
                 </h3>
                 {activeSpec && (
-                  <div style={{ fontSize: "12px", color: "#94a3b8", marginTop: "4px" }}>
+                  <div style={{ fontSize: "12px", color: "var(--text-secondary)", marginTop: "4px" }}>
                     <span>
                       LLM: {activeSpec.supports_chat ? "Supported" : "No"} • Embeddings:{" "}
                       {activeSpec.supports_embeddings ? "Supported" : "Chat Only"}
@@ -617,7 +617,7 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                     backgroundColor: "rgba(239, 68, 68, 0.14)",
                     border: "1px solid rgba(239, 68, 68, 0.4)",
                     borderRadius: "6px",
-                    color: "#fca5a5",
+                    color: "var(--status-error)",
                     fontSize: "11px",
                     cursor: "pointer",
                   }}
@@ -636,7 +636,7 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                   border: "1px solid rgba(245, 158, 11, 0.35)",
                   borderRadius: "6px",
                   fontSize: "12px",
-                  color: "#fde68a",
+                  color: "var(--status-warning)",
                 }}
               >
                 {activeSpec.embedding_note}
@@ -646,7 +646,7 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
             {creatingCustom && (
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
                 <div style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
-                  <label style={{ fontSize: "12px", color: "#cbd5e1", fontWeight: 500 }}>
+                  <label style={{ fontSize: "12px", color: "var(--text-secondary)", fontWeight: 500 }}>
                     Profile ID
                   </label>
                   <input
@@ -655,17 +655,17 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                     value={customId}
                     onChange={(e) => setCustomId(e.target.value)}
                     style={{
-                      backgroundColor: "#0f172a",
-                      border: "1px solid #334155",
+                      backgroundColor: "var(--bg-primary)",
+                      border: "1px solid var(--border-subtle)",
                       borderRadius: "6px",
                       padding: "7px 10px",
-                      color: "#f8fafc",
+                      color: "var(--text-primary)",
                       fontSize: "13px",
                     }}
                   />
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
-                  <label style={{ fontSize: "12px", color: "#cbd5e1", fontWeight: 500 }}>
+                  <label style={{ fontSize: "12px", color: "var(--text-secondary)", fontWeight: 500 }}>
                     Provider Adapter
                   </label>
                   <select
@@ -678,11 +678,11 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                       setShowAdvancedBaseUrl(false);
                     }}
                     style={{
-                      backgroundColor: "#0f172a",
-                      border: "1px solid #334155",
+                      backgroundColor: "var(--bg-primary)",
+                      border: "1px solid var(--border-subtle)",
                       borderRadius: "6px",
                       padding: "7px 10px",
-                      color: "#f8fafc",
+                      color: "var(--text-primary)",
                       fontSize: "13px",
                     }}
                   >
@@ -703,14 +703,14 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                 <label
                   style={{
                     fontSize: "12px",
-                    color: "#cbd5e1",
+                    color: "var(--text-secondary)",
                     fontWeight: 500,
                     display: "flex",
                     alignItems: "center",
                     gap: "6px",
                   }}
                 >
-                  <ShieldCheck size={13} color="#38bdf8" />
+                  <ShieldCheck size={13} color="var(--accent-primary)" />
                   API Key (stored encrypted in OS Keychain; never saved in SQLite)
                 </label>
                 <div style={{ display: "flex", gap: "8px" }}>
@@ -728,11 +728,11 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                     onChange={(e) => setApiKeyInput(e.target.value)}
                     style={{
                       flex: 1,
-                      backgroundColor: "#0f172a",
-                      border: "1px solid #334155",
+                      backgroundColor: "var(--bg-primary)",
+                      border: "1px solid var(--border-subtle)",
                       borderRadius: "6px",
                       padding: "7px 10px",
-                      color: "#f8fafc",
+                      color: "var(--text-primary)",
                       fontSize: "13px",
                     }}
                   />
@@ -743,9 +743,9 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                       disabled={isSaving}
                       style={{
                         padding: "7px 10px",
-                        backgroundColor: "#334155",
-                        color: "#fca5a5",
-                        border: "1px solid #475569",
+                        backgroundColor: "var(--border-subtle)",
+                        color: "var(--status-error)",
+                        border: "1px solid color-mix(in srgb, var(--text-secondary) 55%, var(--border-subtle))",
                         borderRadius: "6px",
                         fontSize: "12px",
                         cursor: "pointer",
@@ -772,7 +772,7 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                     background: "none",
                     border: "none",
                     padding: "2px 0",
-                    color: baseUrl.trim() ? "#38bdf8" : "#94a3b8",
+                    color: baseUrl.trim() ? "var(--accent-primary)" : "var(--text-secondary)",
                     fontSize: "12px",
                     fontWeight: 500,
                     cursor: "pointer",
@@ -797,8 +797,8 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                   alignItems: "center",
                   gap: "6px",
                   padding: "7px 14px",
-                  backgroundColor: "#2563eb",
-                  color: "#ffffff",
+                  backgroundColor: "var(--accent-primary)",
+                  color: "var(--on-accent)",
                   border: "none",
                   borderRadius: "6px",
                   fontSize: "12px",
@@ -819,9 +819,9 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                   alignItems: "center",
                   gap: "6px",
                   padding: "7px 12px",
-                  backgroundColor: "#334155",
-                  color: "#f8fafc",
-                  border: "1px solid #475569",
+                  backgroundColor: "var(--border-subtle)",
+                  color: "var(--text-primary)",
+                  border: "1px solid color-mix(in srgb, var(--text-secondary) 55%, var(--border-subtle))",
                   borderRadius: "6px",
                   fontSize: "12px",
                   fontWeight: 500,
@@ -841,9 +841,9 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                     alignItems: "center",
                     gap: "6px",
                     padding: "7px 12px",
-                    backgroundColor: "#334155",
-                    color: "#f8fafc",
-                    border: "1px solid #475569",
+                    backgroundColor: "var(--border-subtle)",
+                    color: "var(--text-primary)",
+                    border: "1px solid color-mix(in srgb, var(--text-secondary) 55%, var(--border-subtle))",
                     borderRadius: "6px",
                     fontSize: "12px",
                     fontWeight: 500,
@@ -876,10 +876,10 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                       : "1px solid rgba(56, 189, 248, 0.4)",
                   color:
                     statusMessage.type === "ok"
-                      ? "#6ee7b7"
+                      ? "var(--status-success)"
                       : statusMessage.type === "error"
-                      ? "#fca5a5"
-                      : "#bae6fd",
+                      ? "var(--status-error)"
+                      : "var(--accent-secondary)",
                 }}
               >
                 {statusMessage.text}
@@ -892,11 +892,11 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                 style={{
                   marginTop: "4px",
                   padding: "10px 12px",
-                  backgroundColor: "#0f172a",
-                  border: "1px solid #334155",
+                  backgroundColor: "var(--bg-primary)",
+                  border: "1px solid var(--border-subtle)",
                   borderRadius: "8px",
                   fontSize: "11px",
-                  color: "#cbd5e1",
+                  color: "var(--text-secondary)",
                   display: "flex",
                   flexDirection: "column",
                   gap: "6px",
@@ -919,8 +919,8 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
                         key={modelId}
                         style={{
                           padding: "2px 7px",
-                          backgroundColor: "#1e293b",
-                          border: "1px solid #334155",
+                          backgroundColor: "var(--surface-elevated)",
+                          border: "1px solid var(--border-subtle)",
                           borderRadius: "4px",
                           fontFamily: "monospace",
                           fontSize: "11px",

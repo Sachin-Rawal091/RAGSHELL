@@ -319,3 +319,79 @@ test("createDefaultQueryGraph creates connected default query pipeline", () => {
   assert.equal(g.nodes.length, 6);
   assert.equal(g.edges.length, 6);
 });
+
+test("launch_accepted with recordChatTurn: false keeps chatTurns and draftQuery untouched while updating trace", () => {
+  let states = createInitialModeRunStates();
+  // First turn explicitly submitted from Chat
+  states = routeRunUpdate(states, "query", {
+    type: "request_launch",
+    runId: "chat-run-1",
+    kind: "primary",
+    startedAt: 100,
+  });
+  states = routeRunUpdate(states, "query", {
+    type: "launch_accepted",
+    runId: "chat-run-1",
+    snapshot: makeSnapshot("chat-run-1", "query", "what is standard iq ?"),
+    submittedQuery: "what is standard iq ?",
+    nodeCount: 1,
+    startedAt: 101,
+  });
+  states = routeRunUpdate(states, "query", {
+    type: "ws_event",
+    runId: "chat-run-1",
+    event: { type: "token", data: "StandardIQ answer", seq: 1, timestamp: "t1" },
+  });
+  states = routeRunUpdate(states, "query", {
+    type: "ws_event",
+    runId: "chat-run-1",
+    event: { type: "finished", data: { status: "finished" }, seq: 2, timestamp: "t2" },
+  });
+  states = routeRunUpdate(states, "query", {
+    type: "set_draft_query",
+    draftQuery: "unsent follow-up",
+  });
+  assert.equal(states.query.chatTurns.length, 1);
+
+  // Canvas Run executes with recordChatTurn: false
+  states = routeRunUpdate(states, "query", {
+    type: "request_launch",
+    runId: "canvas-run-2",
+    kind: "primary",
+    startedAt: 200,
+  });
+  states = routeRunUpdate(states, "query", {
+    type: "launch_accepted",
+    runId: "canvas-run-2",
+    snapshot: makeSnapshot("canvas-run-2", "query", "what is standard iq ?"),
+    submittedQuery: "what is standard iq ?",
+    recordChatTurn: false,
+    nodeCount: 1,
+    startedAt: 201,
+  });
+  states = routeRunUpdate(states, "query", {
+    type: "ws_event",
+    runId: "canvas-run-2",
+    event: { type: "started", node_id: "q", seq: 1, timestamp: "t3" },
+  });
+  states = routeRunUpdate(states, "query", {
+    type: "ws_event",
+    runId: "canvas-run-2",
+    event: { type: "token", data: "canvas stream", seq: 2, timestamp: "t4" },
+  });
+  states = routeRunUpdate(states, "query", {
+    type: "ws_event",
+    runId: "canvas-run-2",
+    event: { type: "finished", data: { status: "finished" }, seq: 3, timestamp: "t5" },
+  });
+
+  // Chat history & unsent draft are completely untouched
+  assert.equal(states.query.chatTurns.length, 1);
+  assert.equal(states.query.chatTurns[0].runId, "chat-run-1");
+  assert.equal(states.query.chatTurns[0].answer, "StandardIQ answer");
+  assert.equal(states.query.draftQuery, "unsent follow-up");
+  // While live trace & canvas run state updated normally
+  assert.equal(states.query.latestRunId, "canvas-run-2");
+  assert.equal(states.query.events.length, 3);
+  assert.equal(states.query.streamingAnswer, "canvas stream");
+});

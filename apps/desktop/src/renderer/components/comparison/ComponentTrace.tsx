@@ -22,7 +22,7 @@ export const ComponentTrace: React.FC<ComponentTraceProps> = ({ label, traces })
         {label} Intermediate Component Outputs ({traces.length})
       </h4>
       {traces.length === 0 ? (
-        <div style={{ fontSize: "12px", color: "#64748b" }}>No intermediate node runs recorded.</div>
+        <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>No intermediate node runs recorded.</div>
       ) : (
         traces.map((tr, idx) => {
           const rowKey = `${tr.node_id}:${tr.iteration}:${idx}`;
@@ -68,7 +68,7 @@ export const ComponentTrace: React.FC<ComponentTraceProps> = ({ label, traces })
                 </span>
               </button>
               {tr.error && (
-                <div style={{ padding: "4px 10px 6px", fontSize: "11px", color: "#fca5a5" }}>
+                <div style={{ padding: "4px 10px 6px", fontSize: "11px", color: "var(--status-error)" }}>
                   {tr.error}
                 </div>
               )}

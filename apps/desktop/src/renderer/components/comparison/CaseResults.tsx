@@ -1,5 +1,12 @@
 import React, { useMemo, useState } from "react";
-import { AlertTriangle, CheckCircle2, Layers } from "lucide-react";
+import {
+  AlertTriangle,
+  Award,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Layers,
+} from "lucide-react";
 import type { ComparisonCaseRecord, ComparisonDetail, ComparisonTrialRecord } from "../../types";
 import { formatCostUsd, formatDurationMs } from "../../utils/comparisonUtils";
 import { Badge, Button } from "../ui/primitives";
@@ -46,8 +53,30 @@ export const CaseResults: React.FC<CaseResultsProps> = ({
 
   if (!activeCase) return null;
 
+  const caseWinner = (() => {
+    if (activeCase.judge?.judge_status === "succeeded" && activeCase.judge.winner) {
+      return activeCase.judge.winner;
+    }
+    if (activeCase.deterministic_a && activeCase.deterministic_b) {
+      const d =
+        activeCase.deterministic_b.deterministic_indicator_composite -
+        activeCase.deterministic_a.deterministic_indicator_composite;
+      if (d > 0.5) return "b";
+      if (d < -0.5) return "a";
+    }
+    return "tie";
+  })();
+
+  const caseDelta =
+    activeCase.deterministic_a && activeCase.deterministic_b
+      ? +(
+          activeCase.deterministic_b.deterministic_indicator_composite -
+          activeCase.deterministic_a.deterministic_indicator_composite
+        ).toFixed(1)
+      : null;
+
   const renderSidePanel = (
-    title: string,
+    name: string,
     side: "a" | "b",
     trial: ComparisonTrialRecord | undefined
   ) => {
@@ -61,23 +90,73 @@ export const CaseResults: React.FC<CaseResultsProps> = ({
         : null;
     const tel = (trial?.result?.telemetry ?? {}) as Record<string, unknown>;
     const answerText = trial?.result?.answer ?? "";
+    const isWinner = caseWinner === side;
+    const score =
+      judgeSide?.overall ??
+      det?.deterministic_indicator_composite ??
+      null;
+    const wallMs =
+      op?.median_wall_ms ??
+      (tel.wall_ms as number | undefined) ??
+      trial?.elapsed_ms;
+    const cost =
+      op?.actual_cost_usd ?? (tel.actual_cost_usd as number | undefined);
 
     return (
-      <div className="rs-cmp-subcard" style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
-          <strong style={{ fontSize: "13px" }}>{title}</strong>
-          <Badge
-            tone={
-              trial?.status === "finished"
-                ? "success"
-                : trial?.status === "running" || trial?.status === "pending"
-                ? "info"
-                : "danger"
-            }
-          >
-            {trial?.status === "finished" && <CheckCircle2 size={11} aria-hidden="true" />}
-            {trial?.status ?? "pending"}
-          </Badge>
+      <article
+        className={`rs-cmp-answer-card ${side === "a" ? "is-side-a" : "is-side-b"}`}
+      >
+        <div className="rs-cmp-answer-head">
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+            <span
+              className={`rs-cmp-side-badge ${
+                side === "a" ? "rs-cmp-side-badge-a" : "rs-cmp-side-badge-b"
+              }`}
+            >
+              {side.toUpperCase()}
+            </span>
+            <strong style={{ fontSize: "13.5px" }}>{name}</strong>
+          </div>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+            <Badge
+              tone={
+                trial?.status === "finished"
+                  ? "success"
+                  : trial?.status === "running" || trial?.status === "pending"
+                  ? "info"
+                  : "danger"
+              }
+            >
+              {trial?.status === "finished" && <CheckCircle2 size={11} aria-hidden="true" />}
+              {trial?.status ?? "pending"}
+            </Badge>
+            {isWinner && (
+              <span className="rs-theme-badge rs-theme-badge-success">
+                <Award size={11} aria-hidden="true" />
+                Winner
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Compact Metric Chips */}
+        <div className="rs-cmp-chip-row rs-tabular">
+          {score != null && (
+            <span className={`rs-cmp-metric-chip${isWinner ? " is-winner" : ""}`}>
+              Score: <strong>{Number(score).toFixed(1)}</strong> / 100
+            </span>
+          )}
+          <span className="rs-cmp-metric-chip">
+            {formatDurationMs(wallMs)}
+          </span>
+          <span className="rs-cmp-metric-chip">
+            {formatCostUsd(cost, op?.cost_completeness)}
+          </span>
+          {(trial?.cache_hits ?? 0) > 0 && (
+            <span className="rs-cmp-metric-chip">
+              {trial!.cache_hits} cached
+            </span>
+          )}
         </div>
 
         {trial?.error && (
@@ -91,181 +170,150 @@ export const CaseResults: React.FC<CaseResultsProps> = ({
           {answerText ? (
             answerText
           ) : (
-            <span style={{ color: "#64748b", fontStyle: "italic" }}>
-              {trial?.error ? "No final answer produced due to execution failure." : "(empty answer)"}
+            <span style={{ color: "var(--text-secondary)", fontStyle: "italic" }}>
+              {trial?.error
+                ? "No final answer produced due to execution failure."
+                : "(empty answer)"}
             </span>
           )}
         </div>
 
-        {det && (
-          <div className="rs-cmp-kv-grid rs-tabular">
-            <span>Query Term Overlap</span>
-            <span>{det.query_term_overlap}</span>
-            <span>Context Lexical Overlap</span>
-            <span>{det.answer_context_lexical_overlap ?? "N/A (no context)"}</span>
-            {det.has_reference ? (
-              <>
-                <span>Reference Match</span>
-                <span>{det.reference_match ?? "—"}</span>
-              </>
-            ) : (
-              <>
-                <span>Evidence Coverage Est.</span>
-                <span>{det.evidence_coverage_estimate ?? "Unavailable"} (no ref)</span>
-              </>
-            )}
-          </div>
-        )}
-
         {judgeSide && (
-          <div
-            style={{
-              padding: "8px",
-              borderRadius: "6px",
-              border: "1px solid rgba(167, 139, 250, 0.28)",
-              backgroundColor: "rgba(167, 139, 250, 0.08)",
-              fontSize: "12px",
-            }}
-          >
+          <div className="rs-cmp-judge-note">
             <div className="rs-tabular" style={{ fontWeight: 600, marginBottom: "4px" }}>
-              Blind Judge: {judgeSide.overall}/100 (Rel {judgeSide.relevance} · Gnd{" "}
+              Blind AI Judge: {judgeSide.overall}/100 (Rel {judgeSide.relevance} · Gnd{" "}
               {judgeSide.groundedness} · Cmp {judgeSide.completeness} · Clr {judgeSide.clarity})
             </div>
-            <div style={{ color: "var(--rs-fg-muted)" }}>{judgeSide.reason}</div>
+            <div style={{ color: "var(--text-secondary)" }}>{judgeSide.reason}</div>
           </div>
         )}
 
-        <div className="rs-cmp-kv-grid rs-tabular" style={{ fontSize: "11px", color: "var(--rs-fg-muted)" }}>
-          <span>Run Wall / Elapsed</span>
-          <span>
-            {formatDurationMs(op?.median_wall_ms ?? (tel.wall_ms as number | undefined) ?? trial?.elapsed_ms)}
-          </span>
-          <span>Actual Cost</span>
-          <span>
-            {formatCostUsd(op?.actual_cost_usd ?? (tel.actual_cost_usd as number | undefined), op?.cost_completeness)}
-            {(op?.cache_hits ?? 0) > 0 && op?.estimated_uncached_cost_usd != null
-              ? ` (est uncached ${formatCostUsd(op.estimated_uncached_cost_usd)})`
-              : ""}
-          </span>
-          <span>Cache Hits</span>
-          <span>{trial?.cache_hits ?? 0}</span>
-          {(op?.failing_nodes?.length ?? 0) > 0 && (
-            <>
-              <span>Failing Nodes</span>
-              <span style={{ color: "#fca5a5" }}>{op!.failing_nodes!.join(", ")}</span>
-            </>
-          )}
-        </div>
+        {/* Collapsible Quality Breakdown & Trace */}
+        {det && (
+          <details className="rs-cmp-accordion">
+            <summary>Quality Breakdown</summary>
+            <div className="rs-cmp-kv-grid rs-tabular" style={{ marginTop: "8px", fontSize: "12px" }}>
+              <span style={{ color: "var(--text-secondary)" }}>Query Term Overlap</span>
+              <span>{det.query_term_overlap}</span>
+              <span style={{ color: "var(--text-secondary)" }}>Context Lexical Overlap</span>
+              <span>{det.answer_context_lexical_overlap ?? "N/A (no context)"}</span>
+              {det.has_reference ? (
+                <>
+                  <span style={{ color: "var(--text-secondary)" }}>Reference Match</span>
+                  <span>{det.reference_match ?? "—"}</span>
+                </>
+              ) : (
+                <>
+                  <span style={{ color: "var(--text-secondary)" }}>Evidence Coverage Est.</span>
+                  <span>{det.evidence_coverage_estimate ?? "Unavailable"} (no ref)</span>
+                </>
+              )}
+              {(op?.failing_nodes?.length ?? 0) > 0 && (
+                <>
+                  <span style={{ color: "var(--status-error)" }}>Failing Nodes</span>
+                  <span style={{ color: "var(--status-error)" }}>{op!.failing_nodes!.join(", ")}</span>
+                </>
+              )}
+            </div>
+          </details>
+        )}
 
-        <ComponentTrace label={`Side ${side.toUpperCase()}`} traces={trial?.traces ?? []} />
-      </div>
+        <details className="rs-cmp-accordion">
+          <summary>Node Trace &amp; Timings ({trial?.traces?.length ?? 0} nodes)</summary>
+          <div style={{ marginTop: "8px" }}>
+            <ComponentTrace label={`Side ${side.toUpperCase()}`} traces={trial?.traces ?? []} />
+          </div>
+        </details>
+      </article>
     );
   };
 
   return (
     <section aria-label="Per-Case Final and Component Outputs" className="rs-cmp-card">
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          flexWrap: "wrap",
-          gap: "8px",
-          marginBottom: "12px",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-          <Layers size={15} color="var(--rs-accent)" aria-hidden="true" />
-          <h2 className="rs-cmp-section-title">Case Outputs &amp; Component Traces</h2>
+      {/* Header with Prev/Next + Case Chips */}
+      <div className="rs-cmp-case-bar">
+        <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+          <Layers size={15} color="var(--accent-primary)" aria-hidden="true" />
+          <h2 className="rs-cmp-section-title">Side-by-Side Answers</h2>
+          <div className="rs-cmp-case-stepper">
+            <Button
+              variant="secondary"
+              size="icon"
+              disabled={selectedCaseIndex <= 0}
+              aria-label="Previous test case"
+              onClick={() => onSelectCaseIndex(Math.max(0, selectedCaseIndex - 1))}
+            >
+              <ChevronLeft size={14} aria-hidden="true" />
+            </Button>
+            <span className="rs-tabular" style={{ fontSize: "12px", padding: "0 4px" }}>
+              Case {selectedCaseIndex + 1} of {cases.length}
+            </span>
+            <Button
+              variant="secondary"
+              size="icon"
+              disabled={selectedCaseIndex >= cases.length - 1}
+              aria-label="Next test case"
+              onClick={() => onSelectCaseIndex(Math.min(cases.length - 1, selectedCaseIndex + 1))}
+            >
+              <ChevronRight size={14} aria-hidden="true" />
+            </Button>
+          </div>
         </div>
 
-        <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-          {cases.map((c, idx) => {
-            let caseTag: string = c.status;
-            if (c.judge?.judge_status === "succeeded" && c.judge.winner) {
-              caseTag =
-                c.judge.winner === "a"
-                  ? "A wins"
-                  : c.judge.winner === "b"
-                  ? "B wins"
-                  : "Tie";
-            } else if (c.deterministic_a && c.deterministic_b) {
-              const d =
-                Math.round(
-                  (c.deterministic_b.deterministic_indicator_composite -
-                    c.deterministic_a.deterministic_indicator_composite) *
-                    10
-                ) / 10;
-              caseTag = d > 0 ? `B +${d}` : d < 0 ? `A +${Math.abs(d)}` : "Tie";
-            }
-            return (
-              <Button
-                key={c.id}
-                variant={idx === selectedCaseIndex ? "primary" : "secondary"}
-                size="sm"
-                onClick={() => onSelectCaseIndex(idx)}
-              >
-                #{idx + 1} · {caseTag}
-              </Button>
-            );
-          })}
+        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+          {caseDelta != null && (
+            <span
+              className={`rs-theme-badge ${
+                caseWinner === "b"
+                  ? "rs-theme-badge-success"
+                  : caseWinner === "a"
+                  ? "rs-theme-badge-info"
+                  : "rs-theme-badge-neutral"
+              }`}
+            >
+              {caseWinner === "b"
+                ? `B won (+${Math.abs(caseDelta)} pts)`
+                : caseWinner === "a"
+                ? `A won (+${Math.abs(caseDelta)} pts)`
+                : "Tie"}
+            </span>
+          )}
+          {trialNumbers.length > 1 && (
+            <div className="rs-segmented" role="group" aria-label="Trial selector">
+              {trialNumbers.map((tn) => (
+                <button
+                  key={tn}
+                  type="button"
+                  className={`rs-segmented-btn${tn === effectiveTrialNum ? " is-active" : ""}`}
+                  aria-pressed={tn === effectiveTrialNum}
+                  onClick={() => setSelectedTrialIdx(tn)}
+                >
+                  Trial {tn}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
-      <div
-        style={{
-          padding: "8px 10px",
-          borderRadius: "6px",
-          backgroundColor: "var(--rs-bg)",
-          border: "1px solid var(--rs-border)",
-          marginBottom: "12px",
-          fontSize: "12px",
-        }}
-      >
-        <div>
-          <strong>Query:</strong> {activeCase.query}
+      {/* Question & Expected Answer Card */}
+      <div className="rs-cmp-question-box">
+        <div style={{ fontSize: "14px", fontWeight: 600, color: "var(--text-primary)" }}>
+          {activeCase.query}
         </div>
         {activeCase.expected_answer ? (
-          <div style={{ color: "var(--rs-fg-muted)", marginTop: "4px" }}>
-            <strong>Expected Answer:</strong> {activeCase.expected_answer}
+          <div style={{ color: "var(--text-secondary)", marginTop: "4px", fontSize: "12px" }}>
+            <strong>Expected:</strong> {activeCase.expected_answer}
           </div>
         ) : (
-          <div style={{ color: "#fcd34d", marginTop: "4px", fontSize: "11px" }}>
-            Reference answer absent — reference-based completeness unavailable for this case.
-          </div>
-        )}
-        {trialA && (
-          <div style={{ color: "var(--rs-fg-muted)", marginTop: "4px", fontSize: "11px" }}>
-            Trial {effectiveTrialNum} / {trialNumbers.length} · Order: {trialA.execution_order.toUpperCase()}
-            {trialNumbers.length > 1 && (
-              <span style={{ marginLeft: "8px" }}>
-                {trialNumbers.map((tn) => (
-                  <button
-                    key={tn}
-                    type="button"
-                    onClick={() => setSelectedTrialIdx(tn)}
-                    style={{
-                      marginLeft: "4px",
-                      padding: "1px 6px",
-                      borderRadius: "4px",
-                      border: "1px solid var(--rs-border)",
-                      backgroundColor: tn === effectiveTrialNum ? "var(--rs-primary)" : "transparent",
-                      color: "#fff",
-                      fontSize: "11px",
-                      cursor: "pointer",
-                    }}
-                  >
-                    T{tn}
-                  </button>
-                ))}
-              </span>
-            )}
+          <div style={{ color: "var(--status-warning)", marginTop: "4px", fontSize: "11.5px" }}>
+            No reference answer supplied for this test case.
           </div>
         )}
       </div>
 
       {activeCase.judge?.judge_status === "failed" && (
-        <div role="alert" className="rs-cmp-alert rs-cmp-alert-warning" style={{ marginBottom: "10px" }}>
+        <div role="alert" className="rs-cmp-alert rs-cmp-alert-warning" style={{ marginBottom: "12px" }}>
           <AlertTriangle size={14} aria-hidden="true" />
           <span>
             {activeCase.judge.judge_notice || "Judge unavailable — deterministic indicators shown instead."}
@@ -274,15 +322,10 @@ export const CaseResults: React.FC<CaseResultsProps> = ({
         </div>
       )}
 
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))",
-          gap: "12px",
-        }}
-      >
-        {renderSidePanel(`${comparison.name_a} (Side A)`, "a", trialA)}
-        {renderSidePanel(`${comparison.name_b} (Side B)`, "b", trialB)}
+      {/* Split Answer Cards */}
+      <div className="rs-cmp-chart-grid">
+        {renderSidePanel(comparison.name_a, "a", trialA)}
+        {renderSidePanel(comparison.name_b, "b", trialB)}
       </div>
     </section>
   );

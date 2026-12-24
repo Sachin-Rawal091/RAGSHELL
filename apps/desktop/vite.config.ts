@@ -15,6 +15,7 @@ export default defineConfig({
           if (!id.includes("node_modules")) return undefined;
           if (id.includes("@xyflow")) return "vendor-xyflow";
           if (id.includes("lucide-react")) return "vendor-icons";
+          if (id.includes("echarts") || id.includes("zrender")) return "vendor-echarts";
           if (
             id.includes("/react-dom/") ||
             id.includes("\\react-dom\\") ||

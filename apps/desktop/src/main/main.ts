@@ -10,7 +10,7 @@ import {
 import path from "path";
 import fs from "fs";
 import crypto from "crypto";
-import { spawn, ChildProcess } from "child_process";
+import { spawn, spawnSync, ChildProcess } from "child_process";
 import http from "http";
 import {
   buildOpenDialogOptions,
@@ -48,11 +48,11 @@ protocol.registerSchemesAsPrivileged([
 
 let mainWindow: BrowserWindow | null = null;
 let engineProcess: ChildProcess | null = null;
-let engineSpawnedWithShell = false;
 let cachedProjectRoot: string | null = null;
 let cachedSecretStore: EncryptedSecretStore | null = null;
 let secretStoreError: string | null = null;
 let isQuitting = false;
+let clearStaticAssetCache: (() => void) | null = null;
 const mainSecret = crypto.randomBytes(24).toString("hex");
 const engineHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 8 });
 
@@ -69,6 +69,47 @@ if (!gotSingleInstanceLock) {
   });
 }
 
+const DEFAULT_ENGINE_HTTP_TIMEOUT_MS = 15_000;
+const HEALTH_POLL_TIMEOUT_MS = 2_500;
+const WORKER_APPROVE_TIMEOUT_MS = 120_000;
+
+function writeMainCrashLog(level: "ERROR" | "WARN", message: string, detail?: unknown): void {
+  try {
+    const logDir = path.join(app.getPath("userData"), "logs");
+    fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+    const logPath = path.join(logDir, "electron-main.log");
+    const serialized =
+      detail instanceof Error
+        ? detail.stack ?? detail.message
+        : detail !== undefined
+          ? String(detail)
+          : "";
+    const line = `${new Date().toISOString()} [${level}] ${message}${serialized ? ` | ${serialized}` : ""}\n`;
+    fs.appendFileSync(logPath, line, { encoding: "utf8", mode: 0o600 });
+  } catch {
+    // never throw from crash logger
+  }
+}
+
+process.on("uncaughtException", (err) => {
+  console.error("[Ragshell Main] uncaughtException:", err);
+  writeMainCrashLog("ERROR", "uncaughtException", err);
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[Ragshell Main] unhandledRejection:", reason);
+  writeMainCrashLog("ERROR", "unhandledRejection", reason);
+});
+
+app.on("child-process-gone", (_event, details) => {
+  console.error("[Ragshell Main] child-process-gone:", details.type, details.reason, details.exitCode);
+  writeMainCrashLog(
+    "ERROR",
+    "child-process-gone",
+    `${details.type} reason=${details.reason} exitCode=${details.exitCode}`
+  );
+});
+
 function getSecretStore(): EncryptedSecretStore {
   if (!cachedSecretStore) {
     const storePath = path.join(app.getPath("userData"), "provider-secrets.enc.json");
@@ -82,7 +123,8 @@ function sendEngineHttpJson(
   route: string,
   body?: unknown,
   extraHeaders: Record<string, string> = {},
-  includeAuth = true
+  includeAuth = true,
+  timeoutMs = DEFAULT_ENGINE_HTTP_TIMEOUT_MS
 ): Promise<{ statusCode: number; data: unknown; rawText: string }> {
   return new Promise((resolve, reject) => {
     const payload = body !== undefined ? JSON.stringify(body) : undefined;
@@ -124,6 +166,11 @@ function sendEngineHttpJson(
         });
       }
     );
+    if (timeoutMs > 0) {
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error(`Engine ${method} ${route} timed out after ${timeoutMs} ms`));
+      });
+    }
     req.on("error", reject);
     if (payload) {
       req.write(payload);
@@ -180,7 +227,12 @@ async function syncAllSecretsToEngine(): Promise<void> {
   if (Object.keys(secrets).length === 0) {
     return;
   }
-  await sendEngineJson("PUT", "/secrets", { secrets });
+  await sendEngineJson(
+    "PUT",
+    "/secrets",
+    { secrets },
+    { "X-Ragshell-Main-Secret": mainSecret }
+  );
 }
 
 function getProjectRoot(): string {
@@ -234,6 +286,9 @@ function pollHealth(
           }
         }
       );
+      req.setTimeout(HEALTH_POLL_TIMEOUT_MS, () => {
+        req.destroy(new Error("Health probe timed out"));
+      });
       req.on("error", () => {
         if (attempts < retries && !shouldAbort?.() && !isQuitting) {
           setTimeout(check, nextDelayMs());
@@ -280,16 +335,17 @@ function startEngine(): Promise<void> {
       useShell = process.platform === "win32";
     }
 
-    engineSpawnedWithShell = useShell;
-
     await new Promise<void>((resolve, reject) => {
       let exitedEarly = false;
       let settled = false;
       let stdoutBuf = "";
 
+      // Arguments are static/internal only (never user-derived).
+      // process.env is inherited so user-configured .env, Ollama, and proxy vars remain reachable.
       engineProcess = spawn(command, args, {
         cwd: projectRoot,
         shell: useShell,
+        detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
         env: {
           ...process.env,
@@ -462,6 +518,24 @@ function createWindow() {
 
   mainWindow.webContents.on("render-process-gone", (_event, details) => {
     console.error("Renderer process exited:", details.reason, details.exitCode);
+    writeMainCrashLog(
+      "ERROR",
+      "render-process-gone",
+      `reason=${details.reason} exitCode=${details.exitCode}`
+    );
+  });
+
+  mainWindow.on("unresponsive", () => {
+    console.warn("[Ragshell Main] BrowserWindow became unresponsive.");
+    writeMainCrashLog("WARN", "BrowserWindow unresponsive");
+  });
+
+  mainWindow.on("minimize", () => {
+    clearStaticAssetCache?.();
+  });
+
+  mainWindow.on("hide", () => {
+    clearStaticAssetCache?.();
   });
 
   if (devServerUrl) {
@@ -495,6 +569,10 @@ app.whenReady().then(() => {
   const indexHtmlPath = path.join(distDir, "index.html");
   const assetsPrefix = `${path.join(distDir, "assets")}${path.sep}`;
   const assetCache = new Map<string, { body: Buffer; contentType: string; isAsset: boolean }>();
+  // Release re-readable static asset buffers when window is hidden or minimized (MEM-06).
+  clearStaticAssetCache = () => {
+    assetCache.clear();
+  };
   const mimeTypeFor = (filePath: string): string => {
     switch (path.extname(filePath).toLowerCase()) {
       case ".html":
@@ -592,7 +670,8 @@ app.whenReady().then(() => {
       `/workers/${encodeURIComponent(cleanId)}/approve`,
       { install_sdk: allowInstall, expected_command_hash: expectedCommandHash },
       { "X-Ragshell-Main-Secret": mainSecret },
-      true
+      true,
+      WORKER_APPROVE_TIMEOUT_MS
     );
 
   // Provide engine URL and token to renderer once engine startup finishes
@@ -696,7 +775,8 @@ app.whenReady().then(() => {
     await sendEngineJson(
       "PUT",
       `/secrets/${encodeURIComponent(cleanRef)}`,
-      { value: value.trim() }
+      { value: value.trim() },
+      { "X-Ragshell-Main-Secret": mainSecret }
     );
     return { ok: true };
   });
@@ -710,7 +790,12 @@ app.whenReady().then(() => {
     const cleanRef = validateSecretRef(secretRef);
     getSecretStore().deleteSecret(cleanRef);
     await waitForEngineReady();
-    await sendEngineJson("DELETE", `/secrets/${encodeURIComponent(cleanRef)}`);
+    await sendEngineJson(
+      "DELETE",
+      `/secrets/${encodeURIComponent(cleanRef)}`,
+      undefined,
+      { "X-Ragshell-Main-Secret": mainSecret }
+    );
     return { ok: true };
   });
 
@@ -1085,13 +1170,26 @@ app.on("will-quit", () => {
     console.log("Terminating Python engine process...");
     const pid = engineProcess.pid;
     if (process.platform === "win32" && pid) {
-      // Kill the full Windows process tree (whether shell-spawned or venv python) so wrapped workers never orphan.
-      spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
-        stdio: "ignore",
-        detached: true,
-      });
-    } else if (engineSpawnedWithShell && pid) {
-      engineProcess.kill("SIGTERM");
+      // Bounded synchronous tree-kill so wrapped workers never orphan on app exit.
+      try {
+        spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
+          stdio: "ignore",
+          timeout: 3000,
+        });
+      } catch (err) {
+        writeMainCrashLog("WARN", "taskkill failed during quit", err);
+      }
+    } else if (pid) {
+      try {
+        // Kill the detached POSIX process group (-pid) so shell + child workers exit together.
+        process.kill(-pid, "SIGTERM");
+      } catch {
+        try {
+          engineProcess.kill("SIGTERM");
+        } catch {
+          // process already exited
+        }
+      }
     } else {
       engineProcess.kill();
     }

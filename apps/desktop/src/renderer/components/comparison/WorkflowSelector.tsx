@@ -1,18 +1,30 @@
-import React from "react";
-import { ArrowLeftRight, AlertTriangle, CheckCircle2, ShieldAlert, ShieldCheck } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  ArrowLeftRight,
+  AlertTriangle,
+  CheckCircle2,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+} from "lucide-react";
 import type {
   CacheMode,
   ComparisonPreviewResponse,
   ComparisonProtocol,
   ExecutionOrder,
   JudgeConfigSpec,
+  ProviderCatalogEntry,
+  ProviderModelsResponse,
   ProviderProfileRecord,
   SnapshotPolicy,
   WorkflowSummary,
   WorkflowTemplateSummary,
 } from "../../types";
+import { getProviderModelsForSchemaFormat } from "../../utils/providerHelpers";
 import { normalizeWorkflowRef } from "../../utils/routeUtils";
 import { Badge, Button, Input } from "../ui/primitives";
+
+const CUSTOM_MODEL_OPTION = "__custom__";
 
 interface WorkflowSelectorProps {
   workflowARef: string;
@@ -22,6 +34,10 @@ interface WorkflowSelectorProps {
   protocol: ComparisonProtocol;
   judgeConfig: JudgeConfigSpec;
   providerProfiles: ProviderProfileRecord[];
+  providerCatalog?: ProviderCatalogEntry[];
+  discoveredModelsByProfile?: Record<string, ProviderModelsResponse>;
+  loadingModelsProfileId?: string | null;
+  onLoadProfileModels?: (profileId: string, force?: boolean) => Promise<void> | void;
   preview: ComparisonPreviewResponse | null;
   previewLoading: boolean;
   previewError: string | null;
@@ -43,6 +59,10 @@ export const WorkflowSelector: React.FC<WorkflowSelectorProps> = ({
   protocol,
   judgeConfig,
   providerProfiles,
+  providerCatalog = [],
+  discoveredModelsByProfile = {},
+  loadingModelsProfileId = null,
+  onLoadProfileModels,
   preview,
   previewLoading,
   previewError,
@@ -55,6 +75,37 @@ export const WorkflowSelector: React.FC<WorkflowSelectorProps> = ({
   onAuthorizeJudge,
   authorizingJudge,
 }) => {
+  const [useCustomJudgeModel, setUseCustomJudgeModel] = useState(false);
+
+  const activeJudgeProfileId = judgeConfig.provider_profile;
+  const activeJudgeDiscovered =
+    activeJudgeProfileId && activeJudgeProfileId !== "auto"
+      ? discoveredModelsByProfile[activeJudgeProfileId] ?? null
+      : null;
+
+  useEffect(() => {
+    if (!judgeConfig.enabled) return;
+    if (activeJudgeProfileId && activeJudgeProfileId !== "auto" && onLoadProfileModels) {
+      void onLoadProfileModels(activeJudgeProfileId);
+    }
+  }, [judgeConfig.enabled, activeJudgeProfileId, onLoadProfileModels]);
+
+  const judgeModelOptions = useMemo(() => {
+    return getProviderModelsForSchemaFormat(
+      "llm_model",
+      activeJudgeProfileId,
+      providerProfiles,
+      providerCatalog,
+      activeJudgeDiscovered
+    ).options;
+  }, [activeJudgeProfileId, providerProfiles, providerCatalog, activeJudgeDiscovered]);
+
+  const currentModelInOptions = judgeModelOptions.some((opt) => opt.id === judgeConfig.model);
+  const showCustomJudgeInput =
+    useCustomJudgeModel ||
+    judgeModelOptions.length === 0 ||
+    (Boolean(judgeConfig.model) && !currentModelInOptions);
+
   const renderWorkflowSelect = (label: string, id: string, value: string, onChange: (v: string) => void) => (
     <div style={{ flex: 1, minWidth: "240px", display: "flex", flexDirection: "column", gap: "6px" }}>
       <label htmlFor={id} style={{ fontSize: "12px", fontWeight: 600, color: "var(--rs-fg-muted)" }}>
@@ -253,6 +304,32 @@ export const WorkflowSelector: React.FC<WorkflowSelectorProps> = ({
             <option value="strict_require_consistent">Strict (require verified snapshot)</option>
           </select>
         </div>
+
+        <label
+          htmlFor="cmp-security-suite"
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "6px",
+            fontSize: "12px",
+            color: "var(--text-primary)",
+            cursor: disabled ? "not-allowed" : "pointer",
+            alignSelf: "flex-end",
+            minHeight: "34px",
+            userSelect: "none",
+          }}
+        >
+          <input
+            id="cmp-security-suite"
+            type="checkbox"
+            checked={Boolean(protocol.include_security_suite)}
+            disabled={disabled}
+            onChange={(e) =>
+              onChangeProtocol({ ...protocol, include_security_suite: e.target.checked })
+            }
+          />
+          <span>Prompt-Injection Check (+4 queries/side)</span>
+        </label>
       </div>
 
       {/* Optional Blind LLM Judge Configuration + Main Grant */}
@@ -300,13 +377,38 @@ export const WorkflowSelector: React.FC<WorkflowSelectorProps> = ({
                 className="rs-input"
                 value={judgeConfig.provider_profile}
                 disabled={disabled}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const nextProfileId = e.target.value;
+                  setUseCustomJudgeModel(false);
+                  const nextDiscovered =
+                    nextProfileId && nextProfileId !== "auto"
+                      ? discoveredModelsByProfile[nextProfileId] ?? null
+                      : null;
+                  const nextOptions = getProviderModelsForSchemaFormat(
+                    "llm_model",
+                    nextProfileId,
+                    providerProfiles,
+                    providerCatalog,
+                    nextDiscovered
+                  ).options;
+                  const nextProfile = providerProfiles.find((p) => p.id === nextProfileId);
+                  const nextCatalogDefault = nextProfile
+                    ? providerCatalog.find((c) => c.id === nextProfile.provider)
+                        ?.default_chat_model ?? ""
+                    : "";
+                  const keepCurrent =
+                    Boolean(judgeConfig.model) &&
+                    nextOptions.some((opt) => opt.id === judgeConfig.model);
+                  const nextModel = keepCurrent
+                    ? judgeConfig.model
+                    : nextCatalogDefault || nextOptions[0]?.id || "";
                   onChangeJudgeConfig({
                     ...judgeConfig,
-                    provider_profile: e.target.value,
+                    provider_profile: nextProfileId,
+                    model: nextModel,
                     grant_id: null,
-                  })
-                }
+                  });
+                }}
               >
                 <option value="auto">auto (infer from model)</option>
                 {providerProfiles.map((p) => (
@@ -316,23 +418,81 @@ export const WorkflowSelector: React.FC<WorkflowSelectorProps> = ({
                 ))}
               </select>
             </div>
-            <div style={{ flex: 1, minWidth: "190px" }}>
-              <label htmlFor="cmp-judge-model" className="rs-cmp-label">
-                Judge Model
-              </label>
-              <Input
-                id="cmp-judge-model"
-                placeholder="e.g. ollama/llama3.1:8b or gpt-5.4-mini"
-                value={judgeConfig.model}
-                disabled={disabled}
-                onChange={(e) =>
-                  onChangeJudgeConfig({
-                    ...judgeConfig,
-                    model: e.target.value,
-                    grant_id: null,
-                  })
-                }
-              />
+            <div style={{ flex: 1, minWidth: "220px", display: "flex", flexDirection: "column", gap: "4px" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                <label htmlFor="cmp-judge-model" className="rs-cmp-label" style={{ marginBottom: 0 }}>
+                  Judge Model
+                </label>
+                {activeJudgeProfileId && activeJudgeProfileId !== "auto" && onLoadProfileModels && (
+                  <button
+                    type="button"
+                    onClick={() => void onLoadProfileModels(activeJudgeProfileId, true)}
+                    disabled={disabled || loadingModelsProfileId === activeJudgeProfileId}
+                    title="Refresh available models from provider"
+                    className="rs-cfg-refresh-btn"
+                  >
+                    <RefreshCw size={11} aria-hidden="true" />
+                    <span>
+                      {loadingModelsProfileId === activeJudgeProfileId ? "Loading..." : "Refresh"}
+                    </span>
+                  </button>
+                )}
+              </div>
+              {judgeModelOptions.length > 0 && (
+                <select
+                  id="cmp-judge-model"
+                  className="rs-input"
+                  value={showCustomJudgeInput ? CUSTOM_MODEL_OPTION : judgeConfig.model}
+                  disabled={disabled}
+                  onChange={(e) => {
+                    const picked = e.target.value;
+                    if (picked === CUSTOM_MODEL_OPTION) {
+                      setUseCustomJudgeModel(true);
+                      return;
+                    }
+                    setUseCustomJudgeModel(false);
+                    onChangeJudgeConfig({
+                      ...judgeConfig,
+                      model: picked,
+                      grant_id: null,
+                    });
+                  }}
+                >
+                  <option value="">-- Select LLM model ({judgeModelOptions.length}) --</option>
+                  {judgeModelOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                  <option value={CUSTOM_MODEL_OPTION}>Custom model ID...</option>
+                </select>
+              )}
+              {showCustomJudgeInput && (
+                <Input
+                  id={judgeModelOptions.length > 0 ? "cmp-judge-model-custom" : "cmp-judge-model"}
+                  placeholder="e.g. ollama/llama3.1:8b or gpt-5.4-mini"
+                  value={judgeConfig.model}
+                  disabled={disabled}
+                  onChange={(e) =>
+                    onChangeJudgeConfig({
+                      ...judgeConfig,
+                      model: e.target.value,
+                      grant_id: null,
+                    })
+                  }
+                />
+              )}
+              {activeJudgeProfileId && activeJudgeProfileId !== "auto" && (
+                <span style={{ fontSize: "11px", color: "var(--rs-fg-muted)" }}>
+                  {loadingModelsProfileId === activeJudgeProfileId
+                    ? `Fetching live models for ${activeJudgeProfileId}...`
+                    : activeJudgeDiscovered?.source === "live"
+                    ? `${judgeModelOptions.length} live chat models loaded`
+                    : `${judgeModelOptions.length} catalog models${
+                        activeJudgeDiscovered?.error ? ` (${activeJudgeDiscovered.error})` : ""
+                      }`}
+                </span>
+              )}
             </div>
 
             {preview?.judge_requirement?.requires_external_consent ? (
@@ -399,7 +559,7 @@ export const WorkflowSelector: React.FC<WorkflowSelectorProps> = ({
             Corpus Snapshot: {preview.corpus_snapshot_state}
           </Badge>
           {preview.index_issues.concat(preview.snapshot_reasons).map((msg, i) => (
-            <span key={i} style={{ fontSize: "11px", color: "#fcd34d" }}>
+            <span key={i} style={{ fontSize: "11px", color: "var(--status-warning)" }}>
               {msg}
             </span>
           ))}

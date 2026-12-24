@@ -158,11 +158,11 @@ class TestQueryTransform:
     async def test_hyde_expansion_step_back_and_whole_phrase_dedup(self):
         ctx = RunContext(run_id="run-qt", node_id="qt", emit=lambda ev: None, iteration=2)
 
-        # HyDE (unconfigured + auto mode -> deterministic heuristic)
+        # HyDE (unconfigured + auto mode -> clean passthrough, no noise words)
         hyde_res = await query_transform_run(
             {"query": "What is Ragshell?"}, {"technique": "hyde"}, ctx
         )
-        assert "Detailed explanation answering 'What is Ragshell?'" in hyde_res["query"]
+        assert hyde_res["query"] == "What is Ragshell?"
 
         # Expansion
         expand_res = await query_transform_run(
@@ -200,24 +200,21 @@ class TestQueryTransform:
         )
         assert phrase_cohesion_res["query"] == "RAG systems machine learning learning"
 
-        # Iteration-aware heuristic rewrite (ctx.iteration from loop_node, not retry attempts)
+        # Offline heuristic rewrite passes query through cleanly without noise words
         rewrite_res = await query_transform_run(
             {"query": "Qdrant vs FAISS for local storage"},
             {"technique": "rewrite"},
             ctx,
         )
-        assert (
-            rewrite_res["query"]
-            == "Clarified question (attempt 2): Qdrant vs FAISS for local storage"
-        )
+        assert rewrite_res["query"] == "Qdrant vs FAISS for local storage"
 
-        # Step-back heuristic
+        # Step-back heuristic passes query through cleanly without noise words
         sb_res = await query_transform_run(
             {"query": "Qdrant vs FAISS memory footprint"},
             {"technique": "step_back"},
             ctx,
         )
-        assert "Core concepts and background principles behind:" in sb_res["query"]
+        assert sb_res["query"] == "Qdrant vs FAISS memory footprint"
 
     @pytest.mark.asyncio
     async def test_explicit_profile_defaults_compatibility_and_env_precedence(
@@ -256,7 +253,7 @@ class TestQueryTransform:
             {"technique": "rewrite", "execution_mode": "auto"},
             ctx_no_key,
         )
-        assert res_unconf["query"] == "Clarified question (attempt 1): local RAG setup"
+        assert res_unconf["query"] == "local RAG setup"
         assert events[-1].data["engine"] == "heuristic"  # type: ignore[attr-defined]
 
         # 4. Explicit profile + mismatched model rejects without silent profile change/mangling

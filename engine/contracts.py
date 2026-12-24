@@ -143,7 +143,7 @@ class Chunk(BaseModel):
 
 
 class EmbeddingFingerprint(BaseModel):
-    """Compares (modality, embedder_model, dimension, chunker_hash).
+    """Compares (modality, embedder_model, dimension, chunker_hash, prefix_scheme).
 
     A mismatch between ingestion-time and query-time fingerprints
     blocks the run with a re-index action.
@@ -153,6 +153,7 @@ class EmbeddingFingerprint(BaseModel):
     embedder_model: str
     dimension: int
     chunker_hash: str
+    prefix_scheme: str = ""
 
 
 class FingerprintMismatchError(Exception):

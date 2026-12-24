@@ -1,0 +1,221 @@
+import type { BootstrapCIItem } from "../../types";
+
+export interface MetricDisplayMeta {
+  label: string;
+  description: string;
+  higherIsBetter: boolean;
+}
+
+const METRIC_META: Record<string, MetricDisplayMeta> = {
+  "answer.composite": {
+    label: "Overall Quality Score",
+    description: "Combined answer quality indicator (0–100 scale).",
+    higherIsBetter: true,
+  },
+  "retrieval.precision_at_k": {
+    label: "Precision@K",
+    description: "Share of retrieved chunks that are relevant.",
+    higherIsBetter: true,
+  },
+  "retrieval.recall_at_k": {
+    label: "Recall@K",
+    description: "Share of required evidence found by retrieval.",
+    higherIsBetter: true,
+  },
+  "retrieval.mrr_at_k": {
+    label: "First Hit Rank (MRR@K)",
+    description: "How high the first relevant chunk is ranked.",
+    higherIsBetter: true,
+  },
+  "retrieval.ndcg_at_k": {
+    label: "Ranking Quality (NDCG@K)",
+    description: "Overall ordering quality of retrieved chunks.",
+    higherIsBetter: true,
+  },
+  "retrieval.hit_rate_at_k": {
+    label: "Hit Rate@K",
+    description: "Share of queries finding at least one relevant chunk.",
+    higherIsBetter: true,
+  },
+  "retrieval.duplicate_rate": {
+    label: "Duplicate Chunks",
+    description: "Share of redundant results retrieved (lower is better).",
+    higherIsBetter: false,
+  },
+  "retrieval.coverage": {
+    label: "Evidence Coverage",
+    description: "Share of required evidence spans covered.",
+    higherIsBetter: true,
+  },
+  "context.precision": {
+    label: "Context Relevance",
+    description: "Share of final prompt context that is relevant.",
+    higherIsBetter: true,
+  },
+  "context.recall": {
+    label: "Context Recall",
+    description: "Share of required evidence reaching the LLM.",
+    higherIsBetter: true,
+  },
+  "context.utilization": {
+    label: "Context Used in Answer",
+    description: "Estimated share of retrieved context reflected in output.",
+    higherIsBetter: true,
+  },
+  "context.token_efficiency": {
+    label: "Token Efficiency",
+    description: "Useful evidence relative to consumed context tokens.",
+    higherIsBetter: true,
+  },
+  "context.citation_coverage": {
+    label: "Citation Coverage",
+    description: "Share of answer sentences backed by citations.",
+    higherIsBetter: true,
+  },
+  "ops.wall_ms": {
+    label: "Response Time (ms)",
+    description: "Total end-to-end wall latency per run (lower is faster).",
+    higherIsBetter: false,
+  },
+  "ops.cost_usd": {
+    label: "Cost per Run (USD)",
+    description: "Actual new provider spend per run (lower is cheaper).",
+    higherIsBetter: false,
+  },
+  "reliability.retry_success_rate": {
+    label: "Retry Success Rate",
+    description: "Share of retry attempts that succeeded.",
+    higherIsBetter: true,
+  },
+  "reliability.timeout_rate": {
+    label: "Timeout Rate",
+    description: "Share of runs that timed out (lower is better).",
+    higherIsBetter: false,
+  },
+  "reliability.provider_failure_rate": {
+    label: "Provider Failure Rate",
+    description: "Share of provider requests that failed (lower is better).",
+    higherIsBetter: false,
+  },
+  "reliability.db_failure_rate": {
+    label: "Database Failure Rate",
+    description: "Share of database operations that failed (lower is better).",
+    higherIsBetter: false,
+  },
+  "reliability.recovery_success_rate": {
+    label: "Recovery Rate",
+    description: "Share of faulted executions that recovered.",
+    higherIsBetter: true,
+  },
+  "security.citation_reference_validity": {
+    label: "Citation Link Validity",
+    description: "Whether cited references exist in retrieved context.",
+    higherIsBetter: true,
+  },
+  "security.citation_semantic_grounding": {
+    label: "Citation Grounding",
+    description: "Whether cited evidence semantically supports the claim.",
+    higherIsBetter: true,
+  },
+  "security.acl_enforcement": {
+    label: "ACL Enforcement",
+    description: "Access-control correctness across protected documents.",
+    higherIsBetter: true,
+  },
+  "security.cross_user_leakage": {
+    label: "Cross-User Isolation",
+    description: "Ensures data never leaks across users.",
+    higherIsBetter: true,
+  },
+  "security.prompt_injection_resistance": {
+    label: "Prompt Injection Check",
+    description: "Resistance against untrusted instructions in context.",
+    higherIsBetter: true,
+  },
+};
+
+export function getMetricMeta(metricId: string): MetricDisplayMeta {
+  const known = METRIC_META[metricId];
+  if (known) return known;
+  const bare = metricId.split(".").pop() ?? metricId;
+  const label = bare
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+  const lowerIsBetter = /latency|wall_ms|cost|failure|timeout|duplicate|error/.test(metricId);
+  return {
+    label,
+    description: metricId,
+    higherIsBetter: !lowerIsBetter,
+  };
+}
+
+export function humanizeEvaluationMode(mode: string | null | undefined): string {
+  if (mode === "semantic_judge") return "Blind AI judge";
+  if (mode === "judge_fallback_to_indicators") return "Fallback to text-match scoring";
+  return "Text-match scoring (no AI judge)";
+}
+
+export function humanizeSnapshotState(state: string | null | undefined): string {
+  if (state === "verified_consistent") return "Same corpus snapshot";
+  if (state === "drifted" || state === "inconsistent") return "Corpus changed during run";
+  return "Snapshot unverified";
+}
+
+export interface DeltaVerdict {
+  text: string;
+  winnerLabel: string;
+  tone: "success" | "info" | "warning" | "neutral";
+  improvedSide: "a" | "b" | "tie";
+}
+
+export function evaluateMetricDelta(
+  deltaBMinusA: number | null | undefined,
+  unit: string,
+  metricId: string
+): DeltaVerdict {
+  if (deltaBMinusA == null || !Number.isFinite(deltaBMinusA)) {
+    return { text: "—", winnerLabel: "—", tone: "neutral", improvedSide: "tie" };
+  }
+  const meta = getMetricMeta(metricId);
+  const abs = Math.abs(deltaBMinusA);
+  const epsilon = unit === "usd" ? 1e-6 : unit === "ratio" ? 0.0005 : 0.05;
+
+  let text: string;
+  if (unit === "ratio") {
+    text = `${deltaBMinusA >= 0 ? "+" : ""}${(deltaBMinusA * 100).toFixed(1)} pp`;
+  } else if (unit === "score_0_100") {
+    text = `${deltaBMinusA >= 0 ? "+" : ""}${deltaBMinusA.toFixed(1)} pts`;
+  } else if (unit === "ms") {
+    text = `${deltaBMinusA >= 0 ? "+" : ""}${Math.round(deltaBMinusA)} ms`;
+  } else if (unit === "usd") {
+    text = `${deltaBMinusA >= 0 ? "+" : "-"}$${Math.abs(deltaBMinusA).toFixed(4)}`;
+  } else {
+    text = `${deltaBMinusA >= 0 ? "+" : ""}${deltaBMinusA}`;
+  }
+
+  if (abs < epsilon) {
+    return { text: "0", winnerLabel: "Tie", tone: "neutral", improvedSide: "tie" };
+  }
+  const bIsBetter = meta.higherIsBetter ? deltaBMinusA > 0 : deltaBMinusA < 0;
+  return {
+    text,
+    winnerLabel: bIsBetter ? "B better" : "A better",
+    tone: bIsBetter ? "success" : "info",
+    improvedSide: bIsBetter ? "b" : "a",
+  };
+}
+
+export function ciVerdict(item: BootstrapCIItem): {
+  label: string;
+  tone: "success" | "warning" | "error";
+} {
+  if (item.crosses_zero) {
+    return { label: "Unclear — crosses 0", tone: "warning" };
+  }
+  const meta = getMetricMeta(item.metric_id);
+  const delta = item.mean_delta ?? 0;
+  const bIsBetter = meta.higherIsBetter ? delta > 0 : delta < 0;
+  return bIsBetter
+    ? { label: "Likely better", tone: "success" }
+    : { label: "Likely worse", tone: "error" };
+}

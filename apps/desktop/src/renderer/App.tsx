@@ -9,13 +9,18 @@ import React, {
   useSyncExternalStore,
 } from "react";
 import { Node, Edge } from "@xyflow/react";
-import { TopBar } from "./components/TopBar";
-import { LeftRail } from "./components/LeftRail";
-import { Canvas } from "./components/Canvas";
-import { ConfigPanel } from "./components/ConfigPanel";
+import { BuilderScreen, type BuilderScreenProps } from "./components/screens/BuilderScreen";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 
-const RunView = lazy(() =>
-  import("./components/RunView").then((m) => ({ default: m.RunView }))
+const ChatScreen = lazy(() =>
+  import("./components/screens/ChatScreen").then((m) => ({ default: m.ChatScreen }))
+);
+
+const HomeScreen = lazy(() =>
+  import("./components/HomeScreen").then((m) => ({ default: m.HomeScreen }))
+);
+const SettingsScreen = lazy(() =>
+  import("./components/screens/SettingsScreen").then((m) => ({ default: m.SettingsScreen }))
 );
 const ComparisonPage = lazy(() =>
   import("./components/ComparisonPage").then((m) => ({ default: m.ComparisonPage }))
@@ -110,8 +115,23 @@ import {
   serializeCanvasGraph,
   serializeModeRunStates,
 } from "./utils/sessionUtils";
-import { CompareRouteParams, buildCompareUrl, parseAppRoute } from "./utils/routeUtils";
+import {
+  CompareRouteParams,
+  buildAppRouteUrl,
+  buildCompareUrl,
+  parseAppRoute,
+} from "./utils/routeUtils";
 import { useAccessibleModal } from "./utils/useAccessibleModal";
+import { buildTraceModel } from "./utils/traceEventModel";
+import { deriveNodeRunStatesFromTrace } from "./utils/nodeVisualUtils";
+import {
+  DEFAULT_APP_SETTINGS,
+  applyAppearanceSettingsToDocument,
+  loadAppSettings,
+  saveAppSettings,
+  type AppSettingsV1,
+  type SettingsSectionId,
+} from "./utils/appSettingsUtils";
 import { Button } from "./components/ui/primitives";
 
 const CompareDirtySaveDialog: React.FC<{
@@ -130,16 +150,7 @@ const CompareDirtySaveDialog: React.FC<{
   return (
     <div
       role="presentation"
-      style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 1200,
-        backgroundColor: "rgba(2, 6, 23, 0.72)",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        padding: "16px",
-      }}
+      className="rs-modal-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget && !isSaving) onCancel();
       }}
@@ -150,51 +161,37 @@ const CompareDirtySaveDialog: React.FC<{
         aria-modal="true"
         aria-labelledby="cmp-dirty-save-title"
         tabIndex={-1}
-        style={{
-          width: "100%",
-          maxWidth: "440px",
-          backgroundColor: "var(--rs-surface)",
-          border: "1px solid var(--rs-border-strong)",
-          borderRadius: "10px",
-          padding: "18px 20px",
-          color: "var(--rs-fg)",
-          boxShadow: "0 20px 50px rgba(0, 0, 0, 0.55)",
-        }}
+        className="rs-modal-card"
       >
-        <h2
-          id="cmp-dirty-save-title"
-          style={{ margin: "0 0 8px", fontSize: "15px", fontWeight: 600 }}
-        >
+        <h2 id="cmp-dirty-save-title" className="rs-modal-title">
           Save changes before comparing?
         </h2>
-        <p
-          style={{
-            margin: "0 0 14px",
-            fontSize: "13px",
-            lineHeight: 1.5,
-            color: "var(--rs-fg-muted)",
-          }}
-        >
-          You have unsaved edits to <strong style={{ color: "var(--rs-fg)" }}>{workflowName}</strong>.
-          Workflow Comparison runs against saved workflow snapshots so benchmark inputs and results
-          remain reproducible.
+        <p className="rs-modal-body">
+          You have unsaved edits to <strong>{workflowName}</strong>. Workflow Comparison runs
+          against saved workflow snapshots so benchmark inputs and results remain reproducible.
         </p>
         {saveError && (
-          <div
-            role="alert"
-            className="rs-cmp-alert rs-cmp-alert-danger"
-            style={{ marginBottom: "14px" }}
-          >
+          <div role="alert" className="rs-modal-alert-error">
             <span>{saveError}</span>
           </div>
         )}
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
-          <Button variant="secondary" size="md" onClick={onCancel} disabled={isSaving}>
+        <div className="rs-modal-actions">
+          <button
+            type="button"
+            className="rs-theme-btn rs-theme-btn-outline"
+            onClick={onCancel}
+            disabled={isSaving}
+          >
             Cancel
-          </Button>
-          <Button variant="primary" size="md" onClick={onSaveAndCompare} disabled={isSaving}>
+          </button>
+          <button
+            type="button"
+            className="rs-theme-btn rs-theme-btn-primary"
+            onClick={onSaveAndCompare}
+            disabled={isSaving}
+          >
             {isSaving ? "Saving..." : "Save & Compare"}
-          </Button>
+          </button>
         </div>
       </div>
     </div>
@@ -204,6 +201,16 @@ const CompareDirtySaveDialog: React.FC<{
 export const App: React.FC = () => {
   const [initialSession] = useState<PersistedUiSessionV1 | null>(() => loadStoredUiSession());
   const initialSessionRef = useRef<PersistedUiSessionV1 | null>(initialSession);
+  const [appSettings, setAppSettings] = useState<AppSettingsV1>(() => loadAppSettings());
+  const appSettingsRef = useRef(appSettings);
+  appSettingsRef.current = appSettings;
+  const lastNonSettingsRouteRef = useRef<CompareRouteParams>({
+    page: "home",
+    a: "",
+    b: "",
+    cid: "",
+  });
+  const isDirtyRef = useRef(false);
 
   const [manifestsList, setManifestsList] = useState<NodeManifest[]>([]);
   const [workflowName, setWorkflowName] = useState(
@@ -227,10 +234,17 @@ export const App: React.FC = () => {
     () => initialSession?.selectedNodeId ?? null
   );
 
-  // Layout View State: builder vs run (Decision L1)
-  const [viewMode, setViewMode] = useState<"builder" | "run">(
-    () => initialSession?.viewMode ?? "builder"
+  // Layout View State: builder vs run (Decision L1) — synced with /builder & /chat routes
+  const [initialRoute] = useState<CompareRouteParams>(() =>
+    parseAppRoute(window.location.pathname, window.location.search)
   );
+  const isInitialHome = initialRoute.page === "home";
+  const [route, setRoute] = useState<CompareRouteParams>(initialRoute);
+  const [viewMode, setViewMode] = useState<"builder" | "run">(() => {
+    if (initialRoute.page === "chat") return "run";
+    if (isInitialHome) return "builder";
+    return initialSession?.viewMode ?? "builder";
+  });
   const [leftRailTab, setLeftRailTab] = useState<LeftRailTab>(
     () => initialSession?.leftRailTab ?? "components"
   );
@@ -254,31 +268,19 @@ export const App: React.FC = () => {
   const [loadingModelsProfileId, setLoadingModelsProfileId] = useState<string | null>(null);
   const [envFile, setEnvFile] = useState<string | null>(null);
   const [isProvidersOpen, setIsProvidersOpen] = useState(
-    () => initialSession?.openModal === "providers"
-  );
-  const [hasOpenedProviders, setHasOpenedProviders] = useState(
-    () => initialSession?.openModal === "providers"
+    () => !isInitialHome && initialSession?.openModal === "providers"
   );
   const [isWrapRepoOpen, setIsWrapRepoOpen] = useState(
-    () => initialSession?.openModal === "wrap_repo"
-  );
-  const [hasOpenedWrapRepo, setHasOpenedWrapRepo] = useState(
-    () => initialSession?.openModal === "wrap_repo"
+    () => !isInitialHome && initialSession?.openModal === "wrap_repo"
   );
   const [isWorkflowsOpen, setIsWorkflowsOpen] = useState(
-    () => initialSession?.openModal === "workflows"
-  );
-  const [hasOpenedWorkflows, setHasOpenedWorkflows] = useState(
-    () => initialSession?.openModal === "workflows"
+    () => !isInitialHome && initialSession?.openModal === "workflows"
   );
   const [justSaved, setJustSaved] = useState(false);
   const [templateWarning, setTemplateWarning] = useState<string | null>(null);
   const [engineStatus, setEngineStatus] = useState<"connecting" | "ready" | "error">("connecting");
   const [engineError, setEngineError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
-  const [route, setRoute] = useState<CompareRouteParams>(() =>
-    parseAppRoute(window.location.pathname, window.location.search)
-  );
   const [compareSavePromptOpen, setCompareSavePromptOpen] = useState(false);
   const [compareSaveError, setCompareSaveError] = useState<string | null>(null);
   const [composerFocusSeq, setComposerFocusSeq] = useState(0);
@@ -610,6 +612,7 @@ export const App: React.FC = () => {
   // Handle Drag & Drop of new nodes onto canvas
   const handleDragStartNode = useCallback((e: React.DragEvent, nodeType: string) => {
     e.dataTransfer.setData("application/ragshell-node", nodeType);
+    e.dataTransfer.effectAllowed = "move";
   }, []);
 
   const handleDropNode = useCallback(
@@ -861,10 +864,17 @@ export const App: React.FC = () => {
       setPromptBanner(null);
       runController.resetForLoadedWorkflow(targetMode, true);
       hasRestoredLastRunRef.current = true;
-      if (options?.targetViewMode === "run") {
+      const targetViewMode = options?.targetViewMode ?? "builder";
+      if (targetViewMode === "run") {
         setRunViewTab("answer");
       }
-      setViewMode(options?.targetViewMode ?? "builder");
+      setViewMode(targetViewMode);
+      const nextPage = targetViewMode === "run" ? "chat" : "builder";
+      const nextUrl = buildAppRouteUrl(nextPage);
+      if (window.location.pathname !== nextUrl) {
+        window.history.pushState(null, "", nextUrl);
+      }
+      setRoute({ page: nextPage, a: "", b: "", cid: "" });
       setTemplateWarning(
         missingNodeTypes.length > 0
           ? `Loaded flow skipped unknown component type(s): ${missingNodeTypes.join(", ")}`
@@ -937,6 +947,7 @@ export const App: React.FC = () => {
         fromNodeId?: string;
         bypassCache?: boolean;
         replaceRunId?: string;
+        recordChatTurn?: boolean;
         targetMode?: GraphMode;
       }
     ) => {
@@ -956,6 +967,9 @@ export const App: React.FC = () => {
 
       setPromptBanner(null);
       hasRestoredLastRunRef.current = true;
+      if (appSettingsRef.current.saveBeforeRun && isDirtyRef.current && engineStatus === "ready") {
+        await saveWorkflowWithName(workflowNameRef.current);
+      }
       await runController.run({
         mode: targetMode,
         nodes: targetNodes,
@@ -964,11 +978,13 @@ export const App: React.FC = () => {
         workflowName: workflowNameRef.current,
         queryText,
         replaceRunId: options?.replaceRunId,
+        recordChatTurn: options?.recordChatTurn,
         fromNodeId: options?.fromNodeId,
-        bypassCache: options?.bypassCache,
+        bypassCache:
+          options?.bypassCache ?? (appSettingsRef.current.enableNodeCaching ? undefined : true),
       });
     },
-    [runController]
+    [runController, engineStatus, saveWorkflowWithName]
   );
 
   const handleRunIngestion = useCallback(
@@ -1013,10 +1029,10 @@ export const App: React.FC = () => {
   }, [nodes, selectedNodeId]);
 
   const isSnapshotStale = useMemo(() => {
-    if (viewMode !== "run" || !activeRunSlice.runSnapshot) return false;
+    if (!activeRunSlice.runSnapshot) return false;
     if (activeRunSlice.runSnapshot.mode !== graphMode) return false;
     return activeRunSlice.runSnapshot.signature !== computeSnapshotSignature(nodes, edges);
-  }, [viewMode, activeRunSlice.runSnapshot, graphMode, nodes, edges]);
+  }, [activeRunSlice.runSnapshot, graphMode, nodes, edges]);
 
   const activePreviewNodes = useMemo(
     () => (viewMode === "run" ? orderNodesForSnapshotFlow(nodes, edges) : []),
@@ -1035,6 +1051,36 @@ export const App: React.FC = () => {
   const currentNodeIds = useMemo(
     () => (currentNodeIdKey ? currentNodeIdKey.split("\0") : []),
     [currentNodeIdKey]
+  );
+
+  const canvasTraceModel = useMemo(
+    () =>
+      buildTraceModel(activeRunSlice.events, {
+        nodeRuns: activeRunSlice.nodeRuns,
+        expectedNodeIds: currentNodeIds,
+        isRunningOverride: isPrimaryRunning,
+        isCancelling: isActiveCancelling,
+      }),
+    [
+      activeRunSlice.events,
+      activeRunSlice.nodeRuns,
+      currentNodeIds,
+      isPrimaryRunning,
+      isActiveCancelling,
+    ]
+  );
+
+  const canvasNodeRunStates = useMemo(
+    () =>
+      activeRunSlice.events.length === 0 && activeRunSlice.nodeRuns.length === 0
+        ? activeRunSlice.nodeRunStates
+        : deriveNodeRunStatesFromTrace(canvasTraceModel),
+    [
+      activeRunSlice.events.length,
+      activeRunSlice.nodeRuns.length,
+      activeRunSlice.nodeRunStates,
+      canvasTraceModel,
+    ]
   );
 
   const readyProviderCount = useMemo(
@@ -1081,7 +1127,7 @@ export const App: React.FC = () => {
       const status = isStoreOrRetriever
         ? indexStatusByCollection.get(tableName) || "fresh"
         : undefined;
-      const runState = activeRunSlice.nodeRunStates[n.id];
+      const runState = canvasNodeRunStates[n.id];
 
       const prev = cache.get(n.id);
       if (
@@ -1128,20 +1174,55 @@ export const App: React.FC = () => {
 
     enrichedNodeCacheRef.current = nextCache;
     return out;
-  }, [nodes, indexStatusByCollection, activeRunSlice.nodeRunStates, handleDeleteNode]);
+  }, [nodes, indexStatusByCollection, canvasNodeRunStates, handleDeleteNode]);
 
   const handleOpenWorkflows = useCallback(() => {
-    setHasOpenedWorkflows(true);
     setIsWorkflowsOpen(true);
   }, []);
   const handleCloseWorkflows = useCallback(() => setIsWorkflowsOpen(false), []);
-  const handleOpenProviders = useCallback(() => {
-    setHasOpenedProviders(true);
-    setIsProvidersOpen(true);
-  }, []);
   const handleCloseProviders = useCallback(() => setIsProvidersOpen(false), []);
+  const handleOpenSettingsPage = useCallback(
+    (section: SettingsSectionId = "general") => {
+      if (route.page !== "settings") {
+        lastNonSettingsRouteRef.current = route;
+      }
+      const nextUrl = buildAppRouteUrl("settings", { section });
+      const currentUrl = `${window.location.pathname}${window.location.search}`;
+      if (currentUrl !== nextUrl) {
+        window.history.pushState(null, "", nextUrl);
+      }
+      setRoute({ page: "settings", a: "", b: "", cid: "", section });
+    },
+    [route]
+  );
+  const handleSelectSettingsSection = useCallback((section: SettingsSectionId) => {
+    const nextUrl = buildAppRouteUrl("settings", { section });
+    window.history.replaceState(null, "", nextUrl);
+    setRoute({ page: "settings", a: "", b: "", cid: "", section });
+  }, []);
+  const handleBackFromSettings = useCallback(() => {
+    const prev = lastNonSettingsRouteRef.current;
+    const nextUrl = buildAppRouteUrl(prev.page, {
+      a: prev.a,
+      b: prev.b,
+      cid: prev.cid,
+    });
+    window.history.pushState(null, "", nextUrl);
+    setRoute(prev);
+  }, []);
+  const handleUpdateAppSettings = useCallback((patch: Partial<AppSettingsV1>) => {
+    setAppSettings((prev) => {
+      const next = { ...prev, ...patch };
+      saveAppSettings(next);
+      return next;
+    });
+  }, []);
+  const handleResetAppSettings = useCallback(() => {
+    const next = { ...DEFAULT_APP_SETTINGS };
+    saveAppSettings(next);
+    setAppSettings(next);
+  }, []);
   const handleOpenWrapRepo = useCallback(() => {
-    setHasOpenedWrapRepo(true);
     setIsWrapRepoOpen(true);
   }, []);
   const handleCloseWrapRepo = useCallback(() => setIsWrapRepoOpen(false), []);
@@ -1151,7 +1232,21 @@ export const App: React.FC = () => {
       .catch(() => {});
   }, []);
   const handleCloseInspector = useCallback(() => setSelectedNodeId(null), []);
-  const handleBackToBuilder = useCallback(() => setViewMode("builder"), []);
+  const handleOpenHome = useCallback(() => {
+    const nextUrl = buildAppRouteUrl("home");
+    if (window.location.pathname !== nextUrl) {
+      window.history.pushState(null, "", nextUrl);
+    }
+    setRoute({ page: "home", a: "", b: "", cid: "" });
+  }, []);
+  const handleBackToBuilder = useCallback(() => {
+    setViewMode("builder");
+    const nextUrl = buildAppRouteUrl("builder");
+    if (window.location.pathname !== nextUrl) {
+      window.history.pushState(null, "", nextUrl);
+    }
+    setRoute({ page: "builder", a: "", b: "", cid: "" });
+  }, []);
   const handleAddFolderSource = useCallback(
     () => void handleAddIngestionSource("folder_loader"),
     [handleAddIngestionSource]
@@ -1180,13 +1275,27 @@ export const App: React.FC = () => {
         result.snapshot.nodes,
         result.snapshot.edges
       );
+      const rehydratedNodes = result.snapshot.nodes.map((n) => {
+        const rawData =
+          n.data && typeof n.data === "object" ? (n.data as Record<string, unknown>) : {};
+        const manifestId = String(rawData.manifestId ?? n.type ?? "");
+        const manifest = rawData.manifest ?? manifests[manifestId] ?? undefined;
+        return {
+          ...n,
+          data: {
+            ...rawData,
+            manifest,
+            onDelete: handleDeleteNode,
+          },
+        };
+      });
       setCanvasHistory(result.history);
-      setNodesSync(result.snapshot.nodes);
+      setNodesSync(rehydratedNodes);
       setEdgesSync(
-        decorateEdgesWithPortColors(result.snapshot.edges, result.snapshot.nodes, manifests)
+        decorateEdgesWithPortColors(result.snapshot.edges, rehydratedNodes, manifests)
       );
     },
-    [canvasHistory, nodes, edges, manifests, setEdgesSync, setNodesSync]
+    [canvasHistory, nodes, edges, manifests, handleDeleteNode, setEdgesSync, setNodesSync]
   );
   const handleUndo = useCallback(() => applyHistoryTransition(applyUndo), [applyHistoryTransition]);
   const handleRedo = useCallback(() => applyHistoryTransition(applyRedo), [applyHistoryTransition]);
@@ -1245,9 +1354,17 @@ export const App: React.FC = () => {
       : null;
   }, [graphMode, queryGraphState, ingestionGraphState]);
 
-  const isDirty = useMemo(() => {
+  const isActiveModeDirty = useMemo(() => {
     if (!hasSeededInitialRef.current) return false;
     if (workflowName.trim() !== savedWorkflowName) return true;
+    const activeBaseline = savedSignatures[graphMode];
+    if (!activeBaseline) return false;
+    return computeGraphDirtySignature(nodes, edges) !== activeBaseline;
+  }, [nodes, edges, workflowName, savedWorkflowName, graphMode, savedSignatures]);
+
+  const isDirty = useMemo(() => {
+    if (!hasSeededInitialRef.current) return false;
+    if (isActiveModeDirty) return true;
     const activeSignature = computeGraphDirtySignature(nodes, edges);
     return computeMultiModeDirty({
       activeMode: graphMode,
@@ -1256,14 +1373,14 @@ export const App: React.FC = () => {
       savedSignatures,
     });
   }, [
+    isActiveModeDirty,
     nodes,
     edges,
-    workflowName,
-    savedWorkflowName,
     graphMode,
     inactiveDirtySignature,
     savedSignatures,
   ]);
+  isDirtyRef.current = isActiveModeDirty;
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1283,17 +1400,86 @@ export const App: React.FC = () => {
   }, [handleUndo, handleRedo]);
 
   useEffect(() => {
-    if (!isDirty) return;
+    applyAppearanceSettingsToDocument(appSettings);
+  }, [appSettings]);
+
+  // Honor user's Default startup page preference if explicitly switched to Last workflow.
+  const didApplyStartupPrefRef = useRef(false);
+  useEffect(() => {
+    if (didApplyStartupPrefRef.current) return;
+    didApplyStartupPrefRef.current = true;
+    if (isInitialHome && appSettings.startupPage === "last_workflow") {
+      const builderUrl = buildAppRouteUrl("builder");
+      window.history.replaceState(null, "", builderUrl);
+      setRoute({ page: "builder", a: "", b: "", cid: "" });
+    }
+  }, [isInitialHome, appSettings.startupPage]);
+
+  // Global Ctrl/Cmd+, shortcut toggles Settings page from anywhere.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (e.key === ",") {
+        e.preventDefault();
+        if (route.page === "settings") {
+          handleBackFromSettings();
+        } else {
+          handleOpenSettingsPage("general");
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [route.page, handleBackFromSettings, handleOpenSettingsPage]);
+
+  // Debounced auto-save when enabled in Settings.
+  // Tracks active-mode dirtiness only so a dirty inactive mode cannot cause repeated PUT loops.
+  useEffect(() => {
+    if (
+      !appSettings.autoSaveEnabled ||
+      !isActiveModeDirty ||
+      engineStatus !== "ready" ||
+      isSaving ||
+      isModeBusyActive ||
+      nodes.length === 0 ||
+      route.page === "home" ||
+      route.page === "settings"
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void saveWorkflowWithName(workflowNameRef.current);
+    }, appSettings.autoSaveDelayMs);
+    return () => window.clearTimeout(timer);
+  }, [
+    appSettings.autoSaveEnabled,
+    appSettings.autoSaveDelayMs,
+    isActiveModeDirty,
+    engineStatus,
+    isSaving,
+    isModeBusyActive,
+    nodes.length,
+    route.page,
+    saveWorkflowWithName,
+  ]);
+
+  useEffect(() => {
+    if (!isDirty || !appSettings.warnOnUnsavedClose) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = "";
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [isDirty]);
+  }, [isDirty, appSettings.warnOnUnsavedClose]);
 
   const handleOpenChat = useCallback(() => {
     setViewMode("run");
+    const nextUrl = buildAppRouteUrl("chat");
+    if (window.location.pathname !== nextUrl) {
+      window.history.pushState(null, "", nextUrl);
+    }
+    setRoute({ page: "chat", a: "", b: "", cid: "" });
   }, []);
 
   const handleRunFromTopBar = useCallback(() => {
@@ -1312,23 +1498,30 @@ export const App: React.FC = () => {
     });
     setPromptBanner(null);
     setViewMode(decision.viewMode);
+    if (decision.viewMode === "run") {
+      const chatUrl = buildAppRouteUrl("chat");
+      if (window.location.pathname !== chatUrl) {
+        window.history.pushState(null, "", chatUrl);
+      }
+      setRoute({ page: "chat", a: "", b: "", cid: "" });
+    } else if (window.location.pathname === "/chat") {
+      const builderUrl = buildAppRouteUrl("builder");
+      window.history.pushState(null, "", builderUrl);
+      setRoute({ page: "builder", a: "", b: "", cid: "" });
+    }
     if (!decision.shouldExecute) {
-      setRunViewTab("answer");
-      setPromptBanner(
-        "Enter a question below and press Enter (or Run) to execute your query graph."
-      );
-      setComposerFocusSeq((s) => s + 1);
+      if (decision.viewMode === "run") {
+        setRunViewTab("answer");
+        setPromptBanner(
+          "Enter a question below and press Enter (or Run) to execute your query graph."
+        );
+        setComposerFocusSeq((s) => s + 1);
+      }
       return;
     }
-    const shouldReplaceFailedLatest =
-      targetMode === "query" &&
-      !modeSlice.draftQuery.trim() &&
-      Boolean(latestTurn) &&
-      (latestTurn!.status === "error" || latestTurn!.status === "cancelled") &&
-      latestTurn!.query.trim() === decision.queryText;
     void handleExecuteRun(decision.queryText, {
       targetMode,
-      replaceRunId: shouldReplaceFailedLatest ? latestTurn!.runId : undefined,
+      recordChatTurn: false,
     });
   }, [runController, handleExecuteRun]);
 
@@ -1369,7 +1562,13 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onPopState = () => {
-      setRoute(parseAppRoute(window.location.pathname, window.location.search));
+      const next = parseAppRoute(window.location.pathname, window.location.search);
+      setRoute(next);
+      if (next.page === "chat") {
+        setViewMode("run");
+      } else if (next.page === "builder") {
+        setViewMode("builder");
+      }
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -1412,10 +1611,21 @@ export const App: React.FC = () => {
   }, [loadIndices]);
 
   const handleOpenCompare = useCallback(async () => {
-    if (isDirty) {
-      setCompareSaveError(null);
-      setCompareSavePromptOpen(true);
-      return;
+    if (isActiveModeDirty) {
+      if (appSettingsRef.current.autoSaveEnabled && engineStatus === "ready") {
+        const res = await saveWorkflowWithName(workflowNameRef.current);
+        if (!res.ok) {
+          setCompareSaveError(
+            `${res.error ?? "Could not save workflow."} Edits in Builder were preserved.`
+          );
+          setCompareSavePromptOpen(true);
+          return;
+        }
+      } else {
+        setCompareSaveError(null);
+        setCompareSavePromptOpen(true);
+        return;
+      }
     }
     const currentWfId = workflowIdRef.current;
     let nextRef = "";
@@ -1432,7 +1642,7 @@ export const App: React.FC = () => {
       }
     }
     navigateToCompare(nextRef);
-  }, [isDirty, navigateToCompare]);
+  }, [isActiveModeDirty, engineStatus, saveWorkflowWithName, navigateToCompare]);
 
   const handleCancelCompareSavePrompt = useCallback(() => {
     if (isSaving) return;
@@ -1583,6 +1793,10 @@ export const App: React.FC = () => {
           initialWorkflowBRef={route.b}
           initialComparisonId={route.cid}
           providerProfiles={providerProfiles}
+          providerCatalog={providerCatalog}
+          discoveredModelsByProfile={discoveredModelsByProfile}
+          loadingModelsProfileId={loadingModelsProfileId}
+          onLoadProfileModels={ensureProfileModelsLoaded}
           onUrlParamsChange={handleCompareUrlParamsChange}
           onBackToBuilder={handleBackFromCompare}
         />
@@ -1618,8 +1832,16 @@ export const App: React.FC = () => {
             padding: "16px 20px",
             margin: "24px auto",
             maxWidth: "560px",
-            backgroundColor: engineStatus === "error" ? "#7f1d1d" : "#1e3a8a",
-            borderRadius: "8px",
+            backgroundColor:
+              engineStatus === "error"
+                ? "color-mix(in srgb, var(--status-error) 16%, var(--bg-primary))"
+                : "color-mix(in srgb, var(--accent-primary) 12%, var(--bg-secondary))",
+            border:
+              engineStatus === "error"
+                ? "1px solid color-mix(in srgb, var(--status-error) 48%, transparent)"
+                : "1px solid color-mix(in srgb, var(--accent-primary) 35%, transparent)",
+            color: engineStatus === "error" ? "var(--status-error)" : "var(--text-primary)",
+            borderRadius: "var(--radius-card)",
             fontSize: "13px",
           }}
         >
@@ -1631,169 +1853,182 @@ export const App: React.FC = () => {
     );
   }
 
+  const sharedScreenProps: Omit<BuilderScreenProps, "viewMode"> = {
+    workflowName,
+    savedWorkflowName,
+    onWorkflowNameChange: setWorkflowNameSync,
+    onCommitWorkflowName: handleCommitWorkflowName,
+    graphMode,
+    onGraphModeChange: handleGraphModeChange,
+    onOpenHome: handleOpenHome,
+    onOpenWorkflows: handleOpenWorkflows,
+    onOpenCompare: () => void handleOpenCompare(),
+    onUndo: handleUndo,
+    onRedo: handleRedo,
+    canUndo: canvasHistory.past.length > 0,
+    canRedo: canvasHistory.future.length > 0,
+    isDirty: isActiveModeDirty,
+    onSave: handleSave,
+    onOpenChat: handleOpenChat,
+    onRun: handleRunFromTopBar,
+    onOpenProviders: () => handleOpenSettingsPage("providers"),
+    readyProviderCount,
+    isRunning: isModeBusyActive,
+    isCancelling: isActiveCancelling,
+    isSaving,
+    justSaved,
+    engineStatus,
+    engineError,
+    templateWarning,
+    onDismissTemplateWarning: () => setTemplateWarning(null),
+    manifestsList,
+    manifests,
+    indices,
+    onDragStartNode: handleDragStartNode,
+    onAddFolderNode: handleAddFolderSource,
+    onAddFileNode: handleAddFileSource,
+    onOpenWrapRepo: handleOpenWrapRepo,
+    onReindex: handleReindexMode,
+    onDeleteIndex: handleDeleteIndex,
+    leftRailTab,
+    onLeftRailTabChange: setLeftRailTab,
+    nodes: enrichedNodes,
+    edges,
+    onNodesChange: setNodesSync,
+    onEdgesChange: setEdgesSync,
+    selectedNodeId,
+    selectedNode,
+    onNodeSelect: setSelectedNodeId,
+    onDropNode: handleDropNode,
+    onDeleteNode: handleDeleteNode,
+    onConfigChange: handleConfigChange,
+    onCloseInspector: handleCloseInspector,
+    providerCatalog,
+    providerProfiles,
+    discoveredModelsByProfile,
+    loadingModelsProfileId,
+    onLoadProfileModels: ensureProfileModelsLoaded,
+    onBackToBuilder: handleBackToBuilder,
+    isPrimaryRunning,
+    onSendQuery: handleExecuteRun,
+    onRunIngestion: handleRunIngestion,
+    onCancelRun: handleCancelRun,
+    activeRunSlice,
+    onClearChat: handleClearChat,
+    activePreviewNodes,
+    isSnapshotStale,
+    promptBanner,
+    onDismissPromptBanner: handleDismissPromptBanner,
+    isIngestionUpdating,
+    onDraftQueryChange: handleDraftQueryChange,
+    composerFocusSeq,
+    currentNodeIds,
+    onSwitchToIngestionAndReindex: handleSwitchToIngestionAndReindex,
+    runViewTab,
+    onRunViewTabChange: setRunViewTab,
+    canvasBackground: appSettings.canvasBackground,
+    autoOpenTraceOnRun: appSettings.autoOpenTraceOnRun,
+  };
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100vh", width: "100vw", overflow: "hidden" }}>
-      {/* Top Bar */}
-      <TopBar
-        workflowName={workflowName}
-        savedWorkflowName={savedWorkflowName}
-        onWorkflowNameChange={setWorkflowNameSync}
-        onCommitWorkflowName={handleCommitWorkflowName}
-        graphMode={graphMode}
-        viewMode={viewMode}
-        onGraphModeChange={handleGraphModeChange}
-        onOpenWorkflows={handleOpenWorkflows}
-        onOpenCompare={() => void handleOpenCompare()}
-        onUndo={handleUndo}
-        onRedo={handleRedo}
-        canUndo={canvasHistory.past.length > 0}
-        canRedo={canvasHistory.future.length > 0}
-        isDirty={isDirty}
-        onSave={handleSave}
-        onOpenChat={handleOpenChat}
-        onRun={handleRunFromTopBar}
-        onOpenProviders={handleOpenProviders}
-        readyProviderCount={readyProviderCount}
-        isRunning={isModeBusyActive}
-        isCancelling={isActiveCancelling}
-        isSaving={isSaving}
-        justSaved={justSaved}
-      />
-
-      {/* Engine Connecting / Error Banner */}
-      {engineStatus !== "ready" && (
-        <div
-          style={{
-            padding: "6px 16px",
-            backgroundColor: engineStatus === "error" ? "#7f1d1d" : "#1e3a8a",
-            color: "#f8fafc",
-            fontSize: "12px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
+    <>
+      <ErrorBoundary
+        scope={route.page}
+        onReset={() => setRoute({ page: "home", a: "", b: "", cid: "" })}
+      >
+      {route.page === "home" ? (
+        <Suspense
+          fallback={
+            <div
+              style={{
+                height: "100vh",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: "var(--bg-primary)",
+                color: "var(--text-secondary)",
+                fontSize: "13px",
+              }}
+            >
+              Loading Home...
+            </div>
+          }
         >
-          <span>
-            {engineStatus === "connecting"
-              ? "Starting local Ragshell Python engine..."
-              : `Engine connection failed: ${engineError || "Could not reach Python backend"}`}
-          </span>
-        </div>
-      )}
-
-      {templateWarning && (
-        <div
-          role="alert"
-          style={{
-            padding: "6px 16px",
-            backgroundColor: "#78350f",
-            color: "#fef3c7",
-            fontSize: "12px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
+          <HomeScreen
+            currentWorkflowId={workflowId}
+            onLoadTemplate={handleLoadTemplate}
+            onLoadWorkflow={handleLoadWorkflow}
+            onStartBlank={handleStartBlank}
+            onOpenSettings={() => handleOpenSettingsPage("general")}
+            onOpenWrapRepo={handleOpenWrapRepo}
+            onOpenCompare={() => void handleOpenCompare()}
+            readyProviderCount={readyProviderCount}
+            engineStatus={engineStatus}
+            onRenamedWorkflow={handleRenamedWorkflow}
+            onDeletedWorkflow={handleDeletedWorkflow}
+          />
+        </Suspense>
+      ) : route.page === "settings" ? (
+        <Suspense
+          fallback={
+            <div
+              style={{
+                height: "100vh",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: "var(--bg-primary)",
+                color: "var(--text-secondary)",
+                fontSize: "13px",
+              }}
+            >
+              Loading Settings...
+            </div>
+          }
         >
-          <span>{templateWarning}</span>
-          <button
-            type="button"
-            onClick={() => setTemplateWarning(null)}
-            style={{
-              background: "none",
-              border: "none",
-              color: "#fde68a",
-              cursor: "pointer",
-              fontSize: "12px",
-              fontWeight: 600,
-            }}
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
-      {/* Main Workspace: Left Rail + Canvas + Right Docked Panel */}
-      <div style={{ display: "flex", flex: 1, position: "relative", overflow: "hidden" }}>
-        <LeftRail
-          manifests={manifestsList}
-          indices={indices}
-          onDragStartNode={handleDragStartNode}
-          onAddFolderNode={handleAddFolderSource}
-          onAddFileNode={handleAddFileSource}
-          onOpenWrapRepo={handleOpenWrapRepo}
-          onReindex={handleReindexMode}
-          onDeleteIndex={handleDeleteIndex}
-          activeTab={leftRailTab}
-          onTabChange={setLeftRailTab}
-        />
-
-        <Canvas
-          nodes={enrichedNodes}
-          edges={edges}
-          onNodesChange={setNodesSync}
-          onEdgesChange={setEdgesSync}
-          manifests={manifests}
-          onNodeSelect={setSelectedNodeId}
-          onDropNode={handleDropNode}
-          onDeleteNode={handleDeleteNode}
-        />
-
-        {/* Right Docked Panel: Config in Builder Mode, RunView in Run Mode (Decision L1) */}
-        {viewMode === "builder" ? (
-          <ConfigPanel
-            nodeId={selectedNodeId}
-            manifest={selectedNode ? manifests[selectedNode.data.manifestId as string] : null}
-            config={selectedNode ? (selectedNode.data.config as Record<string, any>) || {} : {}}
-            onConfigChange={handleConfigChange}
-            onDeleteNode={handleDeleteNode}
-            onClose={handleCloseInspector}
+          <SettingsScreen
+            activeSection={route.section ?? "providers"}
+            onSelectSection={handleSelectSettingsSection}
+            onBack={handleBackFromSettings}
+            settings={appSettings}
+            onUpdateSettings={handleUpdateAppSettings}
+            onResetDefaults={handleResetAppSettings}
+            engineStatus={engineStatus}
+            engineError={engineError}
             providerCatalog={providerCatalog}
             providerProfiles={providerProfiles}
-            discoveredModelsByProfile={discoveredModelsByProfile}
-            loadingModelsProfileId={loadingModelsProfileId}
-            onLoadProfileModels={ensureProfileModelsLoaded}
-            onOpenProviders={handleOpenProviders}
+            envFile={envFile}
+            onCatalogUpdated={loadProviders}
+            selectedProviderProfileId={selectedProviderProfileId}
+            onSelectProviderProfileId={setSelectedProviderProfileId}
+            readyProviderCount={readyProviderCount}
+            isRunning={isModeBusyActive}
           />
-        ) : (
-          <Suspense fallback={null}>
-            <RunView
-              onBackToBuilder={handleBackToBuilder}
-              graphMode={graphMode}
-              isRunning={isPrimaryRunning}
-              isCancelling={isActiveCancelling}
-              onSendQuery={handleExecuteRun}
-              onRunIngestion={handleRunIngestion}
-              onCancelRun={handleCancelRun}
-              streamingAnswer={activeRunSlice.streamingAnswer}
-              chatTurns={activeRunSlice.chatTurns}
-              ingestionRuns={activeRunSlice.ingestionRuns}
-              onClearChat={handleClearChat}
-              sources={activeRunSlice.sources}
-              nodeRuns={activeRunSlice.nodeRuns}
-              events={activeRunSlice.events}
-              nodeRunStates={activeRunSlice.nodeRunStates}
-              runSnapshot={activeRunSlice.runSnapshot}
-              activePreviewNodes={activePreviewNodes}
-              isSnapshotStale={isSnapshotStale}
-              traceHydration={activeRunSlice.traceHydration}
-              launchStatusNote={activeRunSlice.launchStatusNote}
-              activeRunNotice={activeRunSlice.activeRunNotice}
-              promptBanner={promptBanner}
-              onDismissPromptBanner={handleDismissPromptBanner}
-              isIngestionUpdating={isIngestionUpdating}
-              draftQuery={activeRunSlice.draftQuery}
-              onDraftQueryChange={handleDraftQueryChange}
-              composerFocusSeq={composerFocusSeq}
-              indices={indices}
-              currentNodeIds={currentNodeIds}
-              onSwitchToIngestionAndReindex={handleSwitchToIngestionAndReindex}
-              activeTab={runViewTab}
-              onTabChange={setRunViewTab}
-              onOpenCompare={() => void handleOpenCompare()}
-            />
-          </Suspense>
-        )}
-      </div>
+        </Suspense>
+      ) : route.page === "chat" ? (
+        <Suspense
+          fallback={
+            <div
+              style={{
+                height: "100vh",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: "var(--bg-primary)",
+                color: "var(--text-secondary)",
+                fontSize: "13px",
+              }}
+            >
+              Loading Chat...
+            </div>
+          }
+        >
+          <ChatScreen {...sharedScreenProps} />
+        </Suspense>
+      ) : (
+        <BuilderScreen {...sharedScreenProps} viewMode={viewMode} />
+      )}
+      </ErrorBoundary>
 
       <CompareDirtySaveDialog
         isOpen={compareSavePromptOpen}
@@ -1804,7 +2039,7 @@ export const App: React.FC = () => {
         onSaveAndCompare={() => void handleConfirmSaveAndCompare()}
       />
 
-      {hasOpenedWorkflows && (
+      {isWorkflowsOpen && (
         <Suspense fallback={null}>
           <WorkflowsModal
             isOpen={isWorkflowsOpen}
@@ -1821,7 +2056,7 @@ export const App: React.FC = () => {
         </Suspense>
       )}
 
-      {hasOpenedProviders && (
+      {isProvidersOpen && (
         <Suspense fallback={null}>
           <ProviderSettingsModal
             isOpen={isProvidersOpen}
@@ -1836,7 +2071,7 @@ export const App: React.FC = () => {
         </Suspense>
       )}
 
-      {hasOpenedWrapRepo && (
+      {isWrapRepoOpen && (
         <Suspense fallback={null}>
           <WrapRepoModal
             isOpen={isWrapRepoOpen}
@@ -1846,6 +2081,6 @@ export const App: React.FC = () => {
           />
         </Suspense>
       )}
-    </div>
+    </>
   );
 };

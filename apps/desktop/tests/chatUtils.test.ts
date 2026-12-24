@@ -80,7 +80,7 @@ test("shouldSubmitChatComposerKey handles Enter, Shift+Enter, modifiers, and IME
   assert.equal(shouldSubmitChatComposerKey({ key: "a" }), false);
 });
 
-test("resolveTopBarRunAction opens chat without executing a dummy default query", () => {
+test("resolveTopBarRunAction runs on builder canvas without redirecting to chat or inventing a dummy query", () => {
   assert.deepEqual(
     resolveTopBarRunAction({
       graphMode: "query",
@@ -88,8 +88,8 @@ test("resolveTopBarRunAction opens chat without executing a dummy default query"
       latestTurnQuery: "",
     }),
     {
-      viewMode: "run",
-      shouldExecute: false,
+      viewMode: "builder",
+      shouldExecute: true,
       queryText: "",
     }
   );
@@ -101,7 +101,7 @@ test("resolveTopBarRunAction opens chat without executing a dummy default query"
       latestTurnQuery: "Explain dense retrieval",
     }),
     {
-      viewMode: "run",
+      viewMode: "builder",
       shouldExecute: true,
       queryText: "Explain dense retrieval",
     }
@@ -114,7 +114,7 @@ test("resolveTopBarRunAction opens chat without executing a dummy default query"
       latestTurnQuery: "",
     }),
     {
-      viewMode: "run",
+      viewMode: "builder",
       shouldExecute: true,
       queryText: "",
     }
@@ -129,7 +129,7 @@ test("resolveTopBarRunAction opens chat without executing a dummy default query"
       latestTurnQuery: "Older turn",
     }),
     {
-      viewMode: "run",
+      viewMode: "builder",
       shouldExecute: true,
       queryText: "New draft prompt",
     }

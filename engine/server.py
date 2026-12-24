@@ -294,6 +294,7 @@ class ComparisonPreviewRequest(BaseModel):
     workflow_a_ref: str
     workflow_b_ref: str
     judge_config: JudgeConfigSpec | None = None
+    cases: list[ComparisonTestCaseInput] = Field(default_factory=list)
 
 
 class ComparisonCreateRequest(BaseModel):
@@ -302,6 +303,7 @@ class ComparisonCreateRequest(BaseModel):
     cases: list[ComparisonTestCaseInput] = Field(min_length=1, max_length=MAX_CASES)
     protocol: ComparisonProtocol = Field(default_factory=ComparisonProtocol)
     judge_config: JudgeConfigSpec | None = None
+    dataset_name: str | None = Field(default=None, max_length=120)
     expected_graph_a_hash: str | None = None
     expected_graph_b_hash: str | None = None
     client_request_id: str | None = None
@@ -337,9 +339,14 @@ def create_app(
     boot_nonce: str | None = None,
     require_boot_nonce: bool = False,
     docs_enabled: bool | None = None,
+    close_store_on_shutdown: bool | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI engine application."""
     runtime_paths = resolve_runtime_paths()
+    owns_store = store is None
+    should_close_store = (
+        close_store_on_shutdown if close_store_on_shutdown is not None else owns_store
+    )
     if store is None:
         if not os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get(
             "RAGSHELL_SKIP_LEGACY_MIGRATION"
@@ -381,6 +388,14 @@ def create_app(
             unregister = getattr(app_instance.state, "unregister_log_secret_provider", None)
             if callable(unregister):
                 unregister()
+            if should_close_store:
+                store_obj = getattr(app_instance.state, "store", None)
+                close_fn = getattr(store_obj, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
 
     effective_boot_nonce = (
         boot_nonce
@@ -516,6 +531,8 @@ def create_app(
             if not app.state.active_event_queues.get(run_id):
                 app.state.event_locks.pop(run_id, None)
 
+    _MAX_EVENT_HISTORY_RUNS = 12
+
     def _init_event_history(*run_ids: str) -> None:
         protected = set(run_ids) | _active_protected_run_ids()
         for rid in run_ids:
@@ -523,9 +540,9 @@ def create_app(
                 app.state.event_history[rid] = []
                 app.state.event_seq[rid] = 0
                 app.state.event_oldest_seq[rid] = 1
-        if len(app.state.event_history) > 50:
+        if len(app.state.event_history) > _MAX_EVENT_HISTORY_RUNS:
             for oldest_key in list(app.state.event_history.keys()):
-                if len(app.state.event_history) <= 50:
+                if len(app.state.event_history) <= _MAX_EVENT_HISTORY_RUNS:
                     break
                 if oldest_key in protected:
                     continue
@@ -854,6 +871,30 @@ def create_app(
         if not rec:
             raise HTTPException(status_code=404, detail="Index not found")
         return await asyncio.to_thread(_hydrate_index_status, rec)
+
+    @app.get("/indices/{collection_name}/chunks", dependencies=[Depends(verify_token)])
+    async def browse_index_chunks(
+        collection_name: str,
+        q: str = "",
+        limit: int = 30,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        from nodes.vector_store import LanceDBStore
+
+        clean_name = _validate_id_or_400(collection_name, label="collection_name")
+        rec = app.state.store.get_index_record(clean_name)
+        target_uri = rec.get("uri") if rec and rec.get("uri") else app.state.default_lancedb_uri
+        if not target_uri or not Path(str(target_uri)).is_dir():
+            return {"items": [], "total": 0, "truncated": False}
+        safe_limit = max(1, min(100, int(limit)))
+        safe_offset = max(0, int(offset))
+        store_obj = LanceDBStore(uri=str(target_uri), table_name=clean_name)
+        return await asyncio.to_thread(
+            store_obj.browse_chunks_sync,
+            query=q,
+            limit=safe_limit,
+            offset=safe_offset,
+        )
 
     @app.delete("/indices/{collection_name}", dependencies=[Depends(verify_token)])
     async def delete_index(collection_name: str) -> dict[str, Any]:
@@ -1466,7 +1507,10 @@ def create_app(
             "profiles": list_effective_profiles(app.state.store, app.state.runtime_secrets),
         }
 
-    @app.put("/secrets", dependencies=[Depends(verify_token)])
+    @app.put(
+        "/secrets",
+        dependencies=[Depends(verify_token), Depends(verify_main_secret)],
+    )
     async def set_runtime_secrets_batch(payload: SecretBatchPayload) -> dict[str, int]:
         count = 0
         for ref, val in payload.secrets.items():
@@ -1476,7 +1520,10 @@ def create_app(
                 count += 1
         return {"stored": count}
 
-    @app.put("/secrets/{secret_ref:path}", dependencies=[Depends(verify_token)])
+    @app.put(
+        "/secrets/{secret_ref:path}",
+        dependencies=[Depends(verify_token), Depends(verify_main_secret)],
+    )
     async def set_runtime_secret(secret_ref: str, payload: SecretPayload) -> dict[str, str]:
         clean_ref = secret_ref.strip()
         if not clean_ref:
@@ -1487,7 +1534,10 @@ def create_app(
             app.state.runtime_secrets.pop(clean_ref, None)
         return {"status": "stored", "secret_ref": clean_ref}
 
-    @app.delete("/secrets/{secret_ref:path}", dependencies=[Depends(verify_token)])
+    @app.delete(
+        "/secrets/{secret_ref:path}",
+        dependencies=[Depends(verify_token), Depends(verify_main_secret)],
+    )
     async def delete_runtime_secret(secret_ref: str) -> dict[str, str]:
         clean_ref = secret_ref.strip()
         app.state.runtime_secrets.pop(clean_ref, None)
@@ -1598,9 +1648,7 @@ def create_app(
                 "source": "live",
             }
         fallback_chat, fallback_emb = (
-            await asyncio.to_thread(_collect_litellm_catalog_models, spec)
-            if spec
-            else ([], [])
+            await asyncio.to_thread(_collect_litellm_catalog_models, spec) if spec else ([], [])
         )
         return {
             "profile_id": profile_id,
@@ -1713,6 +1761,7 @@ def create_app(
         try:
             validate_graph(payload.graph, app.state.registry)
         except GraphValidationError as exc:
+            logger.warning("POST /runs rejected (400): %s", exc)
             raise HTTPException(status_code=400, detail=str(exc))
 
         untrusted_resp = _check_graph_trust_or_403(payload.graph, workflow_id=payload.workflow_id)
@@ -1724,15 +1773,20 @@ def create_app(
             try:
                 bypass_nodes = compute_downstream_nodes(payload.graph, payload.from_node_id)
             except ValueError as exc:
+                logger.warning("POST /runs rejected (400): %s", exc)
                 raise HTTPException(status_code=400, detail=str(exc))
         elif payload.bypass_cache:
             bypass_nodes = {n.id for n in payload.graph.nodes}
 
-        run_id = (
-            _validate_id_or_400(payload.run_id, label="run_id")
-            if payload.run_id is not None
-            else uuid.uuid4().hex
-        )
+        try:
+            run_id = (
+                _validate_id_or_400(payload.run_id, label="run_id")
+                if payload.run_id is not None
+                else uuid.uuid4().hex
+            )
+        except HTTPException as exc:
+            logger.warning("POST /runs rejected (400): %s", exc.detail)
+            raise
         req_fingerprint = compute_run_request_fingerprint(payload)
 
         existing_task_to_wait: asyncio.Task[Any] | None = None
@@ -2044,6 +2098,12 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid judge config: {exc}")
 
+        from engine.workflow_compare import validate_relevance_judgments_against_corpus
+
+        judgment_warnings = validate_relevance_judgments_against_corpus(
+            payload.cases, snap["snapshots"]
+        )
+
         return {
             "workflow_a_ref": wf_a["ref"],
             "workflow_b_ref": wf_b["ref"],
@@ -2061,6 +2121,7 @@ def create_app(
             "snapshot_manifest_hash": snap["snapshot_manifest_hash"],
             "alignment": alignment,
             "judge_requirement": judge_req,
+            "judgment_warnings": judgment_warnings,
         }
 
     @app.post("/comparisons", dependencies=[Depends(verify_token)])
@@ -2170,6 +2231,11 @@ def create_app(
                     "id": f"case_{cmp_id[4:]}_c{idx}",
                     "query": c.query,
                     "expected_answer": c.expected_answer,
+                    "relevance_judgments": (
+                        [j.model_dump(mode="json") for j in c.relevant_items]
+                        if c.relevant_items
+                        else None
+                    ),
                 }
                 for idx, c in enumerate(payload.cases)
             ]
@@ -2204,6 +2270,7 @@ def create_app(
                 has_side_effects=has_side_fx,
                 alignment=alignment,
                 cases=case_records,
+                dataset_name=(payload.dataset_name.strip() if payload.dataset_name else None),
             )
 
             task = asyncio.create_task(
@@ -2245,6 +2312,96 @@ def create_app(
     @app.get("/comparisons/{comparison_id}", dependencies=[Depends(verify_token)])
     async def get_workflow_comparison(comparison_id: str) -> dict[str, Any]:
         return _hydrate_comparison_detail(comparison_id)
+
+    @app.get("/comparisons/{comparison_id}/export", dependencies=[Depends(verify_token)])
+    async def export_workflow_comparison(comparison_id: str, format: str = "json") -> Any:
+        import csv
+        import io
+
+        from fastapi.responses import Response
+
+        detail = _hydrate_comparison_detail(comparison_id)
+        safe_id = (
+            "".join(ch for ch in comparison_id if ch.isalnum() or ch in ("_", "-"))[:40]
+            or "comparison"
+        )
+        fmt = format.strip().lower()
+        if fmt == "csv":
+
+            def _csv_safe(val: Any) -> Any:
+                if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+                    return f"'{val}"
+                return val
+
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(
+                [
+                    "dimension",
+                    "metric_id",
+                    "unit",
+                    "level",
+                    "fairness_level",
+                    "status",
+                    "mean_a",
+                    "mean_b",
+                    "delta_b_minus_a",
+                    "missing_reason",
+                ]
+            )
+            scorecard = (detail.get("summary") or {}).get("scorecard") or {}
+            for dim, rows in scorecard.items():
+                for row in rows:
+                    writer.writerow(
+                        [
+                            _csv_safe(dim),
+                            _csv_safe(row.get("metric_id")),
+                            _csv_safe(row.get("unit")),
+                            _csv_safe(row.get("level")),
+                            _csv_safe(row.get("fairness_level")),
+                            _csv_safe(row.get("status")),
+                            _csv_safe(row.get("mean_a")),
+                            _csv_safe(row.get("mean_b")),
+                            _csv_safe(row.get("delta_b_minus_a")),
+                            _csv_safe(row.get("missing_reason") or ""),
+                        ]
+                    )
+            return Response(
+                content=buf.getvalue(),
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{safe_id}_scorecard.csv"'},
+            )
+        if fmt != "json":
+            raise HTTPException(
+                status_code=400, detail="Unsupported export format; use json or csv."
+            )
+        safe_payload = {
+            "id": detail.get("id"),
+            "dataset_name": detail.get("dataset_name"),
+            "name_a": detail.get("name_a"),
+            "name_b": detail.get("name_b"),
+            "status": detail.get("status"),
+            "protocol": detail.get("protocol"),
+            "topology_diff": (detail.get("alignment") or {}).get("topology_diff"),
+            "summary": detail.get("summary"),
+            "cases": [
+                {
+                    "case_index": c.get("case_index"),
+                    "status": c.get("status"),
+                    "deterministic_a": c.get("deterministic_a"),
+                    "deterministic_b": c.get("deterministic_b"),
+                    "operational_a": c.get("operational_a"),
+                    "operational_b": c.get("operational_b"),
+                    "evaluator_results": c.get("evaluator_results"),
+                }
+                for c in detail.get("cases") or []
+            ],
+        }
+        return Response(
+            content=json.dumps(safe_payload, indent=2, default=str),
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{safe_id}_report.json"'},
+        )
 
     @app.post("/comparisons/{comparison_id}/cancel", dependencies=[Depends(verify_token)])
     async def cancel_workflow_comparison(comparison_id: str) -> dict[str, Any]:
@@ -2374,15 +2531,11 @@ def create_app(
             oldest_seq = app.state.event_oldest_seq.get(run_id, 1)
             history_in_memory = run_id in app.state.event_history
 
-        db_exists = (
-            app.state.store.get_run(run_id) is not None if not history_in_memory else False
-        )
+        db_exists = app.state.store.get_run(run_id) is not None if not history_in_memory else False
         has_unsequenced = any(ev.seq is None for ev in buffered)
         history_lost = (not history_in_memory) and db_exists
         replay_complete = (
-            not history_lost
-            and not has_unsequenced
-            and (oldest_seq <= effective_since + 1)
+            not history_lost and not has_unsequenced and (oldest_seq <= effective_since + 1)
         )
         replay_notice = {
             "type": "replay_status",

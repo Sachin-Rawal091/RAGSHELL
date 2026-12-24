@@ -5,22 +5,25 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   Check,
   CheckCircle2,
   Clock,
   Copy,
   Database,
+  ExternalLink,
   FileText,
   GitCompare,
+  KeyRound,
   Loader2,
   MessageSquare,
   Pencil,
   Play,
   RotateCcw,
-  Send,
   Sparkles,
   Square,
   Trash2,
+  Workflow,
   X,
   Zap,
 } from "lucide-react";
@@ -34,15 +37,12 @@ import type {
   RunEvent,
   RunFlowSnapshot,
   RunFlowSnapshotNode,
-  RunPurgeResponse,
   SourceRecord,
   TraceHydrationState,
 } from "../types";
-import { purgeRuns } from "../api";
 import {
   computeRunMetrics,
   isEmbeddingMismatchMessage,
-  parseNodeRunOutputs,
 } from "../utils/graphConversion";
 import {
   extractSourceCitation,
@@ -54,7 +54,14 @@ import {
   shouldSubmitChatComposerKey,
 } from "../utils/chatUtils";
 import type { RunViewTab } from "../utils/sessionUtils";
-import { Badge, Button } from "./ui/primitives";
+import { Trace } from "./Trace";
+import { PurgeRunsDrawer } from "./PurgeRunsDrawer";
+
+const STARTER_PROMPTS = [
+  "Summarize the main concepts in my documents",
+  "What are the key policy rules or thresholds?",
+  "List the indexed sources and their focus",
+];
 
 interface ChatTurnItemProps {
   turn: ChatTurn;
@@ -62,6 +69,7 @@ interface ChatTurnItemProps {
   isBeingEdited: boolean;
   isCopied: boolean;
   disableActions: boolean;
+  sources: SourceRecord[];
   onOpenSources: () => void;
   onRerun: (turn: ChatTurn) => void;
   onEditInComposer: (turn: ChatTurn) => void;
@@ -75,6 +83,7 @@ const ChatTurnItem = memo<ChatTurnItemProps>(
     isBeingEdited,
     isCopied,
     disableActions,
+    sources,
     onOpenSources,
     onRerun,
     onEditInComposer,
@@ -83,259 +92,244 @@ const ChatTurnItem = memo<ChatTurnItemProps>(
     const isError = turn.status === "error";
     const isCancelled = turn.status === "cancelled";
     const isStreamingTurn = turn.status === "streaming";
+    const latestCitations = isLatest && sources.length > 0 ? sources.slice(0, 4) : [];
+
     return (
-      <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+      <div className="rs-chat-turn">
         {turn.query.trim() && (
-          <div style={{ display: "flex", justifyContent: "flex-end" }}>
+          <div className="rs-chat-turn-user-row">
             <div
-              className="rs-chat-bubble-user"
-              style={{
-                outline: isBeingEdited ? "2px solid #38bdf8" : undefined,
-                outlineOffset: isBeingEdited ? "2px" : undefined,
-              }}
+              className={`rs-chat-bubble-user${isBeingEdited ? " is-editing" : ""}`}
             >
-              {turn.query}
+              <span className="rs-chat-user-dot" aria-hidden="true" />
+              <span className="rs-chat-user-text">{turn.query}</span>
             </div>
           </div>
         )}
 
-        <div style={{ display: "flex", justifyContent: "flex-start" }}>
+        <div className="rs-chat-turn-assistant-row">
           <div
-            className="rs-chat-bubble-assistant"
-            style={{
-              borderColor: isError
-                ? "rgba(239, 68, 68, 0.5)"
-                : isStreamingTurn
-                ? "rgba(56, 189, 248, 0.45)"
-                : undefined,
-            }}
+            className={`rs-chat-bubble-assistant${
+              isError ? " is-error" : isStreamingTurn ? " is-streaming" : ""
+            }`}
           >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: "8px",
-                marginBottom: "6px",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                {isStreamingTurn ? (
-                  <Loader2
-                    size={12}
-                    className="ragshell-spin"
-                    color="#38bdf8"
-                    aria-hidden="true"
-                  />
-                ) : (
-                  <Sparkles size={12} color="#38bdf8" aria-hidden="true" />
-                )}
+            <div className="rs-chat-assistant-head">
+              <div className="rs-chat-assistant-brand">
                 <span
-                  style={{
-                    fontSize: "11px",
-                    fontWeight: 700,
-                    color: "#cbd5e1",
-                    letterSpacing: "0.02em",
-                  }}
+                  className={`rs-chat-brand-icon${
+                    isStreamingTurn ? " is-streaming" : ""
+                  }`}
+                  aria-hidden="true"
                 >
-                  Ragshell
+                  {isStreamingTurn ? (
+                    <Loader2 size={12} className="ragshell-spin" />
+                  ) : (
+                    <Sparkles size={12} />
+                  )}
                 </span>
+                <span className="rs-chat-assistant-name">Ragshell</span>
+                {!isStreamingTurn && typeof turn.durationMs === "number" && (
+                  <span className="rs-chat-meta-mono">
+                    {turn.durationMs >= 1000
+                      ? `${(turn.durationMs / 1000).toFixed(2)}s`
+                      : `${turn.durationMs.toFixed(0)}ms`}
+                  </span>
+                )}
+                {!isStreamingTurn &&
+                  typeof turn.cachedCount === "number" &&
+                  turn.cachedCount > 0 && (
+                    <span className="rs-theme-badge rs-theme-badge-info">
+                      <Zap size={10} aria-hidden="true" />
+                      {turn.cachedCount} cached
+                    </span>
+                  )}
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                {isStreamingTurn && <Badge tone="info">Streaming</Badge>}
-                {isError && <Badge tone="danger">Error</Badge>}
-                {isCancelled && <Badge tone="warning">Cancelled</Badge>}
-              </div>
-            </div>
 
-            {turn.answer ? (
-              <div style={{ whiteSpace: "pre-wrap", color: "#f8fafc" }}>{turn.answer}</div>
-            ) : isStreamingTurn ? (
-              <div style={{ color: "#94a3b8", fontStyle: "italic" }}>
-                Thinking and running pipeline...
-              </div>
-            ) : null}
+              <div className="rs-chat-assistant-badges">
+                {isStreamingTurn && (
+                  <span className="rs-theme-badge rs-theme-badge-warning">
+                    Streaming...
+                  </span>
+                )}
+                {isError && (
+                  <span className="rs-theme-badge rs-theme-badge-error">Error</span>
+                )}
+                {isCancelled && (
+                  <span className="rs-theme-badge rs-theme-badge-warning">
+                    Cancelled
+                  </span>
+                )}
 
-            {turn.error && (
-              <div
-                role="alert"
-                style={{
-                  marginTop: turn.answer ? "8px" : "0",
-                  padding: "8px 10px",
-                  borderRadius: "6px",
-                  backgroundColor: "rgba(239, 68, 68, 0.12)",
-                  border: "1px solid rgba(239, 68, 68, 0.35)",
-                  color: "#fca5a5",
-                  fontSize: "12px",
-                  whiteSpace: "pre-wrap",
-                }}
-              >
-                {turn.error}
-              </div>
-            )}
-
-            {!isStreamingTurn &&
-              (turn.answer ||
-                turn.error ||
-                turn.query.trim() ||
-                turn.sourcesCount !== undefined) && (
-                <div
-                  style={{
-                    marginTop: "8px",
-                    paddingTop: "6px",
-                    borderTop: "1px solid #1e293b",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    flexWrap: "wrap",
-                    gap: "8px",
-                    fontSize: "11px",
-                    color: "#94a3b8",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                    {typeof turn.durationMs === "number" && (
-                      <span>
-                        {turn.durationMs >= 1000
-                          ? `${(turn.durationMs / 1000).toFixed(2)}s`
-                          : `${turn.durationMs.toFixed(0)}ms`}
-                      </span>
+                {!isStreamingTurn && turn.query.trim() && (
+                  <div className="rs-chat-turn-actions">
+                    {!isError && !isCancelled && (
+                      <button
+                        type="button"
+                        disabled={disableActions}
+                        aria-label="Rerun query"
+                        title={`Rerun "${turn.query}"`}
+                        onClick={() => onRerun(turn)}
+                        className="rs-chat-action-btn"
+                      >
+                        <RotateCcw size={11} aria-hidden="true" />
+                        <span>Rerun</span>
+                      </button>
                     )}
-                    {typeof turn.cachedCount === "number" && turn.cachedCount > 0 && (
-                      <span style={{ color: "#22d3ee" }}>{turn.cachedCount} cached</span>
-                    )}
-                    {isLatest &&
-                      typeof turn.sourcesCount === "number" &&
-                      turn.sourcesCount > 0 && (
-                        <button
-                          type="button"
-                          onClick={onOpenSources}
-                          style={{
-                            background: "none",
-                            border: "none",
-                            padding: 0,
-                            color: "#38bdf8",
-                            fontSize: "11px",
-                            fontWeight: 600,
-                            cursor: "pointer",
-                          }}
-                        >
-                          {turn.sourcesCount} source
-                          {turn.sourcesCount === 1 ? "" : "s"}
-                        </button>
-                      )}
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                    {turn.query.trim() && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={disableActions}
-                          aria-label={
-                            isError || isCancelled ? "Retry query" : "Rerun query"
-                          }
-                          title={
-                            isError || isCancelled
-                              ? `Retry "${turn.query}"`
-                              : `Rerun "${turn.query}"`
-                          }
-                          onClick={() => onRerun(turn)}
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            padding: "2px 7px",
-                            borderRadius: "4px",
-                            backgroundColor:
-                              isError || isCancelled
-                                ? "rgba(56, 189, 248, 0.14)"
-                                : "transparent",
-                            border:
-                              isError || isCancelled
-                                ? "1px solid rgba(56, 189, 248, 0.45)"
-                                : "1px solid transparent",
-                            color: disableActions
-                              ? "#475569"
-                              : isError || isCancelled
-                              ? "#38bdf8"
-                              : "#94a3b8",
-                            fontSize: "11px",
-                            fontWeight: isError || isCancelled ? 600 : 500,
-                            cursor: disableActions ? "not-allowed" : "pointer",
-                          }}
-                        >
-                          <RotateCcw size={11} aria-hidden="true" />
-                          {isError || isCancelled ? "Retry" : "Rerun"}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={disableActions}
-                          aria-label={isBeingEdited ? "Editing query" : "Edit query in composer"}
-                          title={
-                            isBeingEdited
-                              ? "Currently editing this query below"
-                              : "Edit this query and rerun in place"
-                          }
-                          onClick={() => onEditInComposer(turn)}
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            background: isBeingEdited
-                              ? "rgba(56, 189, 248, 0.14)"
-                              : "none",
-                            border: isBeingEdited
-                              ? "1px solid rgba(56, 189, 248, 0.45)"
-                              : "none",
-                            borderRadius: "4px",
-                            padding: "2px 6px",
-                            color: disableActions
-                              ? "#475569"
-                              : isBeingEdited
-                              ? "#38bdf8"
-                              : "#94a3b8",
-                            fontSize: "11px",
-                            fontWeight: isBeingEdited ? 600 : 400,
-                            cursor: disableActions ? "not-allowed" : "pointer",
-                          }}
-                        >
-                          <Pencil size={11} aria-hidden="true" />
-                          {isBeingEdited ? "Editing" : "Edit"}
-                        </button>
-                      </>
-                    )}
+                    <button
+                      type="button"
+                      disabled={disableActions}
+                      aria-label={
+                        isBeingEdited ? "Editing query" : "Edit query in composer"
+                      }
+                      title={
+                        isBeingEdited
+                          ? "Currently editing this query below"
+                          : "Edit this query and rerun in place"
+                      }
+                      onClick={() => onEditInComposer(turn)}
+                      className={`rs-chat-action-btn${
+                        isBeingEdited ? " is-active" : ""
+                      }`}
+                    >
+                      <Pencil size={11} aria-hidden="true" />
+                      <span>{isBeingEdited ? "Editing" : "Edit"}</span>
+                    </button>
                     {turn.answer && (
                       <button
                         type="button"
                         aria-label="Copy response"
                         title="Copy response"
                         onClick={() => onCopyAnswer(turn.runId, turn.answer)}
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: "4px",
-                          background: "none",
-                          border: "none",
-                          padding: "2px 4px",
-                          color: isCopied ? "#34d399" : "#94a3b8",
-                          fontSize: "11px",
-                          cursor: "pointer",
-                        }}
+                        className={`rs-chat-action-btn${isCopied ? " is-copied" : ""}`}
                       >
                         {isCopied ? (
                           <>
                             <Check size={11} aria-hidden="true" />
-                            Copied
+                            <span>Copied</span>
                           </>
                         ) : (
                           <>
                             <Copy size={11} aria-hidden="true" />
-                            Copy
+                            <span>Copy</span>
                           </>
                         )}
                       </button>
                     )}
                   </div>
+                )}
+              </div>
+            </div>
+
+            {turn.answer ? (
+              <div className="rs-chat-answer-text">
+                {turn.answer}
+                {isStreamingTurn && (
+                  <span className="rs-trace-cursor" aria-hidden="true" />
+                )}
+              </div>
+            ) : isStreamingTurn ? (
+              <div className="rs-chat-thinking">
+                Thinking and running pipeline...
+              </div>
+            ) : null}
+
+            {turn.error && (
+              <div className="rs-chat-error-card" role="alert">
+                <div className="rs-chat-error-text">
+                  <AlertCircle size={14} aria-hidden="true" />
+                  <span>{turn.error}</span>
+                </div>
+                {!isStreamingTurn && turn.query.trim() && (
+                  <div className="rs-chat-error-actions">
+                    <button
+                      type="button"
+                      disabled={disableActions}
+                      aria-label="Retry query"
+                      title={`Retry "${turn.query}"`}
+                      onClick={() => onRerun(turn)}
+                      className="rs-theme-btn rs-theme-btn-primary rs-theme-btn-sm"
+                    >
+                      <RotateCcw size={11} aria-hidden="true" />
+                      <span>Retry</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={disableActions}
+                      onClick={() => onEditInComposer(turn)}
+                      className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm"
+                    >
+                      <Pencil size={11} aria-hidden="true" />
+                      <span>Edit query</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {isCancelled && !turn.error && !isStreamingTurn && turn.query.trim() && (
+              <div className="rs-chat-error-actions">
+                <button
+                  type="button"
+                  disabled={disableActions}
+                  aria-label="Retry query"
+                  title={`Retry "${turn.query}"`}
+                  onClick={() => onRerun(turn)}
+                  className="rs-theme-btn rs-theme-btn-primary rs-theme-btn-sm"
+                >
+                  <RotateCcw size={11} aria-hidden="true" />
+                  <span>Retry</span>
+                </button>
+              </div>
+            )}
+
+            {!isStreamingTurn &&
+              (latestCitations.length > 0 ||
+                (isLatest &&
+                  typeof turn.sourcesCount === "number" &&
+                  turn.sourcesCount > 0)) && (
+                <div className="rs-chat-citation-row">
+                  {latestCitations.length > 0 ? (
+                    latestCitations.map((src, idx) => {
+                      const citation = extractSourceCitation(src);
+                      const score =
+                        typeof src._distance === "number"
+                          ? (1 - src._distance).toFixed(2)
+                          : null;
+                      return (
+                        <button
+                          key={src.chunk_id || src.id || `cite-${idx}`}
+                          type="button"
+                          onClick={onOpenSources}
+                          className="rs-chat-citation-chip"
+                          title="View retrieved source chunks"
+                        >
+                          <span className="rs-chat-citation-idx">[{idx + 1}]</span>
+                          <span className="rs-chat-citation-name">
+                            {src.asset_id || src.id || "source"}
+                          </span>
+                          {citation?.page !== undefined && (
+                            <span className="rs-chat-citation-meta">
+                              p.{citation.page}
+                            </span>
+                          )}
+                          {score !== null && (
+                            <span className="rs-chat-citation-meta">{score}</span>
+                          )}
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={onOpenSources}
+                      className="rs-chat-citation-chip"
+                    >
+                      <span className="rs-chat-citation-idx">
+                        {turn.sourcesCount} source
+                        {turn.sourcesCount === 1 ? "" : "s"}
+                      </span>
+                    </button>
+                  )}
                 </div>
               )}
           </div>
@@ -346,7 +340,11 @@ const ChatTurnItem = memo<ChatTurnItemProps>(
 );
 ChatTurnItem.displayName = "ChatTurnItem";
 
-interface RunViewProps {
+export interface RunViewProps {
+  layout?: "docked" | "full";
+  workflowName?: string;
+  onOpenProviders?: () => void;
+  readyProviderCount?: number;
   onBackToBuilder: () => void;
   graphMode?: GraphMode;
   isRunning: boolean;
@@ -383,9 +381,14 @@ interface RunViewProps {
   activeTab?: RunViewTab;
   onTabChange?: (tab: RunViewTab) => void;
   onOpenCompare?: () => void;
+  onSelectNodeInBuilder?: (nodeId: string) => void;
 }
 
 export const RunView: React.FC<RunViewProps> = React.memo(({
+  layout = "docked",
+  workflowName,
+  onOpenProviders,
+  readyProviderCount,
   onBackToBuilder,
   graphMode = "query",
   isRunning,
@@ -419,8 +422,12 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
   activeTab: controlledTab,
   onTabChange,
   onOpenCompare,
+  onSelectNodeInBuilder,
 }) => {
-  const [internalTab, setInternalTab] = useState<RunViewTab>(controlledTab ?? "answer");
+  const isFull = layout === "full";
+  const [internalTab, setInternalTab] = useState<RunViewTab>(
+    controlledTab ?? (isFull ? "trace" : "answer")
+  );
   const activeTab = controlledTab ?? internalTab;
   const setActiveTab = useCallback(
     (next: RunViewTab) => {
@@ -429,6 +436,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
     },
     [onTabChange]
   );
+
   const [localInputQuery, setLocalInputQuery] = useState("");
   const inputQuery = typeof draftQuery === "string" ? draftQuery : localInputQuery;
   const setInputQuery = useCallback(
@@ -444,35 +452,38 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
     },
     [onDraftQueryChange, promptBanner, onDismissPromptBanner]
   );
+
   const [editingTurnRunId, setEditingTurnRunId] = useState<string | null>(null);
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
   const [focusedTraceNodeId, setFocusedTraceNodeId] = useState<string | null>(null);
-  const [traceFocusSeq, setTraceFocusSeq] = useState<number>(0);
-  const [purgeKeepLatest, setPurgeKeepLatest] = useState<number>(10);
-  const [purgePreview, setPurgePreview] = useState<RunPurgeResponse | null>(null);
-  const [purgeBusy, setPurgeBusy] = useState<boolean>(false);
-  const [purgeNotice, setPurgeNotice] = useState<string | null>(null);
-  const traceCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const [purgeOpen, setPurgeOpen] = useState(false);
+
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const isNearBottomRef = useRef<boolean>(true);
   const lastFocusSeqRef = useRef<number>(composerFocusSeq);
+  const resizeRafRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (activeTab === "answer" && isNearBottomRef.current) {
+    if ((isFull || activeTab === "answer") && isNearBottomRef.current) {
       chatEndRef.current?.scrollIntoView({
         behavior: isRunning ? "auto" : "smooth",
         block: "end",
       });
     }
-  }, [activeTab, chatTurns, ingestionRuns, isRunning]);
+  }, [isFull, activeTab, chatTurns, ingestionRuns, isRunning]);
 
   useEffect(() => {
-    if (graphMode === "query" && activeTab === "answer" && chatTurns.length === 0 && !isRunning) {
+    if (
+      graphMode === "query" &&
+      (isFull || activeTab === "answer") &&
+      chatTurns.length === 0 &&
+      !isRunning
+    ) {
       composerRef.current?.focus();
     }
-  }, [graphMode, activeTab, chatTurns.length, isRunning]);
+  }, [graphMode, isFull, activeTab, chatTurns.length, isRunning]);
 
   useEffect(() => {
     if (composerFocusSeq !== lastFocusSeqRef.current) {
@@ -498,15 +509,17 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
   }, [chatTurns, editingTurnRunId]);
 
   useEffect(() => {
-    if (activeTab === "trace" && focusedTraceNodeId) {
-      const targetEl = traceCardRefs.current[focusedTraceNodeId];
-      if (targetEl) {
-        targetEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    return () => {
+      if (resizeRafRef.current !== null) {
+        cancelAnimationFrame(resizeRafRef.current);
       }
-    }
-  }, [activeTab, focusedTraceNodeId, traceFocusSeq, nodeRuns.length]);
+    };
+  }, []);
 
-  const metrics = useMemo(() => computeRunMetrics(nodeRuns, events), [nodeRuns, events]);
+  const metrics = useMemo(
+    () => computeRunMetrics(nodeRuns, events),
+    [nodeRuns, events]
+  );
 
   const indexSummary = useMemo(() => summarizeIndexStatus(indices), [indices]);
 
@@ -515,11 +528,21 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
     return nodeRuns.some((nr) => isEmbeddingMismatchMessage(nr.error));
   }, [streamingAnswer, nodeRuns]);
 
-  const currentNodeIdSet = useMemo(() => new Set(currentNodeIds), [currentNodeIds]);
+  const nodeLabels = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const n of activePreviewNodes) {
+      map[n.id] = n.label || n.id;
+    }
+    if (runSnapshot?.nodes) {
+      for (const n of runSnapshot.nodes) {
+        map[n.id] = n.label || n.id;
+      }
+    }
+    return map;
+  }, [activePreviewNodes, runSnapshot]);
 
-  const latestTurnQuery =
-    chatTurns.length > 0 ? chatTurns[chatTurns.length - 1].query : "";
-
+  const latestTurn = chatTurns.length > 0 ? chatTurns[chatTurns.length - 1] : null;
+  const latestTurnQuery = latestTurn?.query ?? "";
   const activeQueryForRerun =
     inputQuery.trim() || runSnapshot?.queryText?.trim() || latestTurnQuery.trim() || "";
 
@@ -562,7 +585,6 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
   const triggerActiveQuery = (bypassCache: boolean) => {
     if (!activeQueryForRerun || isRunning) return;
     isNearBottomRef.current = true;
-    const latestTurn = chatTurns.length > 0 ? chatTurns[chatTurns.length - 1] : null;
     const shouldReplaceLatest =
       !inputQuery.trim() &&
       Boolean(latestTurn) &&
@@ -590,15 +612,6 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
   isRunningRef.current = isRunning;
   const editingTurnRunIdRef = useRef(editingTurnRunId);
   editingTurnRunIdRef.current = editingTurnRunId;
-  const resizeRafRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (resizeRafRef.current !== null) {
-        cancelAnimationFrame(resizeRafRef.current);
-      }
-    };
-  }, []);
 
   const handleOpenSourcesTab = useCallback(() => setActiveTab("sources"), [setActiveTab]);
 
@@ -626,18 +639,30 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
     }
   };
 
-  const handleReuseQueryInComposer = useCallback((turn: ChatTurn) => {
-    setEditingTurnRunId(turn.runId);
-    setInputQuery(turn.query);
-    setActiveTab("answer");
-    requestAnimationFrame(() => {
-      if (composerRef.current) {
-        composerRef.current.focus();
-        composerRef.current.style.height = "auto";
-        composerRef.current.style.height = `${Math.min(composerRef.current.scrollHeight, 96)}px`;
+  const handleReuseQueryInComposer = useCallback(
+    (turn: ChatTurn) => {
+      setEditingTurnRunId(turn.runId);
+      setInputQuery(turn.query);
+      if (!isFull) {
+        setActiveTab("answer");
       }
+      requestAnimationFrame(() => {
+        if (composerRef.current) {
+          composerRef.current.focus();
+          composerRef.current.style.height = "auto";
+          composerRef.current.style.height = `${Math.min(composerRef.current.scrollHeight, 120)}px`;
+        }
+      });
+    },
+    [isFull, setActiveTab, setInputQuery]
+  );
+
+  const handleApplyStarterPrompt = (prompt: string) => {
+    setInputQuery(prompt);
+    requestAnimationFrame(() => {
+      composerRef.current?.focus();
     });
-  }, [setActiveTab]);
+  };
 
   const handleCopyAnswer = useCallback(async (turnId: string, text: string) => {
     if (!text) return;
@@ -654,330 +679,307 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
 
   const handleSelectSnapshotNode = (nodeId: string) => {
     setFocusedTraceNodeId(nodeId);
-    setTraceFocusSeq((s) => s + 1);
     setActiveTab("trace");
   };
 
-  return (
-    <div
-      style={{
-        width: "430px",
-        transition: "width 140ms ease",
-        backgroundColor: "#1e293b",
-        borderLeft: "1px solid #334155",
-        display: "flex",
-        flexDirection: "column",
-        height: "100%",
-        userSelect: "none",
-      }}
-    >
-      {/* Top Header & Back to Builder (Decision L1) */}
-      <div
-        style={{
-          padding: "10px 14px",
-          borderBottom: "1px solid #334155",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          backgroundColor: "#0f172a",
-        }}
-      >
-        <button
-          type="button"
-          onClick={onBackToBuilder}
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: "6px",
-            background: "none",
-            border: "none",
-            color: "#38bdf8",
-            fontSize: "12px",
-            fontWeight: 600,
-            cursor: "pointer",
-            padding: "2px 4px",
-            borderRadius: "4px",
-          }}
-        >
-          <ArrowLeft size={14} aria-hidden="true" />
-          Back to builder
-        </button>
+  const handleRetryTraceNode = useCallback(
+    (nodeId: string) => {
+      if (isRunning) return;
+      if (graphMode === "ingestion") {
+        onSendQuery("", { fromNodeId: nodeId });
+        return;
+      }
+      if (!activeQueryForRerun) {
+        composerRef.current?.focus();
+        return;
+      }
+      onSendQuery(activeQueryForRerun, { fromNodeId: nodeId });
+    },
+    [isRunning, graphMode, activeQueryForRerun, onSendQuery]
+  );
 
-        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-          {isRunning && onCancelRun && (
+  const handleOpenConfigFromTrace = useCallback(
+    (nodeId: string) => {
+      onSelectNodeInBuilder?.(nodeId);
+      onBackToBuilder();
+    },
+    [onSelectNodeInBuilder, onBackToBuilder]
+  );
+
+  const shortRunId = runSnapshot?.runId
+    ? runSnapshot.runId.slice(0, 10)
+    : latestTurn?.runId
+    ? latestTurn.runId.slice(0, 10)
+    : null;
+
+  const expectedNodeIdsForTrace =
+    isRunning || events.length > 0 || nodeRuns.length > 0 ? currentNodeIds : [];
+
+  const renderAlerts = () => (
+    <>
+      {showMismatchReindexCta && (
+        <div className="rs-chat-alert rs-chat-alert-error" role="alert">
+          <div className="rs-chat-alert-title">
+            <AlertCircle size={14} aria-hidden="true" />
+            <span>Embedding fingerprint mismatch with existing index</span>
+          </div>
+          <p className="rs-chat-alert-desc">
+            Your query embedder differs from the stored LanceDB index. Re-index documents or align
+            the embedder model and dimension.
+          </p>
+          {onSwitchToIngestionAndReindex && (
             <button
               type="button"
-              disabled={isCancelling}
-              onClick={onCancelRun}
-              title={isCancelling ? "Cancellation requested..." : "Cancel active run"}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "4px",
-                padding: "3px 8px",
-                backgroundColor: isCancelling ? "#7f1d1d" : "#dc2626",
-                border: "1px solid #ef4444",
-                borderRadius: "4px",
-                color: "#ffffff",
-                fontSize: "11px",
-                fontWeight: 600,
-                cursor: isCancelling ? "wait" : "pointer",
-                opacity: isCancelling ? 0.75 : 1,
-              }}
+              onClick={onSwitchToIngestionAndReindex}
+              className="rs-theme-btn rs-theme-btn-primary rs-theme-btn-sm"
             >
-              <Square size={10} fill="#ffffff" aria-hidden="true" />
-              {isCancelling ? "Cancelling..." : "Cancel"}
-            </button>
-          )}
-          {!isRunning && graphMode === "ingestion" && onRunIngestion && (
-            <>
-              <button
-                type="button"
-                onClick={() => onRunIngestion(false)}
-                title="Run ingestion pipeline"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "4px",
-                  padding: "3px 8px",
-                  backgroundColor: "#0c4a6e",
-                  border: "1px solid #0284c7",
-                  borderRadius: "4px",
-                  color: "#e0f2fe",
-                  fontSize: "11px",
-                  fontWeight: 600,
-                  cursor: "pointer",
-                }}
-              >
-                <Play size={10} fill="#e0f2fe" aria-hidden="true" />
-                Run Ingestion
-              </button>
-              <button
-                type="button"
-                onClick={() => onRunIngestion(true)}
-                title="Run ingestion pipeline ignoring cache"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "4px",
-                  padding: "3px 8px",
-                  backgroundColor: "#1e293b",
-                  border: "1px solid #334155",
-                  borderRadius: "4px",
-                  color: "#cbd5e1",
-                  fontSize: "11px",
-                  cursor: "pointer",
-                }}
-              >
-                <RotateCcw size={11} aria-hidden="true" />
-                Fresh run
-              </button>
-            </>
-          )}
-          {!isRunning && graphMode === "query" && runSnapshot && runSnapshot.mode === "query" && activeQueryForRerun && (
-            <>
-              <button
-                type="button"
-                onClick={() => triggerActiveQuery(false)}
-                title={`Rerun "${activeQueryForRerun}" using cache where unchanged`}
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "4px",
-                  padding: "3px 8px",
-                  backgroundColor: "#0c4a6e",
-                  border: "1px solid #0284c7",
-                  borderRadius: "4px",
-                  color: "#e0f2fe",
-                  fontSize: "11px",
-                  fontWeight: 600,
-                  cursor: "pointer",
-                }}
-              >
-                <Play size={10} fill="#e0f2fe" aria-hidden="true" />
-                Rerun
-              </button>
-              <button
-                type="button"
-                onClick={() => triggerActiveQuery(true)}
-                title="Run full pipeline ignoring cached node outputs"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "4px",
-                  padding: "3px 8px",
-                  backgroundColor: "#1e293b",
-                  border: "1px solid #334155",
-                  borderRadius: "4px",
-                  color: "#cbd5e1",
-                  fontSize: "11px",
-                  cursor: "pointer",
-                }}
-              >
-                <RotateCcw size={11} aria-hidden="true" />
-                Fresh run
-              </button>
-            </>
-          )}
-          {onOpenCompare && (
-            <button
-              type="button"
-              onClick={onOpenCompare}
-              title="Compare two Workflows side-by-side"
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "4px",
-                padding: "3px 8px",
-                backgroundColor: "#1e293b",
-                border: "1px solid #334155",
-                borderRadius: "4px",
-                color: "#e2e8f0",
-                fontSize: "11px",
-                fontWeight: 500,
-                cursor: "pointer",
-              }}
-            >
-              <GitCompare size={11} color="#38bdf8" aria-hidden="true" />
-              Compare
+              Switch to Ingestion &amp; Re-index
             </button>
           )}
         </div>
-      </div>
+      )}
 
-      {/* Flow (this run) Snapshot OR Active Mode Graph Preview */}
-      {runSnapshot && runSnapshot.mode === graphMode && runSnapshot.nodes.length > 0 ? (
-        <div
-          style={{
-            padding: "8px 12px",
-            backgroundColor: "#0b1324",
-            borderBottom: "1px solid #334155",
-            display: "flex",
-            flexDirection: "column",
-            gap: "6px",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: "8px",
-            }}
-          >
-            <span style={{ fontSize: "10px", color: "#94a3b8", fontWeight: 600 }}>
-              Click a node to inspect Trace
-            </span>
-            {isSnapshotStale && (
-              <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                <span
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "4px",
-                    fontSize: "10px",
-                    fontWeight: 600,
-                    padding: "2px 7px",
-                    borderRadius: "4px",
-                    backgroundColor: "rgba(245, 158, 11, 0.16)",
-                    border: "1px solid rgba(245, 158, 11, 0.45)",
-                    color: "#fde68a",
-                  }}
+      {activeRunNotice && (
+        <div className="rs-chat-alert rs-chat-alert-info">{activeRunNotice}</div>
+      )}
+
+      {graphMode === "query" && isIngestionUpdating && (
+        <div className="rs-chat-alert rs-chat-alert-warning" role="status">
+          <Database size={13} aria-hidden="true" />
+          <span>
+            Ingestion is updating the vector index in the background; query results may reflect
+            partial writes.
+          </span>
+        </div>
+      )}
+    </>
+  );
+
+  const renderConversationArea = () => (
+    <>
+      {graphMode === "ingestion" ? (
+        <div className="rs-chat-section">
+          {ingestionRuns.length > 0 && (
+            <div className="rs-chat-section-head">
+              <span className="rs-chat-section-label">Ingestion Activity</span>
+              {onClearChat && (
+                <button
+                  type="button"
+                  className="rs-theme-btn rs-theme-btn-ghost rs-theme-btn-sm"
+                  onClick={onClearChat}
+                  title="Clear completed ingestion records"
                 >
-                  <AlertTriangle size={11} aria-hidden="true" />
-                  Edited since this run
-                </span>
-                {!isRunning && (graphMode === "ingestion" ? Boolean(onRunIngestion) : Boolean(activeQueryForRerun)) && (
+                  <Trash2 size={11} aria-hidden="true" />
+                  <span>Clear history</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {ingestionRuns.length === 0 ? (
+            <div className="rs-chat-empty-card">
+              <span className="rs-chat-empty-icon" aria-hidden="true">
+                <Database size={20} />
+              </span>
+              <div className="rs-chat-empty-title">Ready to ingest documents</div>
+              <p className="rs-chat-empty-desc">
+                Run your ingestion pipeline to load, chunk, embed, and store vectors in LanceDB.
+              </p>
+              {onRunIngestion && (
+                <button
+                  type="button"
+                  className="rs-theme-btn rs-theme-btn-primary"
+                  onClick={() => onRunIngestion(false)}
+                  disabled={isRunning}
+                >
+                  <Play size={13} fill="currentColor" aria-hidden="true" />
+                  <span>Run Ingestion Pipeline</span>
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="rs-chat-turn-list">
+              {ingestionRuns.map((rec) => (
+                <div
+                  key={rec.runId}
+                  className={`rs-chat-ingest-card is-${rec.status}`}
+                >
+                  <div className="rs-chat-ingest-head">
+                    <span className="rs-chat-ingest-title">
+                      {rec.workflowName || "Ingestion Flow"}
+                    </span>
+                    <span
+                      className={`rs-theme-badge ${
+                        rec.status === "done"
+                          ? "rs-theme-badge-success"
+                          : rec.status === "error"
+                          ? "rs-theme-badge-error"
+                          : rec.status === "running" || rec.status === "cancelling"
+                          ? "rs-theme-badge-warning"
+                          : "rs-theme-badge-neutral"
+                      }`}
+                    >
+                      {rec.status === "cancelling"
+                        ? "Cancelling..."
+                        : rec.status === "running"
+                        ? "Running"
+                        : rec.status === "done"
+                        ? "Completed"
+                        : rec.status === "cancelled"
+                        ? "Cancelled"
+                        : "Error"}
+                    </span>
+                  </div>
+                  <div className="rs-chat-ingest-meta">
+                    <span>{rec.nodeCount} node(s)</span>
+                    {typeof rec.durationMs === "number" && (
+                      <span>
+                        {rec.durationMs >= 1000
+                          ? `${(rec.durationMs / 1000).toFixed(2)}s`
+                          : `${rec.durationMs.toFixed(0)}ms`}
+                      </span>
+                    )}
+                    {rec.summary && (
+                      <span className="rs-chat-ingest-summary">{rec.summary}</span>
+                    )}
+                  </div>
+                  {rec.error && (
+                    <div className="rs-chat-ingest-error">{rec.error}</div>
+                  )}
+                </div>
+              ))}
+              <div ref={chatEndRef} />
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="rs-chat-section">
+          {chatTurns.length > 0 && (
+            <div className="rs-chat-section-head">
+              <span className="rs-chat-section-label">Conversation</span>
+              {onClearChat && (
+                <button
+                  type="button"
+                  className="rs-theme-btn rs-theme-btn-ghost rs-theme-btn-sm"
+                  onClick={onClearChat}
+                  title="Clear conversation history"
+                >
+                  <Trash2 size={11} aria-hidden="true" />
+                  <span>Clear chat</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {chatTurns.length === 0 ? (
+            <div
+              className={`rs-chat-empty-card${promptBanner ? " is-highlighted" : ""}`}
+            >
+              <span className="rs-chat-empty-icon" aria-hidden="true">
+                <Sparkles size={20} />
+              </span>
+              <div className="rs-chat-empty-title">
+                Ask a question about your documents
+              </div>
+              <p className="rs-chat-empty-desc">
+                {promptBanner ||
+                  "Type a message below and press Enter to stream answers from your pipeline."}
+              </p>
+              <div className="rs-chat-starter-row">
+                {STARTER_PROMPTS.map((starter) => (
                   <button
+                    key={starter}
                     type="button"
-                    onClick={() =>
-                      graphMode === "ingestion" ? onRunIngestion?.(false) : triggerActiveQuery(false)
-                    }
-                    title={
-                      graphMode === "ingestion"
-                        ? "Run updated ingestion workflow"
-                        : `Rerun "${activeQueryForRerun}" with updated workflow`
-                    }
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: "4px",
-                      padding: "2px 7px",
-                      borderRadius: "4px",
-                      backgroundColor: "#0284c7",
-                      border: "1px solid #38bdf8",
-                      color: "#ffffff",
-                      fontSize: "10px",
-                      fontWeight: 600,
-                      cursor: "pointer",
-                    }}
+                    className="rs-chat-starter-pill"
+                    onClick={() => handleApplyStarterPrompt(starter)}
                   >
-                    <Play size={9} fill="#ffffff" aria-hidden="true" />
-                    Rerun
+                    {starter}
                   </button>
-                )}
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="rs-chat-turn-list">
+              {chatTurns.map((turn, idx) => (
+                <ChatTurnItem
+                  key={turn.runId}
+                  turn={turn}
+                  isLatest={idx === chatTurns.length - 1}
+                  isBeingEdited={editingTurnRunId === turn.runId}
+                  isCopied={copiedTurnId === turn.runId}
+                  disableActions={isRunning}
+                  sources={sources}
+                  onOpenSources={handleOpenSourcesTab}
+                  onRerun={handleRerunTurn}
+                  onEditInComposer={handleReuseQueryInComposer}
+                  onCopyAnswer={handleCopyAnswer}
+                />
+              ))}
+              <div ref={chatEndRef} />
+            </div>
+          )}
+        </div>
+      )}
+    </>
+  );
+
+  const renderFlowAndMetrics = () => (
+    <div className="rs-chat-overview-stack">
+      {runSnapshot && runSnapshot.mode === graphMode && runSnapshot.nodes.length > 0 ? (
+        <div className="rs-chat-flow-card">
+          <div className="rs-chat-flow-head">
+            <span className="rs-chat-section-label">Flow (this run)</span>
+            {isSnapshotStale && (
+              <div className="rs-chat-stale-row">
+                <span className="rs-trace-stale-pill" role="status">
+                  <AlertTriangle size={11} aria-hidden="true" />
+                  <span>Edited since this run</span>
+                </span>
+                {!isRunning &&
+                  (graphMode === "ingestion"
+                    ? Boolean(onRunIngestion)
+                    : Boolean(activeQueryForRerun)) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        graphMode === "ingestion"
+                          ? onRunIngestion?.(false)
+                          : triggerActiveQuery(false)
+                      }
+                      className="rs-theme-btn rs-theme-btn-primary rs-theme-btn-sm"
+                    >
+                      <Play size={10} fill="currentColor" aria-hidden="true" />
+                      <span>Rerun</span>
+                    </button>
+                  )}
               </div>
             )}
           </div>
-
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: "4px",
-            }}
-          >
+          <div className="rs-chat-flow-pills">
             {runSnapshot.nodes.map((sNode, idx) => {
               const st = nodeRunStates[sNode.id]?.status || "idle";
               const isSelected = activeTab === "trace" && focusedTraceNodeId === sNode.id;
-              const borderCol =
-                st === "error"
-                  ? "#ef4444"
-                  : st === "running"
-                  ? "#f59e0b"
-                  : st === "cached"
-                  ? "#06b6d4"
-                  : st === "skipped"
-                  ? "#64748b"
-                  : st === "success"
-                  ? "#22c55e"
-                  : "#334155";
               return (
                 <React.Fragment key={sNode.id}>
                   <button
                     type="button"
                     onClick={() => handleSelectSnapshotNode(sNode.id)}
                     title={`Inspect trace for ${sNode.label} (${sNode.id})`}
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: "4px",
-                      padding: "3px 7px",
-                      borderRadius: "5px",
-                      backgroundColor: isSelected ? "#1e3a5f" : "#1e293b",
-                      border: `1px solid ${isSelected ? "#38bdf8" : borderCol}`,
-                      color: "#f8fafc",
-                      fontSize: "10px",
-                      fontWeight: 500,
-                      cursor: "pointer",
-                    }}
+                    className={`rs-chat-flow-pill is-${st}${
+                      isSelected ? " is-selected" : ""
+                    }`}
                   >
                     {st === "running" && (
-                      <Loader2 size={10} className="ragshell-spin" color="#fde68a" aria-hidden="true" />
+                      <Loader2 size={10} className="ragshell-spin" aria-hidden="true" />
                     )}
-                    {st === "success" && (
-                      <CheckCircle2 size={10} color="#4ade80" aria-hidden="true" />
-                    )}
-                    {st === "cached" && <Zap size={10} color="#22d3ee" aria-hidden="true" />}
-                    {st === "skipped" && <ArrowRight size={10} color="#94a3b8" aria-hidden="true" />}
-                    {st === "error" && (
-                      <AlertCircle size={10} color="#f87171" aria-hidden="true" />
-                    )}
-                    <span>{sNode.id}</span>
+                    {st === "success" && <CheckCircle2 size={10} aria-hidden="true" />}
+                    {st === "cached" && <Zap size={10} aria-hidden="true" />}
+                    {st === "skipped" && <ArrowRight size={10} aria-hidden="true" />}
+                    {st === "error" && <AlertCircle size={10} aria-hidden="true" />}
+                    <span>{sNode.label || sNode.id}</span>
                   </button>
                   {idx < runSnapshot.nodes.length - 1 && (
-                    <ArrowRight size={10} color="#64748b" aria-hidden="true" />
+                    <ArrowRight size={10} className="rs-chat-flow-arrow" aria-hidden="true" />
                   )}
                 </React.Fragment>
               );
@@ -985,46 +987,21 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
           </div>
         </div>
       ) : activePreviewNodes.length > 0 ? (
-        <div
-          style={{
-            padding: "8px 12px",
-            backgroundColor: "#0b1324",
-            borderBottom: "1px solid #334155",
-            display: "flex",
-            flexDirection: "column",
-            gap: "6px",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
-            <span style={{ fontSize: "10px", color: "#94a3b8", fontWeight: 600 }}>
+        <div className="rs-chat-flow-card">
+          <div className="rs-chat-flow-head">
+            <span className="rs-chat-section-label">
               {graphMode === "ingestion" ? "Active Ingestion Flow" : "Active Query Flow"}
             </span>
-            <span style={{ fontSize: "10px", color: "#64748b" }}>
-              Not executed yet
-            </span>
+            <span className="rs-chat-flow-pending">Not executed yet</span>
           </div>
-          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "4px" }}>
+          <div className="rs-chat-flow-pills">
             {activePreviewNodes.map((pNode, idx) => (
               <React.Fragment key={pNode.id}>
-                <span
-                  title={`${pNode.label} (${pNode.id})`}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "4px",
-                    padding: "3px 7px",
-                    borderRadius: "5px",
-                    backgroundColor: "#1e293b",
-                    border: "1px solid #334155",
-                    color: "#cbd5e1",
-                    fontSize: "10px",
-                    fontWeight: 500,
-                  }}
-                >
-                  {pNode.id}
+                <span className="rs-chat-flow-pill is-idle" title={pNode.id}>
+                  {pNode.label || pNode.id}
                 </span>
                 {idx < activePreviewNodes.length - 1 && (
-                  <ArrowRight size={10} color="#64748b" aria-hidden="true" />
+                  <ArrowRight size={10} className="rs-chat-flow-arrow" aria-hidden="true" />
                 )}
               </React.Fragment>
             ))}
@@ -1032,983 +1009,120 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
         </div>
       ) : null}
 
-      {/* Metrics Bar */}
-      <div
-        style={{
-          padding: "6px 12px",
-          backgroundColor: "#131c31",
-          borderBottom: "1px solid #334155",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          flexWrap: "wrap",
-          gap: "8px",
-          fontSize: "11px",
-          color: "#cbd5e1",
-        }}
-      >
-        <span style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}>
-          <Clock size={12} color="#38bdf8" aria-hidden="true" />
+      <div className="rs-chat-metrics-bar">
+        <span className="rs-chat-metric">
+          <Clock size={12} aria-hidden="true" />
           {metrics.totalDurationMs >= 1000
-            ? `${(metrics.totalDurationMs / 1000).toFixed(2)} s`
-            : `${metrics.totalDurationMs.toFixed(0)} ms`}
+            ? `${(metrics.totalDurationMs / 1000).toFixed(2)}s`
+            : `${metrics.totalDurationMs.toFixed(0)}ms`}
         </span>
-
-        <span style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
-          <Zap size={12} color="#22d3ee" aria-hidden="true" />
-          cache: {metrics.cachedCount} node{metrics.cachedCount === 1 ? "" : "s"} reused
+        <span className="rs-chat-metric">
+          <Zap size={12} aria-hidden="true" />
+          cache: {metrics.cachedCount} node{metrics.cachedCount === 1 ? "" : "s"}
         </span>
-
         {indexSummary && (
-          <span style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
-            <Database
-              size={12}
-              color={
-                indexSummary === "fresh"
-                  ? "#34d399"
-                  : indexSummary === "stale" || indexSummary === "legacy"
-                  ? "#fde047"
-                  : "#f87171"
-              }
-              aria-hidden="true"
-            />
+          <span className={`rs-chat-metric is-${indexSummary}`}>
+            <Database size={12} aria-hidden="true" />
             index: {indexSummary}
           </span>
         )}
-
         {traceHydration === "running_unstreamed" && (
-          <Badge tone="warning">Polling (stream paused)</Badge>
+          <span className="rs-theme-badge rs-theme-badge-warning">
+            Polling (stream paused)
+          </span>
         )}
         {traceHydration === "unavailable" && (
-          <Badge tone="neutral">Trace unavailable (404)</Badge>
+          <span className="rs-theme-badge rs-theme-badge-neutral">
+            Trace unavailable (404)
+          </span>
         )}
       </div>
+    </div>
+  );
 
-      {/* Tabs: Answer, Sources, Trace (Decision L2) */}
-      <div
-        role="tablist"
-        aria-label="Run output sections"
-        style={{ display: "flex", borderBottom: "1px solid #334155", backgroundColor: "#0f172a" }}
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "answer"}
-          onClick={() => setActiveTab("answer")}
-          style={{
-            flex: 1,
-            padding: "8px 0",
-            fontSize: "12px",
-            fontWeight: 500,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: "4px",
-            border: "none",
-            backgroundColor: activeTab === "answer" ? "#1e293b" : "transparent",
-            color: activeTab === "answer" ? "#38bdf8" : "#94a3b8",
-            borderBottom: activeTab === "answer" ? "2px solid #38bdf8" : "2px solid transparent",
-            cursor: "pointer",
-          }}
-        >
-          <MessageSquare size={14} aria-hidden="true" />
-          {graphMode === "ingestion"
-            ? `Activity${ingestionRuns.length > 0 ? ` (${ingestionRuns.length})` : ""}`
-            : `Chat${chatTurns.length > 0 ? ` (${chatTurns.length})` : ""}`}
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "sources"}
-          onClick={() => setActiveTab("sources")}
-          style={{
-            flex: 1,
-            padding: "8px 0",
-            fontSize: "12px",
-            fontWeight: 500,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: "4px",
-            border: "none",
-            backgroundColor: activeTab === "sources" ? "#1e293b" : "transparent",
-            color: activeTab === "sources" ? "#38bdf8" : "#94a3b8",
-            borderBottom: activeTab === "sources" ? "2px solid #38bdf8" : "2px solid transparent",
-            cursor: "pointer",
-          }}
-        >
-          <FileText size={14} aria-hidden="true" />
-          Sources ({sources.length})
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "trace"}
-          onClick={() => setActiveTab("trace")}
-          style={{
-            flex: 1,
-            padding: "8px 0",
-            fontSize: "12px",
-            fontWeight: 500,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: "4px",
-            border: "none",
-            backgroundColor: activeTab === "trace" ? "#1e293b" : "transparent",
-            color: activeTab === "trace" ? "#38bdf8" : "#94a3b8",
-            borderBottom: activeTab === "trace" ? "2px solid #38bdf8" : "2px solid transparent",
-            cursor: "pointer",
-          }}
-        >
-          <Activity size={14} aria-hidden="true" />
-          Trace ({nodeRuns.length})
-        </button>
-      </div>
-
-      {/* Main Tab Content */}
-      <div
-        ref={scrollContainerRef}
-        onScroll={() => {
-          const el = scrollContainerRef.current;
-          if (!el) return;
-          isNearBottomRef.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 72;
-        }}
-        style={{ flex: 1, overflowY: "auto", padding: "14px", userSelect: "text" }}
-      >
-        {showMismatchReindexCta && (
-          <div
-            role="alert"
-            style={{
-              marginBottom: "12px",
-              padding: "10px 12px",
-              backgroundColor: "rgba(153, 27, 27, 0.32)",
-              border: "1px solid rgba(239, 68, 68, 0.55)",
-              borderRadius: "8px",
-              display: "flex",
-              flexDirection: "column",
-              gap: "8px",
-              fontSize: "12px",
-              color: "#fecaca",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: "6px", fontWeight: 600 }}>
-              <AlertCircle size={14} aria-hidden="true" />
-              Embedding fingerprint mismatch with existing index
-            </div>
-            <div style={{ color: "#cbd5e1", fontSize: "11px" }}>
-              Your query embedder differs from the stored LanceDB index. Re-index documents or align
-              the embedder model and dimension.
-            </div>
-            {onSwitchToIngestionAndReindex && (
-              <button
-                type="button"
-                onClick={onSwitchToIngestionAndReindex}
-                style={{
-                  alignSelf: "flex-start",
-                  padding: "5px 10px",
-                  backgroundColor: "#2563eb",
-                  color: "#ffffff",
-                  border: "none",
-                  borderRadius: "5px",
-                  fontSize: "11px",
-                  fontWeight: 600,
-                  cursor: "pointer",
-                }}
-              >
-                Switch to Ingestion & Re-index
-              </button>
-            )}
-          </div>
-        )}
-
-        {launchStatusNote && (
-          <div
-            role="alert"
-            style={{
-              marginBottom: "10px",
-              padding: "8px 10px",
-              backgroundColor: "rgba(239, 68, 68, 0.14)",
-              border: "1px solid rgba(239, 68, 68, 0.45)",
-              borderRadius: "6px",
-              fontSize: "11px",
-              color: "#fecaca",
-            }}
-          >
-            {launchStatusNote}
-          </div>
-        )}
-
-        {activeRunNotice && (
-          <div
-            style={{
-              marginBottom: "10px",
-              padding: "8px 10px",
-              backgroundColor: "rgba(56, 189, 248, 0.12)",
-              border: "1px solid rgba(56, 189, 248, 0.35)",
-              borderRadius: "6px",
-              fontSize: "11px",
-              color: "#bae6fd",
-            }}
-          >
-            {activeRunNotice}
-          </div>
-        )}
-
-        {graphMode === "query" && isIngestionUpdating && (
-          <div
-            style={{
-              marginBottom: "10px",
-              padding: "8px 10px",
-              backgroundColor: "rgba(245, 158, 11, 0.12)",
-              border: "1px solid rgba(245, 158, 11, 0.4)",
-              borderRadius: "6px",
-              fontSize: "11px",
-              color: "#fde68a",
-              display: "flex",
-              alignItems: "center",
-              gap: "6px",
-            }}
-          >
-            <Database size={12} color="#f59e0b" aria-hidden="true" />
-            Ingestion is updating the vector index in the background; query results may reflect partial writes.
-          </div>
-        )}
-
-        {activeTab === "answer" && graphMode === "ingestion" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: "12px", minHeight: "100%" }}>
-            {ingestionRuns.length > 0 && (
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "8px",
-                }}
-              >
-                <span
-                  style={{
-                    fontSize: "11px",
-                    fontWeight: 700,
-                    color: "#94a3b8",
-                    textTransform: "uppercase",
-                    letterSpacing: "0.03em",
-                  }}
-                >
-                  Ingestion Activity
+  const renderSourcesPanel = () => (
+    <div className="rs-chat-sources">
+      <div className="rs-chat-section-label">Retrieved Context Chunks</div>
+      {sources.length === 0 ? (
+        <div className="rs-chat-muted-note">No chunks retrieved in this run.</div>
+      ) : (
+        sources.map((src, i) => {
+          const citation = extractSourceCitation(src);
+          return (
+            <div
+              key={src.chunk_id || src.id || `src-${i}`}
+              className="rs-chat-source-card"
+            >
+              <div className="rs-chat-source-head">
+                <span className="rs-chat-source-title">
+                  <span className="rs-chat-citation-idx">[{i + 1}]</span>{" "}
+                  {src.asset_id || src.id || "Document"}
                 </span>
-                {onClearChat && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={onClearChat}
-                    title="Clear completed ingestion records"
-                    style={{ height: "24px", padding: "0 8px", fontSize: "11px" }}
-                  >
-                    <Trash2 size={11} aria-hidden="true" />
-                    Clear history
-                  </Button>
-                )}
-              </div>
-            )}
-
-            {ingestionRuns.length === 0 ? (
-              <div
-                style={{
-                  margin: "auto 0",
-                  padding: "20px 16px",
-                  backgroundColor: "#0f172a",
-                  border: "1px dashed #334155",
-                  borderRadius: "10px",
-                  textAlign: "center",
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "center",
-                  gap: "10px",
-                }}
-              >
-                <Database size={20} color="#38bdf8" aria-hidden="true" />
-                <div style={{ fontSize: "13px", fontWeight: 600, color: "#f8fafc" }}>
-                  Ready to ingest documents
-                </div>
-                <div style={{ fontSize: "12px", color: "#94a3b8", lineHeight: 1.5 }}>
-                  Run your ingestion pipeline to load, chunk, embed, and store vectors in LanceDB.
-                </div>
-                {onRunIngestion && (
-                  <Button variant="success" size="md" onClick={() => onRunIngestion(false)} disabled={isRunning}>
-                    <Play size={13} fill="#ffffff" aria-hidden="true" />
-                    Run Ingestion Pipeline
-                  </Button>
-                )}
-              </div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                {ingestionRuns.map((rec) => (
-                  <div
-                    key={rec.runId}
-                    style={{
-                      padding: "10px 12px",
-                      backgroundColor: "#0f172a",
-                      border: `1px solid ${
-                        rec.status === "error"
-                          ? "rgba(239, 68, 68, 0.55)"
-                          : rec.status === "running" || rec.status === "cancelling"
-                          ? "rgba(245, 158, 11, 0.5)"
-                          : "#334155"
-                      }`,
-                      borderRadius: "8px",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: "6px",
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: "8px",
-                      }}
-                    >
-                      <span style={{ fontSize: "12px", fontWeight: 600, color: "#f8fafc" }}>
-                        {rec.workflowName || "Ingestion Flow"}
+                <div className="rs-chat-source-badges">
+                  {citation?.page !== undefined && (
+                    <span className="rs-theme-badge rs-theme-badge-neutral">
+                      Page {citation.page}
+                    </span>
+                  )}
+                  {citation?.startChar !== undefined &&
+                    citation?.endChar !== undefined && (
+                      <span className="rs-theme-badge rs-theme-badge-neutral">
+                        chars {citation.startChar}–{citation.endChar}
+                        {citation.spanCount && citation.spanCount > 1
+                          ? ` (${citation.spanCount})`
+                          : ""}
                       </span>
-                      <Badge
-                        tone={
-                          rec.status === "done"
-                            ? "success"
-                            : rec.status === "error"
-                            ? "danger"
-                            : rec.status === "running" || rec.status === "cancelling"
-                            ? "warning"
-                            : "neutral"
-                        }
-                      >
-                        {rec.status === "cancelling"
-                          ? "Cancelling..."
-                          : rec.status === "running"
-                          ? "Running"
-                          : rec.status === "done"
-                          ? "Completed"
-                          : rec.status === "cancelled"
-                          ? "Cancelled"
-                          : "Error"}
-                      </Badge>
-                    </div>
-                    <div style={{ fontSize: "11px", color: "#94a3b8", display: "flex", gap: "10px", flexWrap: "wrap" }}>
-                      <span>{rec.nodeCount} node(s)</span>
-                      {typeof rec.durationMs === "number" && (
-                        <span>
-                          {rec.durationMs >= 1000
-                            ? `${(rec.durationMs / 1000).toFixed(2)}s`
-                            : `${rec.durationMs.toFixed(0)}ms`}
-                        </span>
-                      )}
-                      {rec.summary && <span style={{ color: "#34d399" }}>{rec.summary}</span>}
-                    </div>
-                    {rec.error && (
-                      <div style={{ fontSize: "11px", color: "#fca5a5" }}>{rec.error}</div>
                     )}
-                  </div>
-                ))}
-                <div ref={chatEndRef} />
-              </div>
-            )}
-          </div>
-        )}
-
-        {activeTab === "answer" && graphMode === "query" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: "12px", minHeight: "100%" }}>
-            {chatTurns.length > 0 && (
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "8px",
-                }}
-              >
-                <span
-                  style={{
-                    fontSize: "11px",
-                    fontWeight: 700,
-                    color: "#94a3b8",
-                    textTransform: "uppercase",
-                    letterSpacing: "0.03em",
-                  }}
-                >
-                  Conversation
-                </span>
-                {onClearChat && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={onClearChat}
-                    title="Clear conversation history"
-                    style={{ height: "24px", padding: "0 8px", fontSize: "11px" }}
-                  >
-                    <Trash2 size={11} aria-hidden="true" />
-                    Clear chat
-                  </Button>
-                )}
-              </div>
-            )}
-
-            {chatTurns.length === 0 ? (
-              <div
-                style={{
-                  margin: "auto 0",
-                  padding: "20px 16px",
-                  backgroundColor: "#0f172a",
-                  border: `1px dashed ${promptBanner ? "#38bdf8" : "#334155"}`,
-                  borderRadius: "10px",
-                  textAlign: "center",
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "center",
-                  gap: "8px",
-                }}
-              >
-                <Sparkles size={20} color="#38bdf8" aria-hidden="true" />
-                <div style={{ fontSize: "13px", fontWeight: 600, color: "#f8fafc" }}>
-                  Ask a question about your documents
-                </div>
-                <div style={{ fontSize: "12px", color: "#94a3b8", lineHeight: 1.5 }}>
-                  {promptBanner || (
-                    <>
-                      Type a message below and press <strong>Enter</strong> to stream answers from your
-                      pipeline.
-                    </>
+                  {typeof src._distance === "number" && (
+                    <span className="rs-theme-badge rs-theme-badge-success">
+                      {(1 - src._distance).toFixed(2)}
+                    </span>
                   )}
                 </div>
               </div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-                {chatTurns.map((turn, idx) => (
-                  <ChatTurnItem
-                    key={turn.runId}
-                    turn={turn}
-                    isLatest={idx === chatTurns.length - 1}
-                    isBeingEdited={editingTurnRunId === turn.runId}
-                    isCopied={copiedTurnId === turn.runId}
-                    disableActions={isRunning}
-                    onOpenSources={handleOpenSourcesTab}
-                    onRerun={handleRerunTurn}
-                    onEditInComposer={handleReuseQueryInComposer}
-                    onCopyAnswer={handleCopyAnswer}
-                  />
-                ))}
-                <div ref={chatEndRef} />
-              </div>
-            )}
-          </div>
-        )}
-
-        {activeTab === "sources" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-            <div
-              style={{
-                fontSize: "11px",
-                fontWeight: 700,
-                color: "#94a3b8",
-                textTransform: "uppercase",
-              }}
-            >
-              Retrieved Context Chunks
+              <div className="rs-chat-source-body">{formatSourceText(src)}</div>
             </div>
-            {sources.length === 0 ? (
-              <div style={{ fontSize: "12px", color: "#94a3b8", fontStyle: "italic" }}>
-                No chunks retrieved in this run.
-              </div>
-            ) : (
-              sources.map((src, i) => {
-                const citation = extractSourceCitation(src);
-                return (
-                  <div
-                    key={src.chunk_id || src.id || `src-${i}`}
-                    style={{
-                      padding: "10px",
-                      backgroundColor: "#0f172a",
-                      border: "1px solid #334155",
-                      borderRadius: "6px",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: "6px",
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: "8px",
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <span style={{ fontSize: "12px", fontWeight: 600, color: "#38bdf8" }}>
-                        [{i + 1}] {src.asset_id || src.id || "Document"}
-                      </span>
-                      <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
-                        {citation?.page !== undefined && (
-                          <span
-                            style={{
-                              fontSize: "10px",
-                              color: "#cbd5e1",
-                              backgroundColor: "#1e293b",
-                              padding: "1px 5px",
-                              borderRadius: "4px",
-                            }}
-                          >
-                            Page {citation.page}
-                          </span>
-                        )}
-                        {citation?.startChar !== undefined && citation?.endChar !== undefined && (
-                          <span
-                            style={{
-                              fontSize: "10px",
-                              color: "#93c5fd",
-                              backgroundColor: "#1e293b",
-                              padding: "1px 5px",
-                              borderRadius: "4px",
-                              fontFamily: "monospace",
-                            }}
-                          >
-                            chars {citation.startChar}–{citation.endChar}
-                            {citation.spanCount && citation.spanCount > 1
-                              ? ` (${citation.spanCount} spans)`
-                              : ""}
-                          </span>
-                        )}
-                        {typeof src._distance === "number" && (
-                          <span style={{ fontSize: "10px", color: "#10b981", fontWeight: 600 }}>
-                            score: {(1 - src._distance).toFixed(2)}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    <div style={{ fontSize: "12px", color: "#cbd5e1" }}>
-                      {formatSourceText(src)}
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        )}
+          );
+        })
+      )}
+    </div>
+  );
 
-        {activeTab === "trace" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: "8px",
-                flexWrap: "wrap",
-              }}
-            >
-              <div
-                style={{
-                  fontSize: "11px",
-                  fontWeight: 700,
-                  color: "#94a3b8",
-                  textTransform: "uppercase",
-                }}
-              >
-                Node Execution Traces (NODE_RUN)
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                <label
-                  style={{
-                    fontSize: "10px",
-                    color: "#94a3b8",
-                    display: "flex",
-                    alignItems: "center",
-                    gap: "4px",
-                  }}
-                >
-                  Keep latest
-                  <input
-                    type="number"
-                    min={0}
-                    max={500}
-                    value={purgeKeepLatest}
-                    onChange={(e) => {
-                      const val = Number.parseInt(e.target.value, 10);
-                      setPurgeKeepLatest(Number.isNaN(val) ? 0 : Math.max(0, val));
-                      setPurgePreview(null);
-                    }}
-                    style={{
-                      width: "46px",
-                      padding: "2px 4px",
-                      fontSize: "10px",
-                      borderRadius: "4px",
-                      border: "1px solid #334155",
-                      backgroundColor: "#0f172a",
-                      color: "#e2e8f0",
-                    }}
-                  />
-                </label>
-                <button
-                  type="button"
-                  disabled={purgeBusy || isRunning}
-                  onClick={() => {
-                    setPurgeBusy(true);
-                    setPurgeNotice(null);
-                    purgeRuns({ dry_run: true, keep_latest: purgeKeepLatest })
-                      .then((res) => setPurgePreview(res))
-                      .catch((err) =>
-                        setPurgeNotice(
-                          err instanceof Error ? err.message : "Failed to preview run purge."
-                        )
-                      )
-                      .finally(() => setPurgeBusy(false));
-                  }}
-                  style={{
-                    padding: "3px 8px",
-                    borderRadius: "4px",
-                    border: "1px solid #475569",
-                    backgroundColor: "#1e293b",
-                    color: "#cbd5e1",
-                    fontSize: "10px",
-                    fontWeight: 600,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "4px",
-                    cursor: purgeBusy || isRunning ? "not-allowed" : "pointer",
-                  }}
-                >
-                  <Trash2 size={11} aria-hidden="true" />
-                  Preview Purge
-                </button>
-              </div>
-            </div>
+  const renderSharedTrace = () => (
+    <div className="rs-inspector-trace-wrap">
+      <Trace
+        events={events}
+        nodeRuns={nodeRuns}
+        expectedNodeIds={expectedNodeIdsForTrace}
+        nodeLabels={nodeLabels}
+        isRunning={isRunning}
+        isCancelling={isCancelling}
+        isStale={isSnapshotStale}
+        selectedNodeId={focusedTraceNodeId}
+        onSelectNode={(nid) => setFocusedTraceNodeId(nid)}
+        onRetryNode={handleRetryTraceNode}
+        onOpenConfig={onSelectNodeInBuilder ? handleOpenConfigFromTrace : undefined}
+        footerActions={
+          <button
+            type="button"
+            className="rs-theme-btn rs-theme-btn-ghost rs-theme-btn-sm"
+            aria-expanded={purgeOpen}
+            onClick={() => setPurgeOpen((v) => !v)}
+          >
+            <Trash2 size={12} aria-hidden="true" />
+            <span>Purge runs</span>
+          </button>
+        }
+      />
+      <PurgeRunsDrawer open={purgeOpen} isRunning={isRunning} inputId="rs-chat-purge-keep" />
+    </div>
+  );
 
-            {purgePreview && (
-              <div
-                role="region"
-                aria-label="Run purge dry-run confirmation"
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: "6px",
-                  border: "1px solid rgba(245, 158, 11, 0.45)",
-                  backgroundColor: "rgba(120, 53, 15, 0.25)",
-                  fontSize: "11px",
-                  color: "#fde68a",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "8px",
-                  flexWrap: "wrap",
-                }}
-              >
-                <span>
-                  {purgePreview.candidate_count === 0
-                    ? "No stored older runs match this purge filter."
-                    : `Dry run: ${purgePreview.candidate_count} run(s) (${purgePreview.node_run_count} traces, ~${Math.max(
-                        1,
-                        Math.round(purgePreview.estimated_bytes / 1024)
-                      )} KB) ready to remove.`}
-                </span>
-                <div style={{ display: "flex", gap: "6px" }}>
-                  {purgePreview.candidate_count > 0 && (
-                    <button
-                      type="button"
-                      disabled={purgeBusy}
-                      onClick={() => {
-                        setPurgeBusy(true);
-                        purgeRuns({ dry_run: false, keep_latest: purgeKeepLatest })
-                          .then((res) => {
-                            setPurgePreview(null);
-                            setPurgeNotice(`Purged ${res.deleted_count} historical run(s).`);
-                          })
-                          .catch((err) =>
-                            setPurgeNotice(
-                              err instanceof Error ? err.message : "Failed to purge runs."
-                            )
-                          )
-                          .finally(() => setPurgeBusy(false));
-                      }}
-                      style={{
-                        padding: "3px 8px",
-                        borderRadius: "4px",
-                        border: "none",
-                        backgroundColor: "#dc2626",
-                        color: "#ffffff",
-                        fontSize: "10px",
-                        fontWeight: 600,
-                        cursor: "pointer",
-                      }}
-                    >
-                      Confirm Delete
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setPurgePreview(null)}
-                    style={{
-                      padding: "3px 8px",
-                      borderRadius: "4px",
-                      border: "1px solid #475569",
-                      backgroundColor: "transparent",
-                      color: "#cbd5e1",
-                      fontSize: "10px",
-                      cursor: "pointer",
-                    }}
-                  >
-                    Dismiss
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {purgeNotice && (
-              <div style={{ fontSize: "11px", color: "#94a3b8" }}>{purgeNotice}</div>
-            )}
-
-            {nodeRuns.length === 0 ? (
-              <div style={{ fontSize: "12px", color: "#94a3b8", fontStyle: "italic" }}>
-                No trace data available. Run the pipeline first.
-              </div>
-            ) : (
-              nodeRuns.map((nr, nrIdx) => {
-                const isFocused = focusedTraceNodeId === nr.node_id;
-                const isSkipped =
-                  nodeRunStates[nr.node_id]?.status === "skipped" ||
-                  Boolean(parseNodeRunOutputs(nr.outputs)?.__skipped__);
-                const isCached = !nr.error && !isSkipped && Boolean(nr.cache_hit);
-                const iterNum = typeof nr.iteration === "number" ? nr.iteration : 1;
-                const canRerunFromHere =
-                  !isRunning &&
-                  (currentNodeIdSet.size === 0 || currentNodeIdSet.has(nr.node_id));
-
-                return (
-                  <div
-                    key={nr.id || `${nr.node_id}:${iterNum}:${nrIdx}`}
-                    ref={(el) => {
-                      traceCardRefs.current[nr.node_id] = el;
-                    }}
-                    style={{
-                      padding: "10px",
-                      backgroundColor: "#0f172a",
-                      border: isFocused ? "1px solid #38bdf8" : "1px solid #334155",
-                      boxShadow: isFocused ? "0 0 0 1px rgba(56, 189, 248, 0.35)" : "none",
-                      borderRadius: "6px",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: "6px",
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: "6px",
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
-                        {nr.error ? (
-                          <AlertCircle size={14} color="#ef4444" aria-hidden="true" />
-                        ) : isSkipped ? (
-                          <ArrowRight size={14} color="#64748b" aria-hidden="true" />
-                        ) : isCached ? (
-                          <Zap size={14} color="#22d3ee" aria-hidden="true" />
-                        ) : (
-                          <CheckCircle2 size={14} color="#22c55e" aria-hidden="true" />
-                        )}
-                        <span style={{ fontWeight: 600, fontSize: "13px" }}>{nr.node_id}</span>
-                        {isSkipped && (
-                          <span
-                            style={{
-                              fontSize: "10px",
-                              padding: "1px 6px",
-                              borderRadius: "4px",
-                              backgroundColor: "#1e293b",
-                              color: "#94a3b8",
-                              fontWeight: 600,
-                            }}
-                          >
-                            skipped
-                          </span>
-                        )}
-                        {iterNum > 1 && (
-                          <span
-                            style={{
-                              fontSize: "10px",
-                              padding: "1px 6px",
-                              borderRadius: "4px",
-                              backgroundColor: "#312e81",
-                              color: "#c7d2fe",
-                              fontWeight: 600,
-                            }}
-                          >
-                            iter #{iterNum}
-                          </span>
-                        )}
-                        {isCached && (
-                          <span
-                            style={{
-                              fontSize: "10px",
-                              padding: "1px 6px",
-                              borderRadius: "4px",
-                              backgroundColor: "#083344",
-                              color: "#67e8f9",
-                              fontWeight: 600,
-                            }}
-                          >
-                            cached
-                            {typeof nr.original_duration_ms === "number" &&
-                            nr.original_duration_ms > 0
-                              ? ` (orig ${nr.original_duration_ms.toFixed(1)} ms)`
-                              : ""}
-                          </span>
-                        )}
-                      </div>
-
-                      <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                        <span
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: "4px",
-                            fontSize: "11px",
-                            color: "#94a3b8",
-                          }}
-                        >
-                          <Clock size={12} aria-hidden="true" />
-                          {typeof nr.duration_ms === "number"
-                            ? `${nr.duration_ms.toFixed(1)} ms`
-                            : "-"}
-                        </span>
-
-                        {canRerunFromHere && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onSendQuery(activeQueryForRerun, { fromNodeId: nr.node_id })
-                            }
-                            title={`Re-run starting from ${nr.node_id} (reuses cached upstream nodes)`}
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: "3px",
-                              padding: "3px 7px",
-                              backgroundColor: "#1e293b",
-                              border: "1px solid #334155",
-                              borderRadius: "4px",
-                              color: "#38bdf8",
-                              fontSize: "10px",
-                              fontWeight: 600,
-                              cursor: "pointer",
-                            }}
-                          >
-                            <RotateCcw size={10} aria-hidden="true" />
-                            Re-run
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {nr.inputs && (
-                      <div
-                        style={{
-                          fontSize: "11px",
-                          color: "#94a3b8",
-                          fontFamily: "monospace",
-                          wordBreak: "break-word",
-                        }}
-                      >
-                        in: {typeof nr.inputs === "string" ? nr.inputs : JSON.stringify(nr.inputs)}
-                      </div>
-                    )}
-                    {nr.outputs && (
-                      <div
-                        style={{
-                          fontSize: "11px",
-                          color: "#38bdf8",
-                          fontFamily: "monospace",
-                          wordBreak: "break-word",
-                        }}
-                      >
-                        out:{" "}
-                        {typeof nr.outputs === "string" ? nr.outputs : JSON.stringify(nr.outputs)}
-                      </div>
-                    )}
-                    {nr.error && (
-                      <div style={{ fontSize: "11px", color: "#f87171", wordBreak: "break-word" }}>
-                        error: {nr.error}
-                      </div>
-                    )}
-                  </div>
-                );
-              })
-            )}
-
-            {events.length > 0 && (
-              <div style={{ marginTop: "12px", display: "flex", flexDirection: "column", gap: "8px" }}>
-                <div
-                  style={{
-                    fontSize: "11px",
-                    fontWeight: 700,
-                    color: "#94a3b8",
-                    textTransform: "uppercase",
-                  }}
-                >
-                  Live Event Stream ({events.length})
-                </div>
-                <div
-                  style={{
-                    backgroundColor: "#0f172a",
-                    border: "1px solid #334155",
-                    borderRadius: "6px",
-                    padding: "8px",
-                    maxHeight: "180px",
-                    overflowY: "auto",
-                    fontFamily: "monospace",
-                    fontSize: "10px",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: "4px",
-                  }}
-                >
-                  {events.map((ev, i) => (
-                    <div
-                      key={`${ev.timestamp}-${ev.type}-${ev.node_id ?? "graph"}-${i}`}
-                      style={{ color: ev.type === "error" ? "#f87171" : "#cbd5e1" }}
-                    >
-                      <span style={{ color: "#38bdf8" }}>[{ev.type}]</span>{" "}
-                      {ev.node_id ? `node:${ev.node_id} ` : ""}
-                      {ev.data
-                        ? typeof ev.data === "string"
-                          ? ev.data
-                          : JSON.stringify(ev.data)
-                        : ""}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Input / Chat Composer or Ingestion Footer at Bottom */}
-      {graphMode === "ingestion" ? (
-        <div
-          style={{
-            padding: "10px 12px 12px",
-            borderTop: "1px solid #334155",
-            backgroundColor: "#0f172a",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "8px",
-          }}
-        >
-          <span style={{ fontSize: "11px", color: "#94a3b8" }}>
+  const renderComposer = () =>
+    graphMode === "ingestion" ? (
+      <div className="rs-chat-composer-shell">
+        <div className="rs-chat-ingest-footer">
+          <span className="rs-chat-footer-note">
             {isCancelling
               ? "Cancelling ingestion run..."
               : isRunning
@@ -2016,97 +1130,52 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
               : "Run ingestion pipeline to index documents."}
           </span>
           {isRunning && onCancelRun ? (
-            <Button
-              variant="destructive"
-              size="md"
+            <button
+              type="button"
+              className="rs-theme-btn rs-theme-btn-danger"
               disabled={isCancelling}
               onClick={onCancelRun}
               title="Cancel running ingestion pipeline"
             >
-              <Square size={12} fill="#ffffff" aria-hidden="true" />
-              {isCancelling ? "Cancelling..." : "Cancel Ingestion"}
-            </Button>
+              <Square size={12} fill="currentColor" aria-hidden="true" />
+              <span>{isCancelling ? "Cancelling..." : "Cancel Ingestion"}</span>
+            </button>
           ) : (
-            <Button
-              variant="success"
-              size="md"
+            <button
+              type="button"
+              className="rs-theme-btn rs-theme-btn-primary"
               onClick={() => onRunIngestion?.(false)}
               disabled={isRunning || !onRunIngestion}
             >
-              <Play size={13} fill="#ffffff" aria-hidden="true" />
-              Run Ingestion
-            </Button>
+              <Play size={13} fill="currentColor" aria-hidden="true" />
+              <span>Run Ingestion</span>
+            </button>
           )}
         </div>
-      ) : (
-      <form
-        onSubmit={handleSend}
-        style={{
-          padding: "10px 12px 12px",
-          borderTop: "1px solid #334155",
-          backgroundColor: "#0f172a",
-          display: "flex",
-          flexDirection: "column",
-          gap: "6px",
-        }}
-      >
+      </div>
+    ) : (
+      <form onSubmit={handleSend} className="rs-chat-composer-shell">
         {editingTurn && (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: "8px",
-              padding: "4px 8px",
-              borderRadius: "6px",
-              backgroundColor: "rgba(56, 189, 248, 0.12)",
-              border: "1px solid rgba(56, 189, 248, 0.35)",
-              fontSize: "11px",
-              color: "#bae6fd",
-            }}
-          >
-            <span
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "5px",
-                minWidth: 0,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
+          <div className="rs-chat-editing-banner">
+            <span className="rs-chat-editing-text">
               <Pencil size={11} aria-hidden="true" />
-              Editing query — submit to update &amp; rerun
+              <span>Editing query — submit to update &amp; rerun</span>
             </span>
             <button
               type="button"
               onClick={handleCancelEditTurn}
               aria-label="Cancel editing query"
               title="Cancel edit (Esc)"
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "3px",
-                background: "none",
-                border: "none",
-                padding: "1px 4px",
-                color: "#94a3b8",
-                fontSize: "11px",
-                cursor: "pointer",
-                flexShrink: 0,
-              }}
+              className="rs-theme-btn rs-theme-btn-ghost rs-theme-btn-sm"
             >
               <X size={11} aria-hidden="true" />
-              Cancel
+              <span>Cancel</span>
             </button>
           </div>
         )}
+
         <div
-          className="rs-chat-composer"
-          style={{
-            borderColor: editingTurn ? "#38bdf8" : undefined,
-          }}
+          className={`rs-chat-composer${editingTurn ? " is-editing" : ""}`}
         >
           <textarea
             ref={composerRef}
@@ -2115,7 +1184,9 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
             placeholder={
               editingTurn
                 ? "Edit message... (Enter to update & rerun, Esc to cancel)"
-                : "Message Ragshell... (Enter to send, Shift+Enter newline)"
+                : isRunning
+                ? "Generating response..."
+                : "Ask a follow-up question..."
             }
             value={inputQuery}
             onChange={(e) => {
@@ -2127,7 +1198,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
               resizeRafRef.current = requestAnimationFrame(() => {
                 resizeRafRef.current = null;
                 target.style.height = "auto";
-                target.style.height = `${Math.min(target.scrollHeight, 96)}px`;
+                target.style.height = `${Math.min(target.scrollHeight, 120)}px`;
               });
             }}
             onKeyDown={(e) => {
@@ -2155,22 +1226,23 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
             disabled={isRunning}
             className="rs-chat-textarea"
           />
+
           {isRunning && onCancelRun ? (
-            <Button
-              variant="destructive"
-              size="icon"
+            <button
+              type="button"
+              className="rs-theme-btn rs-theme-btn-danger rs-chat-stop-btn"
               disabled={isCancelling}
               onClick={onCancelRun}
               aria-label={isCancelling ? "Cancelling pipeline" : "Cancel running pipeline"}
-              title={isCancelling ? "Cancellation requested..." : "Cancel running pipeline"}
+              title={isCancelling ? "Cancellation requested..." : "Stop active run"}
             >
-              <Square size={13} fill="#ffffff" aria-hidden="true" />
-            </Button>
+              <Square size={11} fill="currentColor" aria-hidden="true" />
+              <span>{isCancelling ? "Stopping..." : "Stop"}</span>
+            </button>
           ) : (
-            <Button
+            <button
               type="submit"
-              variant="primary"
-              size="icon"
+              className="rs-theme-btn rs-theme-btn-primary rs-chat-send-btn"
               aria-label={editingTurn ? "Update message and rerun" : "Send query"}
               title={
                 editingTurn
@@ -2179,12 +1251,305 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
               }
               disabled={isRunning || !inputQuery.trim()}
             >
-              <Send size={14} aria-hidden="true" />
-            </Button>
+              <ArrowUp size={16} aria-hidden="true" />
+            </button>
           )}
         </div>
+
+        <div className="rs-chat-caption">
+          Enter to send &middot; Shift+Enter newline &middot; All runs stored locally on 127.0.0.1
+        </div>
       </form>
+    );
+
+  const renderInspectorTabs = () => (
+    <div
+      role="tablist"
+      aria-label="Run output sections"
+      className="rs-chat-tabs"
+    >
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === "answer"}
+        onClick={() => setActiveTab("answer")}
+        className={`rs-chat-tab${activeTab === "answer" ? " is-active" : ""}`}
+      >
+        <MessageSquare size={13} aria-hidden="true" />
+        <span>
+          {isFull
+            ? "Answer"
+            : graphMode === "ingestion"
+            ? `Activity${ingestionRuns.length > 0 ? ` (${ingestionRuns.length})` : ""}`
+            : `Chat${chatTurns.length > 0 ? ` (${chatTurns.length})` : ""}`}
+        </span>
+      </button>
+
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === "sources"}
+        onClick={() => setActiveTab("sources")}
+        className={`rs-chat-tab${activeTab === "sources" ? " is-active" : ""}`}
+      >
+        <FileText size={13} aria-hidden="true" />
+        <span>Sources ({sources.length})</span>
+      </button>
+
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === "trace"}
+        onClick={() => setActiveTab("trace")}
+        className={`rs-chat-tab${activeTab === "trace" ? " is-active" : ""}`}
+      >
+        <Activity size={13} aria-hidden="true" />
+        <span>Trace ({nodeRuns.length})</span>
+      </button>
+    </div>
+  );
+
+  // Full-focus Chat screen matching Stitch chat-active.png & chat-states.png
+  if (isFull) {
+    return (
+      <div className="rs-chat-page">
+        <header className="rs-chat-topbar">
+          <div className="rs-chat-topbar-left">
+            <button
+              type="button"
+              onClick={onBackToBuilder}
+              className="rs-topbar-btn"
+              title="Back to Builder"
+            >
+              <ArrowLeft size={14} aria-hidden="true" />
+              <span>Builder</span>
+            </button>
+
+            <span className="rs-chat-topbar-sep" aria-hidden="true" />
+
+            <span className="rs-chat-workflow-name">
+              <Workflow size={13} className="rs-topbar-accent-icon" aria-hidden="true" />
+              <span>{workflowName || "Workflow"}</span>
+            </span>
+
+            <span className="rs-theme-badge rs-theme-badge-info">
+              {graphMode}
+            </span>
+
+            {indexSummary && (
+              <span
+                className={`rs-theme-badge ${
+                  indexSummary === "fresh"
+                    ? "rs-theme-badge-success"
+                    : indexSummary === "stale" || indexSummary === "legacy"
+                    ? "rs-theme-badge-warning"
+                    : "rs-theme-badge-error"
+                }`}
+              >
+                <Database size={10} aria-hidden="true" />
+                {indexSummary} index
+              </span>
+            )}
+          </div>
+
+          <div className="rs-chat-topbar-right">
+            {onOpenCompare && (
+              <button
+                type="button"
+                className="rs-topbar-btn"
+                onClick={onOpenCompare}
+                title="Compare two Workflows side-by-side"
+              >
+                <GitCompare size={14} aria-hidden="true" />
+                <span>Compare</span>
+              </button>
+            )}
+            {onOpenProviders && (
+              <button
+                type="button"
+                className="rs-topbar-icon-btn"
+                onClick={onOpenProviders}
+                aria-label="Providers & API keys"
+                title={
+                  typeof readyProviderCount === "number"
+                    ? `Providers (${readyProviderCount} configured)`
+                    : "Configure Providers & API keys"
+                }
+              >
+                <KeyRound size={15} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        </header>
+
+        <div className="rs-chat-layout">
+          {/* Primary Conversation Column */}
+          <main className="rs-chat-main" aria-label="Chat conversation">
+            <div
+              ref={scrollContainerRef}
+              onScroll={() => {
+                const el = scrollContainerRef.current;
+                if (!el) return;
+                isNearBottomRef.current =
+                  el.scrollTop + el.clientHeight >= el.scrollHeight - 72;
+              }}
+              className="rs-chat-scroll"
+            >
+              <div className="rs-chat-container">
+                {renderAlerts()}
+                {renderConversationArea()}
+              </div>
+            </div>
+
+            {/* Pinned launch error note right above footer so it cannot be scrolled out of view */}
+            {launchStatusNote && (
+              <div className="rs-chat-launch-wrap">
+                <div className="rs-chat-launch-error" role="alert">
+                  <AlertCircle size={13} aria-hidden="true" />
+                  <span>{launchStatusNote}</span>
+                </div>
+              </div>
+            )}
+
+            {renderComposer()}
+          </main>
+
+          {/* Right Shared Inspector Panel */}
+          <aside className="rs-chat-inspector" aria-label="Run inspector">
+            <div className="rs-chat-inspector-head">
+              <div className="rs-chat-inspector-title-row">
+                <span className="rs-chat-inspector-title">Inspector</span>
+                {shortRunId && (
+                  <code className="rs-chat-run-id">{shortRunId}</code>
+                )}
+              </div>
+              {!isRunning &&
+                graphMode === "query" &&
+                runSnapshot?.mode === "query" &&
+                activeQueryForRerun && (
+                  <div className="rs-chat-inspector-actions">
+                    <button
+                      type="button"
+                      className="rs-theme-btn rs-theme-btn-ghost rs-theme-btn-sm"
+                      onClick={() => triggerActiveQuery(false)}
+                      title={`Rerun "${activeQueryForRerun}"`}
+                    >
+                      <RotateCcw size={11} aria-hidden="true" />
+                      <span>Rerun</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="rs-theme-btn rs-theme-btn-ghost rs-theme-btn-sm"
+                      onClick={() => triggerActiveQuery(true)}
+                      title="Ignore cached node outputs"
+                    >
+                      <span>Fresh</span>
+                    </button>
+                  </div>
+                )}
+            </div>
+
+            {renderInspectorTabs()}
+
+            <div className="rs-chat-inspector-body" role="tabpanel">
+              {activeTab === "answer" && (
+                <div className="rs-chat-inspector-scroll">
+                  {renderFlowAndMetrics()}
+                  {latestTurn?.answer ? (
+                    <div className="rs-chat-summary-card">
+                      <div className="rs-chat-section-label">Latest answer</div>
+                      <p className="rs-chat-summary-text">{latestTurn.answer}</p>
+                    </div>
+                  ) : (
+                    <div className="rs-chat-muted-note">
+                      Send a message or run ingestion to view run metrics and flow details.
+                    </div>
+                  )}
+                </div>
+              )}
+              {activeTab === "sources" && (
+                <div className="rs-chat-inspector-scroll">
+                  {renderSourcesPanel()}
+                </div>
+              )}
+              {activeTab === "trace" && renderSharedTrace()}
+            </div>
+
+            <div className="rs-chat-inspector-foot">
+              <button
+                type="button"
+                className="rs-theme-btn rs-theme-btn-outline rs-chat-open-builder-btn"
+                onClick={onBackToBuilder}
+              >
+                <ExternalLink size={13} aria-hidden="true" />
+                <span>Open in builder</span>
+              </button>
+            </div>
+          </aside>
+        </div>
+      </div>
+    );
+  }
+
+  // Docked 430px RunView fallback (used only if BuilderScreen renders viewMode="run")
+  return (
+    <div className="rs-chat-docked">
+      <div className="rs-chat-docked-head">
+        <button
+          type="button"
+          onClick={onBackToBuilder}
+          className="rs-topbar-btn"
+        >
+          <ArrowLeft size={14} aria-hidden="true" />
+          <span>Back to builder</span>
+        </button>
+
+        {isRunning && onCancelRun && (
+          <button
+            type="button"
+            disabled={isCancelling}
+            onClick={onCancelRun}
+            className="rs-theme-btn rs-theme-btn-danger rs-theme-btn-sm"
+          >
+            <Square size={10} fill="currentColor" aria-hidden="true" />
+            <span>{isCancelling ? "Cancelling..." : "Stop"}</span>
+          </button>
+        )}
+      </div>
+
+      {renderFlowAndMetrics()}
+      {renderInspectorTabs()}
+
+      {activeTab === "trace" ? (
+        <div className="rs-chat-docked-trace">{renderSharedTrace()}</div>
+      ) : (
+        <div
+          ref={scrollContainerRef}
+          onScroll={() => {
+            const el = scrollContainerRef.current;
+            if (!el) return;
+            isNearBottomRef.current =
+              el.scrollTop + el.clientHeight >= el.scrollHeight - 72;
+          }}
+          className="rs-chat-docked-scroll"
+        >
+          {renderAlerts()}
+          {activeTab === "answer" && renderConversationArea()}
+          {activeTab === "sources" && renderSourcesPanel()}
+        </div>
       )}
+
+      {/* Pinned launch error note right above footer so it cannot be scrolled out of view */}
+      {launchStatusNote && (
+        <div className="rs-chat-launch-wrap is-docked">
+          <div className="rs-chat-launch-error" role="alert">
+            <AlertCircle size={13} aria-hidden="true" />
+            <span>{launchStatusNote}</span>
+          </div>
+        </div>
+      )}
+
+      {renderComposer()}
     </div>
   );
 });

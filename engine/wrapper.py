@@ -49,7 +49,6 @@ class BoundedNodeCache(OrderedDict[str, dict[str, Any]]):
         self.max_bytes = max(1, int(max_bytes))
         self.max_entry_bytes = max(1, int(max_entry_bytes))
         self.entry_sizes: dict[str, int] = {}
-        self.entry_json: dict[str, str] = {}
         self.entry_usage: dict[str, dict[str, Any]] = {}
         self.total_bytes = 0
 
@@ -85,8 +84,8 @@ class BoundedNodeCache(OrderedDict[str, dict[str, Any]]):
         super().__setitem__(key, value)
         self.move_to_end(key, last=True)
         self.entry_sizes[key] = byte_size
-        if raw_json is not None:
-            self.entry_json[key] = raw_json
+        # Do not duplicate full serialized JSON alongside parsed dicts in RAM;
+        # store.write_node_run serializes on demand when a cache hit is recorded.
         if usage_summary is not None:
             self.entry_usage[key] = dict(usage_summary)
         self.total_bytes += byte_size
@@ -95,7 +94,6 @@ class BoundedNodeCache(OrderedDict[str, dict[str, Any]]):
 
     def _remove_size(self, key: str) -> None:
         prev = self.entry_sizes.pop(key, 0)
-        self.entry_json.pop(key, None)
         self.entry_usage.pop(key, None)
         self.total_bytes = max(0, self.total_bytes - prev)
 
@@ -117,7 +115,6 @@ class BoundedNodeCache(OrderedDict[str, dict[str, Any]]):
 
     def clear(self) -> None:
         self.entry_sizes.clear()
-        self.entry_json.clear()
         self.entry_usage.clear()
         self.total_bytes = 0
         super().clear()
@@ -311,9 +308,6 @@ def make_wrapped_run(
             _touch_cache(cache, cache_key)
             cached = cache[cache_key]
             orig_dur = cache_timings.get(cache_key) if cache_timings is not None else None
-            cached_json = (
-                cache.entry_json.get(cache_key) if isinstance(cache, BoundedNodeCache) else None
-            )
             orig_usage = (
                 cache.entry_usage.get(cache_key) if isinstance(cache, BoundedNodeCache) else None
             )
@@ -336,7 +330,7 @@ def make_wrapped_run(
                 cache_hit=True,
                 original_duration_ms=orig_dur,
                 inputs_json=inputs_json,
-                outputs_json=cached_json,
+                outputs_json=None,
                 prompt_tokens=0,
                 completion_tokens=0,
                 total_tokens=0,

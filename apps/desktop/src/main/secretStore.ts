@@ -36,6 +36,7 @@ export interface SecretStoreFsOps {
   fsyncSync: typeof fs.fsyncSync;
   closeSync: typeof fs.closeSync;
   copyFileSync: typeof fs.copyFileSync;
+  chmodSync?: typeof fs.chmodSync;
   renameSync: typeof fs.renameSync;
   unlinkSync: typeof fs.unlinkSync;
 }
@@ -100,6 +101,7 @@ export class EncryptedSecretStore {
       fsyncSync: fs.fsyncSync,
       closeSync: fs.closeSync,
       copyFileSync: fs.copyFileSync,
+      chmodSync: fs.chmodSync,
       renameSync: fs.renameSync,
       unlinkSync: fs.unlinkSync,
       ...(options.fsOps ?? {}),
@@ -230,7 +232,15 @@ export class EncryptedSecretStore {
       fd = null;
 
       if (this.fsOps.existsSync(this.filePath)) {
-        this.fsOps.copyFileSync(this.filePath, `${this.filePath}.bak`);
+        const bakPath = `${this.filePath}.bak`;
+        this.fsOps.copyFileSync(this.filePath, bakPath);
+        if (this.platform !== "win32" && typeof this.fsOps.chmodSync === "function") {
+          try {
+            this.fsOps.chmodSync(bakPath, 0o600);
+          } catch {
+            // best-effort POSIX hardening; do not fail atomic save
+          }
+        }
       }
       this.renameWithRetry(tmpPath, this.filePath);
     } catch (err) {

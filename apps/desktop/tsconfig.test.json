@@ -18,6 +18,15 @@
     "src/renderer/utils/ingestionSource.ts",
     "src/renderer/utils/providerHelpers.ts",
     "src/renderer/utils/sessionUtils.ts",
+    "src/renderer/utils/homeUtils.ts",
+    "src/renderer/utils/builderShellUtils.ts",
+    "src/renderer/utils/configSectionUtils.ts",
+    "src/renderer/utils/traceEventModel.ts",
+    "src/renderer/utils/nodeVisualUtils.ts",
+    "src/renderer/utils/appSettingsUtils.ts",
+    "src/renderer/utils/colorThemeUtils.ts",
+    "src/renderer/utils/httpUtils.ts",
+    "src/renderer/components/comparison/echartsTheme.ts",
     "src/renderer/types.ts",
     "tests/**/*.ts"
   ]

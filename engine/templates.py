@@ -103,25 +103,25 @@ def get_hybrid_rerank_template() -> GraphDefinition:
             GraphNode(
                 id="dense_ret",
                 type="vector_retriever",
-                config={"uri": ".ragshell/lancedb", "table_name": "knowledge", "top_k": 6},
+                config={"uri": ".ragshell/lancedb", "table_name": "knowledge", "top_k": 30},
                 position={"x": 520, "y": 80},
             ),
             GraphNode(
                 id="bm25_ret",
                 type="bm25_retriever",
-                config={"top_k": 6, "k1": 1.5, "b": 0.75},
+                config={"uri": ".ragshell/lancedb", "table_name": "knowledge", "top_k": 20},
                 position={"x": 520, "y": 280},
             ),
             GraphNode(
                 id="hybrid",
                 type="hybrid_retriever",
-                config={"top_k": 5, "rrf_k": 60, "dense_weight": 0.5, "sparse_weight": 0.5},
+                config={"top_k": 10, "rrf_k": 60, "dense_weight": 0.5, "sparse_weight": 0.5},
                 position={"x": 760, "y": 180},
             ),
             GraphNode(
                 id="rerank",
                 type="reranker",
-                config={"top_k": 3, "boost_exact_matches": True},
+                config={"top_k": 5, "boost_exact_matches": True},
                 position={"x": 1000, "y": 180},
             ),
             GraphNode(
@@ -171,12 +171,6 @@ def get_hybrid_rerank_template() -> GraphDefinition:
                 target_node="hybrid",
                 target_port="dense_context",
             ),
-            GraphEdge(
-                source_node="dense_ret",
-                source_port="context",
-                target_node="bm25_ret",
-                target_port="candidates",
-            ),
             # Sparse branch & Hybrid RRF
             GraphEdge(
                 source_node="bm25_ret",
@@ -211,29 +205,47 @@ def get_hybrid_rerank_template() -> GraphDefinition:
 
 
 def get_hyde_rag_template() -> GraphDefinition:
-    """Hypothetical Document Embeddings (HyDE) retrieval flow."""
+    """Dual-query Hypothetical Document Embeddings (HyDE) fused with the original query."""
     return GraphDefinition(
         id="template_hyde_rag",
         name="HyDE RAG (Query Expansion)",
         nodes=[
-            GraphNode(id="q", type="query_input", config={}, position={"x": 50, "y": 150}),
+            GraphNode(id="q", type="query_input", config={}, position={"x": 50, "y": 180}),
+            GraphNode(
+                id="emb_orig",
+                type="litellm_embedder",
+                config={"model": "ollama/nomic-embed-text", "dimension": 768},
+                position={"x": 520, "y": 60},
+            ),
+            GraphNode(
+                id="ret_orig",
+                type="vector_retriever",
+                config={"uri": ".ragshell/lancedb", "table_name": "knowledge", "top_k": 4},
+                position={"x": 760, "y": 60},
+            ),
             GraphNode(
                 id="transform",
                 type="query_transform",
                 config={"technique": "hyde", "execution_mode": "auto"},
-                position={"x": 280, "y": 80},
+                position={"x": 280, "y": 240},
             ),
             GraphNode(
-                id="emb",
+                id="emb_hyde",
                 type="litellm_embedder",
                 config={"model": "ollama/nomic-embed-text", "dimension": 768},
-                position={"x": 520, "y": 80},
+                position={"x": 520, "y": 240},
             ),
             GraphNode(
-                id="ret",
+                id="ret_hyde",
                 type="vector_retriever",
                 config={"uri": ".ragshell/lancedb", "table_name": "knowledge", "top_k": 4},
-                position={"x": 760, "y": 80},
+                position={"x": 760, "y": 240},
+            ),
+            GraphNode(
+                id="hybrid",
+                type="hybrid_retriever",
+                config={"top_k": 5, "rrf_k": 60, "dense_weight": 0.5, "sparse_weight": 0.5},
+                position={"x": 1000, "y": 150},
             ),
             GraphNode(
                 id="prompt",
@@ -242,37 +254,61 @@ def get_hyde_rag_template() -> GraphDefinition:
                     "system_prompt": "Answer using the context below:\n{context}",
                     "user_template": "{query}",
                 },
-                position={"x": 1000, "y": 150},
+                position={"x": 1240, "y": 180},
             ),
             GraphNode(
                 id="llm",
                 type="litellm_llm",
                 config={"model": "ollama/llama3.1:8b", "temperature": 0.2, "streaming": True},
-                position={"x": 1240, "y": 150},
+                position={"x": 1480, "y": 180},
             ),
-            GraphNode(id="out", type="output", config={}, position={"x": 1480, "y": 150}),
+            GraphNode(id="out", type="output", config={}, position={"x": 1720, "y": 180}),
         ],
         edges=[
+            # Original query branch -> hybrid.dense_context
+            GraphEdge(
+                source_node="q", source_port="query", target_node="emb_orig", target_port="query"
+            ),
+            GraphEdge(
+                source_node="emb_orig",
+                source_port="embeddings",
+                target_node="ret_orig",
+                target_port="embeddings",
+            ),
+            GraphEdge(
+                source_node="ret_orig",
+                source_port="context",
+                target_node="hybrid",
+                target_port="dense_context",
+            ),
+            # HyDE branch -> hybrid.sparse_context
             GraphEdge(
                 source_node="q", source_port="query", target_node="transform", target_port="query"
             ),
             GraphEdge(
-                source_node="q", source_port="query", target_node="prompt", target_port="query"
-            ),
-            GraphEdge(
                 source_node="transform",
                 source_port="query",
-                target_node="emb",
+                target_node="emb_hyde",
                 target_port="query",
             ),
             GraphEdge(
-                source_node="emb",
+                source_node="emb_hyde",
                 source_port="embeddings",
-                target_node="ret",
+                target_node="ret_hyde",
                 target_port="embeddings",
             ),
             GraphEdge(
-                source_node="ret",
+                source_node="ret_hyde",
+                source_port="context",
+                target_node="hybrid",
+                target_port="sparse_context",
+            ),
+            # Prompt always receives original user query + fused context
+            GraphEdge(
+                source_node="q", source_port="query", target_node="prompt", target_port="query"
+            ),
+            GraphEdge(
+                source_node="hybrid",
                 source_port="context",
                 target_node="prompt",
                 target_port="context",
@@ -382,7 +418,7 @@ def get_agentic_rag_template() -> GraphDefinition:
             GraphNode(
                 id="qt",
                 type="query_transform",
-                config={"technique": "hyde", "execution_mode": "auto"},
+                config={"technique": "rewrite", "execution_mode": "auto"},
                 position={"x": 510, "y": 360},
             ),
             GraphNode(
@@ -449,8 +485,8 @@ def get_agentic_rag_template() -> GraphDefinition:
                 target_port="context",
             ),
             GraphEdge(
-                source_node="loop",
-                source_port="final_query",
+                source_node="q",
+                source_port="query",
                 target_node="prompt",
                 target_port="query",
             ),
