@@ -368,7 +368,9 @@ if __name__ == "__main__":
             headers=main_headers,
         )
         client.put(
-            "/secrets/provider_key:openai_cloud", json={"value": "sk-keychain-99"}, headers=headers
+            "/secrets/provider_key:openai_cloud",
+            json={"value": "sk-keychain-99"},
+            headers=main_headers,
         )
         reg_res = client.post(
             "/workers/register",

@@ -438,9 +438,7 @@ class TestConcurrencyAndNumericalEquivalence:
                 out = await run_recursive_chunker({"documents": [doc]}, cfg, ctx)
                 _, peak_bytes = tracemalloc.get_traced_memory()
                 assert len(out["chunks"]) >= 1, name
-                assert peak_bytes < 96 * 1024 * 1024, (
-                    f"{name} peak memory {peak_bytes}B too high"
-                )
+                assert peak_bytes < 96 * 1024 * 1024, f"{name} peak memory {peak_bytes}B too high"
         finally:
             tracemalloc.stop()
 

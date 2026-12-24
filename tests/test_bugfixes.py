@@ -59,6 +59,33 @@ class TestEmptyIngestionAndNoneChunkSafety:
         assert store_out == {"context": []}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "inputs",
+        [
+            {"query": ""},
+            {"query": "   "},
+            {},
+            {"chunks": [{"text": ""}, {"text": "   \n"}]},
+        ],
+    )
+    async def test_embedder_empty_query_or_blank_chunks_skip_api_call(self, inputs):
+        events = []
+        ctx = RunContext(run_id="r-empty", node_id="emb-empty", emit=events.append)
+
+        async def fail_if_called(**kwargs):
+            raise AssertionError(f"litellm.aembedding should not be called for {inputs!r}")
+
+        with patch("litellm.aembedding", side_effect=fail_if_called):
+            out = await litellm_embedder_run(
+                inputs=inputs,
+                config={"model": "gemini/gemini-embedding-001", "dimension": 768},
+                ctx=ctx,
+            )
+
+        assert out["embeddings"]["vectors"] == []
+        assert any("Skipped embedding" in str(ev.data) for ev in events)
+
+    @pytest.mark.asyncio
     async def test_advanced_retrieval_handles_none_text_and_distance(self):
         ctx = RunContext(run_id="r1", node_id="adv1", emit=lambda ev: None)
         chunks_with_nones = [

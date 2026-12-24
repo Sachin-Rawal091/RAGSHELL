@@ -92,8 +92,7 @@ class TestChunkersV2:
             ctx,
         )
         assert (
-            res_end["chunks"][0]["text"]
-            == "First long sentence here. Second long sentence here."
+            res_end["chunks"][0]["text"] == "First long sentence here. Second long sentence here."
         )
         for c in res_end["chunks"]:
             assert text[c["location"]["start_char"] : c["location"]["end_char"]] == c["text"]
@@ -324,12 +323,49 @@ class TestChunkersV2:
         # Golden BPE token IDs & counts for cl100k_base & o200k_base stability
         golden = "Hello 👋🏽! RAG architecture: cl100k_base vs o200k_base."
         assert tiktoken.get_encoding("cl100k_base").encode_ordinary(golden) == [
-            9906, 62904, 233, 9468, 237, 121, 0, 432, 1929, 18112, 25,
-            1206, 1041, 74, 7806, 6296, 297, 1049, 74, 7806, 13,
+            9906,
+            62904,
+            233,
+            9468,
+            237,
+            121,
+            0,
+            432,
+            1929,
+            18112,
+            25,
+            1206,
+            1041,
+            74,
+            7806,
+            6296,
+            297,
+            1049,
+            74,
+            7806,
+            13,
         ]
         assert tiktoken.get_encoding("o200k_base").encode_ordinary(golden) == [
-            13225, 61138, 233, 52622, 121, 0, 460, 2971, 24022, 25,
-            567, 1353, 74, 17096, 10217, 293, 1179, 74, 17096, 13,
+            13225,
+            61138,
+            233,
+            52622,
+            121,
+            0,
+            460,
+            2971,
+            24022,
+            25,
+            567,
+            1353,
+            74,
+            17096,
+            10217,
+            293,
+            1179,
+            74,
+            17096,
+            13,
         ]
 
     @pytest.mark.asyncio
@@ -447,7 +483,5 @@ class TestChunkersV2:
         assert len(ov_warn) == 1 and "deferred to the provider" in ov_warn[0]
         assert not any(e.type == RunEventType.ERROR for e in events)
         # Empty chunks run cleanly without crashing
-        out = await litellm_embedder_run(
-            {"chunks": []}, {"model": "ollama/nomic-embed-text"}, ctx
-        )
+        out = await litellm_embedder_run({"chunks": []}, {"model": "ollama/nomic-embed-text"}, ctx)
         assert out["embeddings"]["vectors"] == []

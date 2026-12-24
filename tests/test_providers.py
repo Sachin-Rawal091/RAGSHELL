@@ -277,9 +277,10 @@ class TestServerProviderAndSecretEndpoints:
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
         store = RunStore(":memory:")
-        app = create_app(store=store, auth_token="tok-123")
+        app = create_app(store=store, auth_token="tok-123", main_secret="main-123")
         client = TestClient(app)
         headers = {"Authorization": "Bearer tok-123"}
+        main_headers = {**headers, "X-Ragshell-Main-Secret": "main-123"}
 
         # Catalog returns built-in providers and hides secrets
         cat_res = client.get("/providers/catalog", headers=headers)
@@ -294,7 +295,7 @@ class TestServerProviderAndSecretEndpoints:
         sec_res = client.put(
             "/secrets/provider_key:gemini_cloud",
             json={"value": "gem-ram-secret"},
-            headers=headers,
+            headers=main_headers,
         )
         assert sec_res.status_code == 200
         assert "gem-ram-secret" not in sec_res.text
@@ -347,7 +348,7 @@ class TestServerProviderAndSecretEndpoints:
             )
 
         # Delete runtime secret clears key cleanly; /models falls back to catalog presets
-        del_res = client.delete("/secrets/provider_key:gemini_cloud", headers=headers)
+        del_res = client.delete("/secrets/provider_key:gemini_cloud", headers=main_headers)
         assert del_res.status_code == 200
         assert "provider_key:gemini_cloud" not in app.state.runtime_secrets
 
@@ -390,3 +391,216 @@ class TestServerProviderAndSecretEndpoints:
         assert cat_by_id["anthropic"]["chat_models"][0] == "anthropic/claude-sonnet-4-6"
         assert "anthropic/claude-sonnet-4-5" not in cat_by_id["anthropic"]["chat_models"]
         assert cat_by_id["openrouter"]["chat_models"][0] == "openrouter/openai/gpt-5.4-mini"
+        assert "gemini/gemini-3.1-pro-preview" in cat_by_id["gemini"]["chat_models"]
+
+
+class TestGemini3AndRetryDiagnostics:
+    @pytest.mark.asyncio
+    async def test_gemini_3_and_4_omit_sub_1_temperature_while_25_keeps_it(self, monkeypatch):
+        from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+        from nodes._litellm_helpers import _get_default_litellm
+
+        lm = _get_default_litellm()
+        assert lm.suppress_debug_info is True
+
+        captured: list[tuple[str, str]] = []
+
+        class _SSEClient(AsyncHTTPHandler):
+            def __init__(self) -> None:
+                pass
+
+            async def post(self, url, headers=None, data=None, json=None, **kw):
+                payload = data if isinstance(data, str) else ""
+                captured.append((url, payload))
+                sse = (
+                    b'data: {"candidates": [{"content": {"parts": [{"thought": true, '
+                    b'"text": "internal"}], "role": "model"}}]}\n\n'
+                    b'data: {"candidates": [{"content": {"parts": [{"text": "clean ok"}], '
+                    b'"role": "model"}, "finishReason": "STOP"}], '
+                    b'"usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2, '
+                    b'"totalTokenCount": 6}}\n\n'
+                )
+
+                class _Resp:
+                    status_code = 200
+                    headers = {"content-type": "text/event-stream"}
+
+                    def raise_for_status(self):
+                        return None
+
+                    def read(self):
+                        return sse
+
+                    async def aread(self):
+                        return sse
+
+                    @property
+                    def text(self):
+                        return sse.decode("utf-8")
+
+                    async def aiter_text(self):
+                        yield sse.decode("utf-8")
+
+                    async def aclose(self):
+                        return None
+
+                return _Resp()
+
+        client = _SSEClient()
+        monkeypatch.setattr(lm, "module_level_aclient", client)
+        monkeypatch.setattr(
+            "litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini."
+            "get_async_httpx_client",
+            lambda *a, **kw: client,
+        )
+
+        ctx = RunContext(
+            run_id="r-gem3",
+            node_id="llm",
+            emit=lambda _: None,
+            runtime_secrets={"provider_key:gemini_cloud": "gem-test-secret"},
+        )
+
+        for model_name in ("gemini/gemini-3.1-pro-preview", "gemini/gemini-4-hydrogen"):
+            out = await litellm_llm_run(
+                {"messages": [{"role": "user", "content": "hi"}]},
+                {
+                    "provider_profile": "gemini_cloud",
+                    "model": model_name,
+                    "temperature": 0.2,
+                    "streaming": True,
+                },
+                ctx,
+            )
+            assert out["answer"] == "clean ok"
+            assert '"temperature"' not in captured[-1][1]
+
+        # Gemini 2.5 retains explicit sub-1.0 temperature
+        out_25 = await litellm_llm_run(
+            {"messages": [{"role": "user", "content": "hi"}]},
+            {
+                "provider_profile": "gemini_cloud",
+                "model": "gemini/gemini-2.5-flash",
+                "temperature": 0.2,
+                "streaming": True,
+            },
+            ctx,
+        )
+        assert out_25["answer"] == "clean ok"
+        assert '"temperature": 0.2' in captured[-1][1]
+
+        # Explicit >= 1.0 temperature is preserved for Gemini 3+
+        out_t1 = await litellm_llm_run(
+            {"messages": [{"role": "user", "content": "hi"}]},
+            {
+                "provider_profile": "gemini_cloud",
+                "model": "gemini/gemini-3.1-pro-preview",
+                "temperature": 1.0,
+                "streaming": True,
+            },
+            ctx,
+        )
+        assert out_t1["answer"] == "clean ok"
+        assert '"temperature": 1.0' in captured[-1][1]
+
+    @pytest.mark.asyncio
+    async def test_retry_logs_clean_provider_reason_without_leaking_secrets(
+        self, monkeypatch, caplog
+    ):
+        import logging
+
+        from litellm.exceptions import MidStreamFallbackError, ServiceUnavailableError
+
+        from nodes._litellm_helpers import execute_litellm_completion
+
+        attempts = 0
+
+        async def _flaky_acompletion(**_kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                inner = ServiceUnavailableError(
+                    message=(
+                        'Vertex_ai_betaException - b\'{"error": {"code": 503, '
+                        '"message": "This model is currently experiencing high demand. '
+                        'api_key=AIzaShouldNeverLog1234", "status": "UNAVAILABLE"}}\''
+                    ),
+                    model="gemini/gemini-3.1-pro-preview",
+                    llm_provider="gemini",
+                )
+                raise MidStreamFallbackError(
+                    message=str(inner),
+                    model="gemini/gemini-3.1-pro-preview",
+                    llm_provider="gemini",
+                    original_exception=inner,
+                )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="recovered"))]
+            )
+
+        monkeypatch.setattr("nodes._litellm_helpers._BASE_BACKOFF_SECONDS", 0.01)
+        with caplog.at_level(logging.WARNING, logger="nodes._litellm_helpers"):
+            text = await execute_litellm_completion(
+                model="gemini/gemini-3.1-pro-preview",
+                messages=[{"role": "user", "content": "hi"}],
+                temperature=0.2,
+                streaming=False,
+                provider="gemini",
+                max_retries=1,
+                get_litellm_fn=lambda: SimpleNamespace(acompletion=_flaky_acompletion),
+            )
+
+        assert text == "recovered"
+        assert attempts == 2
+        warn_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warn_msgs) == 1
+        assert "HTTP 503 ServiceUnavailableError: UNAVAILABLE" in warn_msgs[0]
+        assert "AIzaShouldNeverLog1234" not in warn_msgs[0]
+
+    @pytest.mark.asyncio
+    async def test_gemini_empty_max_tokens_and_content_filter_raise_clear_errors(self):
+        from nodes._litellm_helpers import execute_litellm_completion
+
+        async def _max_tokens_stream(**_kwargs):
+            async def _gen():
+                yield SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="length",
+                            delta=SimpleNamespace(content=None, reasoning_content="thinking"),
+                        )
+                    ]
+                )
+
+            return _gen()
+
+        with pytest.raises(ValueError, match="hit max_tokens"):
+            await execute_litellm_completion(
+                model="gemini/gemini-3.1-pro-preview",
+                messages=[{"role": "user", "content": "hi"}],
+                streaming=True,
+                provider="gemini",
+                max_retries=0,
+                get_litellm_fn=lambda: SimpleNamespace(acompletion=_max_tokens_stream),
+            )
+
+        async def _filtered_non_stream(**_kwargs):
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="content_filter",
+                        message=SimpleNamespace(content=""),
+                    )
+                ]
+            )
+
+        with pytest.raises(ValueError, match="blocked by provider content filter"):
+            await execute_litellm_completion(
+                model="gemini/gemini-3.1-pro-preview",
+                messages=[{"role": "user", "content": "hi"}],
+                streaming=False,
+                provider="gemini",
+                max_retries=0,
+                get_litellm_fn=lambda: SimpleNamespace(acompletion=_filtered_non_stream),
+            )

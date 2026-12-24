@@ -82,9 +82,7 @@ class TestChunkerProperties:
             min_chunk_size = max(0, chunk_size - 1)
 
         seps = list(DEFAULT_SEPARATORS)
-        measurer = (
-            TiktokenMeasurer("cl100k_base") if length_unit == "tokens" else CharMeasurer()
-        )
+        measurer = TiktokenMeasurer("cl100k_base") if length_unit == "tokens" else CharMeasurer()
 
         # 1. Determinism
         kwargs = dict(
@@ -144,12 +142,8 @@ class TestChunkerProperties:
                     assert 0 <= s < e <= len(doc_text)
                     assert prev_e < s
                     prev_e = e
-                non_synth = "".join(
-                    seg.text for seg in det.segments if not seg.synthetic
-                )
-                assert (
-                    "".join(doc_text[s:e] for s, e in det.source_spans) == non_synth
-                )
+                non_synth = "".join(seg.text for seg in det.segments if not seg.synthetic)
+                assert "".join(doc_text[s:e] for s, e in det.source_spans) == non_synth
 
             # 5. Core ownership partition & 6. Zero unintended core duplication
             merged_core = _merge_tuple_spans(det.core_spans)

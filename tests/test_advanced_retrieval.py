@@ -376,9 +376,7 @@ class TestQueryTransform:
                 choices=[
                     SimpleNamespace(
                         message=SimpleNamespace(
-                            content=(
-                                "Qdrant vs FAISS local vector storage without cloud APIs"
-                            )
+                            content=("Qdrant vs FAISS local vector storage without cloud APIs")
                         )
                     )
                 ]
@@ -443,6 +441,64 @@ class TestQueryTransform:
         ):
             with pytest.raises(ValueError):
                 validate_transformed_query(bad, technique="rewrite", max_length=60)
+
+    @pytest.mark.asyncio
+    async def test_term_drift_guard_blocks_off_topic_hallucination_and_defaults_rewrite(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        from nodes.advanced_retrieval import QueryTransformConfig
+
+        # Safe default is now 'rewrite' instead of ungrounded 'hyde'
+        assert QueryTransformConfig().technique == "rewrite"
+
+        events: list[object] = []
+        responses = iter(
+            [
+                # Hallucinated off-topic expansion dropping both "standards" and "iq"
+                (
+                    "What are the foundational metrics and standardized assessment protocols "
+                    "used to measure cognitive ability and intelligence quotient?"
+                ),
+                # Grounded rewrite preserving terms (glued brand name "StandardIQ" also accepted)
+                "standards iq platform overview and features",
+            ]
+        )
+
+        async def _fake_acompletion(**_kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=next(responses)))]
+            )
+
+        monkeypatch.setattr(
+            "nodes.advanced_retrieval._get_litellm",
+            lambda: SimpleNamespace(acompletion=_fake_acompletion),
+        )
+        ctx = RunContext(
+            run_id="r-drift",
+            node_id="qt",
+            emit=events.append,
+            runtime_secrets={"provider_key:gemini_cloud": "gem-key"},
+        )
+
+        # 1. Off-topic drift falls back cleanly to original query and emits term_drift notice
+        drifted = await query_transform_run(
+            {"query": "what standards iq"},
+            {"technique": "step_back", "provider_profile": "gemini_cloud"},
+            ctx,
+        )
+        assert drifted["query"] == "what standards iq"
+        assert any(
+            isinstance(getattr(ev, "data", None), dict) and ev.data.get("reason") == "term_drift"  # type: ignore[attr-defined]
+            for ev in events
+        )
+
+        # 2. Grounded rewrite keeping core terms passes through untouched
+        grounded = await query_transform_run(
+            {"query": "what standards iq"},
+            {"technique": "rewrite", "provider_profile": "gemini_cloud"},
+            ctx,
+        )
+        assert grounded["query"] == "standards iq platform overview and features"
 
     @pytest.mark.asyncio
     async def test_retry_contract_fake_stream_delivery_cleanup_deadline_and_concurrency(

@@ -312,7 +312,11 @@ if __name__ == "__main__":
                 json={"path": str(ext_repo), "kind": "directory"},
                 headers=main_headers,
             )
-            client.put("/secrets/EXT_SECRET", json={"value": "top-secret-42"}, headers=headers)
+            client.put(
+                "/secrets/EXT_SECRET",
+                json={"value": "top-secret-42"},
+                headers=main_headers,
+            )
 
             # A. Two-step registration: Step 1 returns preview without executing or installing
             preview_res = client.post(
@@ -424,7 +428,11 @@ if __name__ == "__main__":
                 main_secret="wrap-main",
             )
         ) as client2:
-            client2.put("/secrets/EXT_SECRET", json={"value": "top-secret-42"}, headers=headers)
+            client2.put(
+                "/secrets/EXT_SECRET",
+                json={"value": "top-secret-42"},
+                headers=main_headers,
+            )
             listed = client2.get("/workers", headers=headers).json()
             assert len(listed) == 1
             assert listed[0]["worker_id"] == "external_repo_rag"

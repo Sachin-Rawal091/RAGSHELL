@@ -333,11 +333,10 @@ class TestRunIdempotencyAndReplay:
             fixture_path = Path(__file__).parent / "fixtures" / "test_graph.json"
             valid_graph = json.loads(fixture_path.read_text())
 
-            with tclient.websocket_connect(
-                f"/runs/{live_id}/events?ws_ticket={t1}"
-            ) as ws1, tclient.websocket_connect(
-                f"/runs/{live_id}/events?ws_ticket={t2}"
-            ) as ws2:
+            with (
+                tclient.websocket_connect(f"/runs/{live_id}/events?ws_ticket={t1}") as ws1,
+                tclient.websocket_connect(f"/runs/{live_id}/events?ws_ticket={t2}") as ws2,
+            ):
                 m1 = ws1.receive_json()
                 m2 = ws2.receive_json()
                 assert m1["type"] == "replay_status" and m1["replay_complete"] is True
@@ -424,9 +423,7 @@ class TestRunIdempotencyAndReplay:
             t_prot = tclient.post(
                 "/ws-ticket", json={"run_id": protected_id}, headers=headers
             ).json()["ticket"]
-            with tclient.websocket_connect(
-                f"/runs/{protected_id}/events?ws_ticket={t_prot}"
-            ):
+            with tclient.websocket_connect(f"/runs/{protected_id}/events?ws_ticket={t_prot}"):
                 r_prot = tclient.post(
                     "/runs",
                     json={
@@ -562,4 +559,36 @@ class TestRunIdempotencyAndReplay:
                 assert all(e["type"] != "error" for e in received)
                 assert seqs == list(range(1, len(received) + 1))
 
+        store.close()
+
+    def test_post_runs_400_logs_validation_detail(self, caplog):
+        import logging
+
+        store = RunStore(":memory:")
+        app = create_app(store=store, auth_token="t")
+        client = TestClient(app)
+        headers = {"Authorization": "Bearer t"}
+        # Unconnected output node fails required input validation with 400
+        invalid_graph = {
+            "id": "invalid-g",
+            "name": "Invalid",
+            "nodes": [
+                {"id": "q", "type": "query_input", "config": {}, "position": {"x": 0, "y": 0}},
+                {"id": "out", "type": "output", "config": {}, "position": {"x": 100, "y": 0}},
+            ],
+            "edges": [],
+        }
+        with caplog.at_level(logging.WARNING, logger="engine.server"):
+            res = client.post(
+                "/runs",
+                json={"graph": invalid_graph, "inputs": {"query": "hi"}, "wait": False},
+                headers=headers,
+            )
+        assert res.status_code == 400
+        detail = res.json()["detail"]
+        assert "required input port 'answer' is not connected" in detail
+        assert any(
+            "POST /runs rejected (400):" in rec.getMessage() and "answer" in rec.getMessage()
+            for rec in caplog.records
+        )
         store.close()
