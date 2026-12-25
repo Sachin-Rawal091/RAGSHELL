@@ -1099,7 +1099,9 @@ def create_app(
         strictly, while checking the binary itself directly on Windows.
         """
         resolved = py_raw.resolve(strict=False)
-        if resolved == Path(sys.executable).resolve(strict=False):
+        if os.path.normcase(os.path.abspath(py_raw)) == os.path.normcase(
+            os.path.abspath(sys.executable)
+        ):
             return py_raw if os.name != "nt" else resolved
         if os.name == "nt":
             reject_reparse_or_symlink(py_raw, check_ancestors_within=allowed_roots)
@@ -1304,7 +1306,10 @@ def create_app(
                 uses_local_sdk = "sys.path" in src_text and "SDK_ROOT" in src_text
             except OSError:
                 uses_local_sdk = False
-            if not uses_local_sdk and py_exe.resolve() != Path(sys.executable).resolve():
+            same_interpreter = os.path.normcase(os.path.abspath(py_exe)) == os.path.normcase(
+                os.path.abspath(sys.executable)
+            )
+            if not uses_local_sdk and not same_interpreter:
                 if not payload.install_sdk:
                     return JSONResponse(
                         status_code=status.HTTP_409_CONFLICT,
