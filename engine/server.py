@@ -1091,6 +1091,28 @@ def create_app(
         slug = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in raw.lower()).strip("_")
         return validate_resource_id(slug or "wrapped_worker", label="worker_id")
 
+    def _validate_venv_python_path(py_raw: Path, allowed_roots: list[Path]) -> Path:
+        """Validate a venv Python path without blocking POSIX interpreter symlinks.
+
+        On Linux/macOS, ``uv venv`` and ``python -m venv`` create ``.venv/bin/python``
+        as a symlink to the system interpreter. Validate ancestors of ``.venv/bin``
+        strictly, while checking the binary itself directly on Windows.
+        """
+        resolved = py_raw.resolve(strict=False)
+        if resolved == Path(sys.executable).resolve(strict=False):
+            return py_raw if os.name != "nt" else resolved
+        if os.name == "nt":
+            reject_reparse_or_symlink(py_raw, check_ancestors_within=allowed_roots)
+        else:
+            reject_reparse_or_symlink(py_raw.parent, check_ancestors_within=allowed_roots)
+            if not is_path_within_roots(py_raw.parent.resolve(strict=False), allowed_roots):
+                raise PermissionError(
+                    f"python_path directory is outside authorized roots: {py_raw}"
+                )
+        if os.name == "nt" and not is_path_within_roots(resolved, allowed_roots):
+            raise PermissionError(f"python_path is outside authorized roots: {resolved}")
+        return py_raw if os.name != "nt" else resolved
+
     @app.post("/workers/register", dependencies=[Depends(verify_token)])
     async def register_worker(payload: WorkerRegisterRequest) -> Any:
         repo_dir, roots = _assert_authorized_dir_or_4xx(payload.repo_path)
@@ -1127,16 +1149,10 @@ def create_app(
             if payload.python_path:
                 py_raw = Path(os.path.abspath(str(Path(payload.python_path).expanduser())))
                 try:
-                    reject_reparse_or_symlink(py_raw, check_ancestors_within=roots)
+                    py_exe = _validate_venv_python_path(py_raw, [repo_dir, *roots])
                 except PermissionError as exc:
                     raise HTTPException(status_code=403, detail=str(exc))
-                py_exe = py_raw.resolve()
-                if not is_path_within_roots(py_exe, [repo_dir, *roots]):
-                    raise HTTPException(
-                        status_code=403,
-                        detail=f"python_path is outside authorized roots: {py_exe}",
-                    )
-                if not py_exe.is_file():
+                if not py_exe.resolve(strict=False).is_file():
                     raise HTTPException(
                         status_code=400, detail=f"Python interpreter not found: {py_exe}"
                     )
@@ -1274,9 +1290,7 @@ def create_app(
             py_raw = Path(os.path.abspath(cmd[0]))
             entry_raw = Path(os.path.abspath(cmd[1]))
             try:
-                reject_reparse_or_symlink(
-                    py_raw, check_ancestors_within=[repo_dir_approved, *roots]
-                )
+                _validate_venv_python_path(py_raw, [repo_dir_approved, *roots])
                 reject_reparse_or_symlink(
                     entry_raw, check_ancestors_within=[repo_dir_approved, *roots]
                 )

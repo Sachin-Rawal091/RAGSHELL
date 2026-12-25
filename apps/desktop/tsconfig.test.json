@@ -3,7 +3,7 @@
     "target": "ES2022",
     "module": "CommonJS",
     "moduleResolution": "Node",
-    "outDir": "node_modules/.cache/ragshell-tests",
+    "outDir": "test-dist/out/cache",
     "rootDir": ".",
     "strict": true,
     "esModuleInterop": true,

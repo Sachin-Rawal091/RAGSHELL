@@ -55,6 +55,7 @@ sdk-python/dist/
 # ------------------------------------------------------------------------------
 node_modules/
 apps/desktop/dist/
+apps/desktop/test-dist/
 apps/desktop/out/
 apps/desktop/release/
 apps/desktop/.vite/
