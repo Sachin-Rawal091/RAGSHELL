@@ -2,125 +2,44 @@
 
 # Ragshell
 
-**A local-first visual RAG pipeline builder, execution engine, and A/B benchmark studio.**
+**Build, debug, and benchmark RAG pipelines locally.**
 
-Build, inspect, compare, and debug Retrieval-Augmented Generation workflows on your own machine—without locking into a cloud platform or losing visibility into what every node actually did.
+A visual desktop studio for designing Retrieval-Augmented Generation workflows, inspecting every step in real time, and comparing pipelines side-by-side—on your own machine.
 
 [![CI](https://github.com/Sachin-Rawal091/RAGSHELL/actions/workflows/ci.yml/badge.svg)](https://github.com/Sachin-Rawal091/RAGSHELL/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-0.1.0-blue)
-![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
-![Node.js](https://img.shields.io/badge/node-22%2B-339933?logo=nodedotjs&logoColor=white)
-![Electron](https://img.shields.io/badge/electron-45-47848F?logo=electron&logoColor=white)
-![License](https://img.shields.io/badge/license-Apache--2.0-blue)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+![Version](https://img.shields.io/badge/version-0.1.0-informational)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 
-[Features](#key-features) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Nodes & Templates](#built-in-nodes--templates) · [Providers](#supported-providers) · [CLI](#cli-reference) · [SDK](#wrapping-external-python-repos) · [Development](#development--testing)
+[Features](#features) · [Quick Start](#quick-start) · [Templates](#prebuilt-templates) · [Providers](#supported-providers) · [SDK](#wrap-your-own-python-code) · [Development](#development)
 
 </div>
 
 ---
 
-## Overview
+Ragshell combines a **desktop visual builder** (Electron + React Flow) with a **local Python execution engine** (FastAPI + SQLite + LanceDB + LiteLLM). Everything runs on loopback (`127.0.0.1`) with no cloud account, no telemetry, and full visibility into retrieved chunks, prompts, timings, token usage, and cost.
 
-Ragshell pairs a **sandboxed Electron + React Flow desktop app** with a **local Python FastAPI execution engine**, **SQLite** trace storage, **LanceDB** vector & full-text search, and **LiteLLM** multi-provider routing.
+> **Early Release (`v0.1.0`):** Windows 10/11 (x64) is the primary live-tested runtime. CI tests and builds run on Windows and Ubuntu; packaged installers for macOS and Linux are planned before GA (see [docs/RELEASE.md](docs/RELEASE.md)).
 
-Every workflow runs locally against loopback (`127.0.0.1`), records full per-node execution traces (`inputs`, `outputs`, timings, token usage, cost, and cache hits), and lets you compare two pipelines side-by-side with honest statistical and LLM-judge scoring.
+## Features
 
-> **Status:** Early release (`v0.1.0`). Windows 10/11 (x64) is the primary live-tested desktop runtime. CI runs Python and desktop tests/builds on both Windows and Ubuntu; live desktop packaging verification on macOS and Linux is planned before GA (see [Release & Packaging Guide](docs/RELEASE.md)).
-
----
-
-## Key Features
-
-- **Visual Dual-Canvas Builder (`apps/desktop`)**
-  - Separate **Query** and **Ingestion** canvases powered by React Flow (`@xyflow/react`).
-  - Typed, color-coded port connections with compatibility validation, on-line cut/delete buttons, cycle-safe **Auto-arrange**, 50-step Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`), and dirty-state close protection.
-- **Dual Execution Engine (`engine/executor.py`)**
-  - Standard DAG workflows compile to cached topologies via LangGraph (`engine/executor.py` is the only module permitted to import `langgraph`/`langchain-core`).
-  - Workflows containing `router_node` or `loop_node` execute on a dedicated bounded wave scheduler with dormant-branch skipping, retry loops, and deadlock protection.
-- **Run Inspector, Chat & Smart Caching**
-  - Live WebSocket streaming of tokens, progress events, and per-node statuses.
-  - Full SQLite `NODE_RUN` history with cache-hit detection, original vs. cached latency, `Re-run from here`, and cache-bypassing `Rerun` / `Fresh` actions.
-- **A/B Workflow Compare Mode**
-  - Compare any two saved workflows, templates, or variants on the same test cases and corpus snapshot (`cold`, `warm_isolated`, or `shared` cache policies; alternating execution order).
-  - Separate **Deterministic** and blind randomized **LLM Judge** quality verdicts gated by paired bootstrap 95% confidence intervals (`verdict-v2.0`), plus a separate operational recommendation (trial failures → finished-trial median latency → complete non-zero cost).
-  - Interactive ECharts dashboards, Markdown-rendered side-by-side answers, and counterfactual node-swap analysis.
-- **Hybrid Retrieval & Embedding Safety**
-  - Dense cosine vector search + native LanceDB FTS BM25 + Reciprocal Rank Fusion (RRF), MMR diversity selection, cross-score reranking, and query transforms (`rewrite`, `expand`, `step_back`, `hyde`).
-  - **Embedding fingerprint checks** block mismatched query/index models or dimensions before returning silently bad results.
-- **External Python Repo Wrapping (`sdk-python`)**
-  - Zero-dependency `ragshell-sdk` (`>=3.9`) wraps external Python pipelines into isolated loopback worker processes with streaming progress/tokens, cancellation, and explicit user command approval.
-- **Local-First Security**
-  - No cloud account or telemetry required. API keys are encrypted with Electron `safeStorage` (OS keychain) and held in engine RAM only.
-  - Hash-bound workflow trust gates (`trust_hash`), dialog-authorized path confinement, DNS-pinned SSRF guards, scrubbed child environments, and secret-redacted rotating logs. See [SECURITY.md](SECURITY.md) and [PRIVACY.md](PRIVACY.md).
-
----
-
-## Architecture
-
-```mermaid
-flowchart LR
-    UI["Electron Desktop App<br/>React 18 · React Flow · ECharts<br/>(sandboxed, app://bundle + CSP)"]
-    API["Local FastAPI Engine<br/>127.0.0.1 ephemeral port<br/>HMAC Boot Nonce · Bearer · ws-ticket"]
-    EXEC["Dual Executor<br/>DAG (LangGraph) + Control-Flow Scheduler<br/>Caching · Tracing · Trust Gate"]
-    NODES["Built-in Nodes (20)<br/>Loaders · Chunkers · Retrieval<br/>Query Transform · Router/Loop · HTTP/Code"]
-    STORE["Local Persistence<br/>SQLite (ragshell.db, WAL + FK Cascade)<br/>LanceDB (Vectors + FTS)"]
-    LLM["LiteLLM Providers<br/>Ollama (Local) · Gemini · OpenAI<br/>Anthropic · Groq · OpenRouter · Custom"]
-    SDK["Wrapped Python Workers<br/>ragshell-sdk (isolated subprocess)<br/>Scrubbed Env · NDJSON Streaming"]
-
-    UI <-->|"HTTP + WebSocket"| API
-    API --> EXEC
-    EXEC --> NODES
-    EXEC --> STORE
-    NODES --> STORE
-    NODES --> LLM
-    NODES --> SDK
-```
-
----
+| | |
+| --- | --- |
+| **Visual Dual-Canvas Builder**<br/>Separate **Query** and **Ingestion** canvases with typed port validation, auto-arrange, cut/delete edge controls, undo/redo, and save guards. | **Live Trace & Smart Caching**<br/>Watch tokens and node statuses stream in real time, inspect every input/output, re-run from any node, or bypass cache for fresh results. |
+| **Hybrid Retrieval & Reranking**<br/>Combine dense vector search, BM25 full-text search (RRF), MMR diversity, reranking, and query transforms—with embedding mismatch protection. | **A/B Workflow Compare**<br/>Benchmark two pipelines on the same test suite and corpus snapshot with statistical confidence intervals, blind LLM-judge scoring, and latency/cost tie-breaks. |
+| **Local + Cloud Models**<br/>Mix local **Ollama** models with **Gemini**, **OpenAI**, **Anthropic**, **Groq**, **OpenRouter**, or any OpenAI-compatible endpoint. | **Local-First Security**<br/>API keys stay in your OS keychain (or optional `.env`), never in workflow files. Privileged nodes, local paths, and wrapped repos require explicit approval. |
 
 ## Quick Start
 
-### Prerequisites
-
-- **Python** `3.11+` and [`uv`](https://docs.astral.sh/uv/)
-- **Node.js** `22+` and `npm`
-- **Optional (local models):** [Ollama](https://ollama.com/) running at `http://127.0.0.1:11434`
-
-### 1. Clone the repository
+**Prerequisites:** [Python 3.11+](https://www.python.org/) · [`uv`](https://docs.astral.sh/uv/) · [Node.js 22+](https://nodejs.org/) · *(Optional)* [Ollama](https://ollama.com/)
 
 ```bash
+# 1. Clone and install backend dependencies
 git clone https://github.com/Sachin-Rawal091/RAGSHELL.git
 cd RAGSHELL
-```
-
-### 2. Install Python dependencies
-
-```bash
 uv sync --all-groups
-```
 
-### 3. Configure a model provider (optional for tests/stubs)
-
-Either add keys securely through **Settings → Providers** inside the desktop app (stored in your OS keychain), **or** copy `.env.example` to `.env` and fill in only the provider(s) you use:
-
-```bash
-# Windows PowerShell
-Copy-Item .env.example .env
-
-# macOS / Linux
-cp .env.example .env
-```
-
-For fully local operation with Ollama:
-
-```bash
-ollama pull nomic-embed-text
-ollama pull llama3.1:8b
-```
-
-### 4. Build and launch the desktop app
-
-```bash
+# 2. Build and launch the desktop app
 cd apps/desktop
 npm install
 npm run build
@@ -128,85 +47,43 @@ npm run build:electron
 npm start
 ```
 
-Electron spawns the local Python engine automatically on an ephemeral loopback port, performs the HMAC boot handshake, and opens the Ragshell desktop workspace.
+The desktop app automatically starts the local Python engine on a loopback port.
 
----
+**Connect a model provider:**
+- **Desktop UI (recommended):** Open **Settings → Providers** and enter an API key (stored encrypted in your OS keychain) or click **Import .env**.
+- **Local with Ollama:** Pull an embedding and chat model, then run out of the box:
+  ```bash
+  ollama pull nomic-embed-text
+  ollama pull llama3.1:8b
+  ```
 
-## Built-in Nodes & Templates
+## Prebuilt Templates
 
-### Core Nodes (20)
+Start immediately with 5 ready-to-run pipelines:
 
-| Category | Node IDs |
-| --- | --- |
-| **I/O & Terminal** | `query_input`, `output` |
-| **Loaders** | `folder_loader`, `file_loader` |
-| **Chunkers** | `recursive_chunker`, `token_chunker` |
-| **Models (LiteLLM)** | `litellm_embedder`, `litellm_llm` |
-| **Vector Store & Retrieval** | `lancedb_store`, `vector_retriever`, `bm25_retriever`, `hybrid_retriever`, `mmr_retriever`, `reranker`, `query_transform` |
-| **Prompting** | `prompt_template` |
-| **Control Flow** | `router_node`, `loop_node` |
-| **Extensibility** | `http_node`, `code_node` |
-
-Deterministic stub nodes (`stub_retriever`, `stub_prompt`, `stub_llm`) are also registered for offline CI and smoke tests.
-
-### Prebuilt Workflow Templates (5)
-
-| Template ID | Mode | Description |
+| Template | Mode | What it does |
 | --- | --- | --- |
-| `naive_rag` | Query | Baseline dense vector retrieval + prompt formatting + LLM answer |
-| `hybrid_rerank` | Query | Dense vector search + native LanceDB BM25 fused with RRF and reranked |
-| `hyde_rag` | Query | Dual-branch HyDE query expansion fused with the original query via RRF |
-| `agentic_rag` | Query | Pre-retrieval query transform + bounded `loop_node` retry/re-embed loop |
-| `ingestion` | Ingestion | Folder loader → recursive chunker → embedder → LanceDB upsert + FTS index |
-
----
+| `ingestion` | Ingestion | Loads local files → chunks → embeds → writes vectors + FTS index to LanceDB |
+| `naive_rag` | Query | Baseline vector retrieval → prompt formatting → LLM response |
+| `hybrid_rerank` | Query | Vector + BM25 search fused with RRF and reranked |
+| `hyde_rag` | Query | Dual-branch HyDE expansion fused with the original query |
+| `agentic_rag` | Query | Query transform + bounded retry loop when context is weak |
 
 ## Supported Providers
 
-Configured via `engine/providers.py` and routed through LiteLLM:
+| Provider | Chat | Embeddings | Env Variable |
+| --- | :---: | :---: | --- |
+| **Ollama (Local)** | Yes | Yes | `OLLAMA_API_BASE` *(optional)* |
+| **Google Gemini** | Yes | Yes | `GEMINI_API_KEY` *(alt: `GOOGLE_API_KEY`)* |
+| **OpenAI** | Yes | Yes | `OPENAI_API_KEY` |
+| **Anthropic** | Yes | — | `ANTHROPIC_API_KEY` |
+| **Groq** | Yes | — | `GROQ_API_KEY` |
+| **OpenRouter** | Yes | Yes | `OPENROUTER_API_KEY` |
+| **OpenAI-Compatible** | Yes | Yes | Configured per profile in Settings |
 
-| Provider | ID | Chat | Embeddings | Environment Variable |
-| --- | --- | :---: | :---: | --- |
-| **Ollama (Local)** | `ollama` | Yes | Yes | `OLLAMA_API_BASE` *(optional)* |
-| **Google Gemini** | `gemini` | Yes | Yes | `GEMINI_API_KEY` *(alt: `GOOGLE_API_KEY`)* |
-| **OpenAI** | `openai` | Yes | Yes | `OPENAI_API_KEY` |
-| **Anthropic** | `anthropic` | Yes | — | `ANTHROPIC_API_KEY` |
-| **Groq** | `groq` | Yes | — | `GROQ_API_KEY` |
-| **OpenRouter** | `openrouter` | Yes | Yes | `OPENROUTER_API_KEY` |
-| **OpenAI-Compatible** | `openai_compatible` | Yes | Yes | Configured per profile in UI |
+## Wrap Your Own Python Code
 
-> **Tip:** Chat-only providers (Anthropic, Groq) pair seamlessly with Ollama, Gemini, OpenAI, or OpenRouter for embeddings.
-
----
-
-## CLI Reference
-
-Run workflows headlessly, launch the local FastAPI engine directly, or import legacy stores:
-
-```bash
-# Run a graph JSON file from the command line
-uv run ragshell run path/to/graph.json --input "What is Ragshell?"
-
-# Persist traces to a SQLite database
-uv run ragshell run path/to/graph.json --input "your question" --db ./ragshell.db
-
-# Explicitly approve privileged nodes (loaders, HTTP, code_node, custom api_base) for one run
-uv run ragshell run path/to/graph.json --input "your question" --trust
-
-# Start the loopback FastAPI engine server directly
-uv run ragshell serve --port 8000 --host 127.0.0.1
-
-# Preview and import a legacy SQLite/LanceDB store (resets trust approvals)
-uv run ragshell migrate-legacy --legacy-db ./ragshell.db --legacy-lancedb ./.ragshell/lancedb
-```
-
-Event streams print to `stderr` and the final answer prints to `stdout`.
-
----
-
-## Wrapping External Python Repos
-
-`sdk-python/` ships a standalone, zero-dependency adapter SDK (`ragshell-sdk`, Python `>=3.9`, also bundled as `engine/assets/ragshell_sdk-0.1.0-py3-none-any.whl`) so you can expose existing Python pipelines as isolated Ragshell canvas nodes:
+Turn any Python pipeline into an isolated Ragshell canvas node using the zero-dependency `ragshell-sdk` (`>=3.9`, located in [`sdk-python/`](sdk-python/)):
 
 ```python
 from ragshell_sdk import PortSpec, node, serve_node
@@ -219,93 +96,106 @@ from ragshell_sdk import PortSpec, node, serve_node
 )
 def run_retriever(inputs, config, ctx):
     ctx.progress("Searching external index...")
-    return {"context": [{"text": f"Match for {inputs['query']}"}]}
+    return {"context": [{"text": f"Result for {inputs['query']}"}]}
 
 
 if __name__ == "__main__":
     serve_node(run_retriever)
 ```
 
-Register the repo inside the desktop app via **Wrap Repo**. Workers run in a scrubbed child environment, stream NDJSON progress/tokens back into Trace, support concurrent cancellation, and require explicit user approval hashed over the launch command before spawning.
+Register your repo from **Wrap Repo** in the desktop app. Workers run in a scrubbed environment, stream progress and tokens live, support cancellation, and require explicit command approval before launching.
 
----
+## CLI Usage
 
-## Runtime Configuration
+```bash
+# Run a saved workflow JSON headlessly
+uv run ragshell run path/to/graph.json --input "What is Ragshell?"
+
+# Approve privileged nodes (loaders, HTTP, code, custom endpoints) for this single run
+uv run ragshell run path/to/graph.json --input "your question" --trust
+
+# Start the local FastAPI engine directly
+uv run ragshell serve --port 8000 --host 127.0.0.1
+
+# Preview and import a legacy SQLite / LanceDB store (resets trust approvals)
+uv run ragshell migrate-legacy --legacy-db ./ragshell.db --legacy-lancedb ./.ragshell/lancedb
+```
+
+<details>
+<summary><strong>Architecture & Built-in Nodes (20)</strong></summary>
+
+```mermaid
+flowchart LR
+    UI["Desktop App<br/>Electron · React Flow · ECharts"]
+    API["Local FastAPI Engine<br/>127.0.0.1 · Auth & Trust Gate"]
+    EXEC["Execution Engine<br/>DAG + Loop/Router Scheduler"]
+    STORE["Local Storage<br/>SQLite Traces + LanceDB"]
+    LLM["Providers<br/>Ollama · Gemini · OpenAI · Anthropic · Groq"]
+    SDK["Wrapped Workers<br/>ragshell-sdk"]
+
+    UI <-->|"HTTP / WS"| API
+    API --> EXEC
+    EXEC --> STORE
+    EXEC --> LLM
+    EXEC --> SDK
+```
+
+| Category | Nodes |
+| --- | --- |
+| **I/O** | `query_input`, `output` |
+| **Loaders** | `folder_loader`, `file_loader` |
+| **Chunkers** | `recursive_chunker`, `token_chunker` |
+| **Models** | `litellm_embedder`, `litellm_llm` |
+| **Retrieval & Ranking** | `lancedb_store`, `vector_retriever`, `bm25_retriever`, `hybrid_retriever`, `mmr_retriever`, `reranker`, `query_transform` |
+| **Prompting & Flow** | `prompt_template`, `router_node`, `loop_node` |
+| **Extensibility** | `http_node`, `code_node` |
+
+</details>
+
+<details>
+<summary><strong>Configuration & Local Data Paths</strong></summary>
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `RAGSHELL_DATA_DIR` | OS `userData` dir | Override root directory for SQLite DB, LanceDB store, and logs |
-| `RAGSHELL_LOG_DIR` | `<data_dir>/logs` | Directory for rotating secret-redacted engine logs (`5 MiB × 5`) |
-| `RAGSHELL_STORE_TRACE_PAYLOADS` | `full` | Trace persistence verbosity (`full`, `redacted`, or `off`) |
-| `RAGSHELL_RETENTION_DAYS` | unset (disabled) | Optional age-based automatic historical run pruning |
-| `RAGSHELL_MAX_RUNS` | unset (disabled) | Optional count-based automatic historical run pruning |
-| `RAGSHELL_ENABLE_DOCS` | unset (`0`) | Set to `1` to expose FastAPI `/docs`, `/redoc`, and `/openapi.json` |
-| `RAGSHELL_EAGER_WARMUP` | unset (`0`) | Set to `1` to warm `langgraph`, `lancedb`, and `litellm` after boot |
-| `RAGSHELL_QUERY_TRANSFORM_PROFILE` | unset | Optional default provider profile for `query_transform` (`auto` mode) |
-| `RAGSHELL_QUERY_TRANSFORM_MODEL` | unset | Optional default chat model for `query_transform` (pair with profile above) |
+| `RAGSHELL_DATA_DIR` | OS `userData` | Root folder for SQLite DB, LanceDB store, and logs |
+| `RAGSHELL_LOG_DIR` | `<data_dir>/logs` | Rotating, secret-redacted engine logs (`5 MiB × 5`) |
+| `RAGSHELL_STORE_TRACE_PAYLOADS` | `full` | Trace verbosity: `full`, `redacted`, or `off` |
+| `RAGSHELL_RETENTION_DAYS` | disabled | Automatic age-based run cleanup |
+| `RAGSHELL_MAX_RUNS` | disabled | Automatic count-based run cleanup |
+| `RAGSHELL_ENABLE_DOCS` | `0` | Set to `1` to enable `/docs`, `/redoc`, `/openapi.json` |
+| `RAGSHELL_EAGER_WARMUP` | `0` | Set to `1` to pre-warm runtime libraries after startup |
 
-### Local Data Paths & Legacy Migration
-
+Default data locations:
 - **Windows:** `%APPDATA%\Ragshell\`
 - **macOS:** `~/Library/Application Support/Ragshell/`
 - **Linux:** `${XDG_CONFIG_HOME:-~/.config}/Ragshell/`
 
-> **Legacy DB note:** Earlier development runs created `ragshell.db` inside the repository root. Ragshell non-destructively migrates it to the OS `userData` directory on startup (or explicitly via `ragshell migrate-legacy`). Once verified, you can archive or delete the repo-root `ragshell.db`.
+</details>
 
----
-
-## Repository Structure
-
-```text
-Ragshell/
-├── apps/desktop/        # Sandboxed Electron 45 main process + React 18 / React Flow UI
-├── engine/              # FastAPI server, dual executor, SQLite store, compare & security
-│   └── assets/          # Bundled ragshell_sdk wheel for wrapped worker installation
-├── nodes/               # 20 built-in core nodes (+ 3 deterministic CI stub nodes)
-├── sdk-python/          # Standalone zero-dependency ragshell-sdk (>=3.9)
-├── schemas/             # Exported JSON Schemas for graph definitions and node configs
-├── scripts/             # Evaluation and utility scripts
-├── tests/               # Python pytest + hypothesis test suite
-├── docs/                # Release & packaging guide
-├── SECURITY.md          # Vulnerability reporting and trust boundaries
-├── PRIVACY.md           # Local storage paths, retention controls, and egress rules
-└── CHANGELOG.md         # Release history
-```
-
----
-
-## Development & Testing
-
-### Python Backend
+## Development
 
 ```bash
-uv sync --all-groups
+# Python checks (engine, nodes, SDK, tests)
 uv run ruff check
 uv run ruff format --check
-uv run pytest --cov=engine --cov=nodes --cov-report=term-missing
-```
+uv run pytest
 
-### Desktop App (Electron + React Flow)
-
-```bash
+# Desktop checks (renderer + Electron main)
 cd apps/desktop
-npm ci
 npm test
 npm run build
 npm run build:electron
 ```
 
-CI (`.github/workflows/ci.yml`) runs these exact checks on `ubuntu-latest` and `windows-latest`, along with `pip-audit` and `npm audit --audit-level=high`.
-
----
+CI runs on both `ubuntu-latest` and `windows-latest` with `pip-audit` and `npm audit`.
 
 ## Documentation
 
-- [Security Policy & Trust Boundaries](SECURITY.md)
-- [Privacy & Local Data Handling](PRIVACY.md)
-- [Release & Packaging Guide](docs/RELEASE.md)
-- [Changelog](CHANGELOG.md)
+- [Security Policy](SECURITY.md) — reporting vulnerabilities and trust boundaries
+- [Privacy Policy](PRIVACY.md) — local storage paths and egress rules
+- [Release Guide](docs/RELEASE.md) — packaging and signing roadmap
+- [Changelog](CHANGELOG.md) — release history
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). Copyright 2026 Sachin Rawal.
+Licensed under the [Apache License 2.0](LICENSE). Copyright 2026 Sachin Rawal.
