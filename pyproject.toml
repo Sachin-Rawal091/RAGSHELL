@@ -15,7 +15,7 @@ dependencies = [
     "httpx>=0.28.1",
     "litellm>=1.108.2",
     "lancedb>=0.41.0",
-    "pypdf>=7.0.0",
+    "pypdf>=7.2.0",
     "tiktoken>=0.14.0,<0.15.0",
     "regex>=2024.11.6",
 ]
