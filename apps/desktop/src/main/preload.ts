@@ -28,6 +28,16 @@ export interface RagshellApi {
     filename?: string;
     node_id?: string;
   }) => Promise<{ file_path: string; filename: string; created?: boolean }>;
+  reloadEnv: () => Promise<{ env_file: string | null; profiles: unknown[] }>;
+  importEnvFile: () => Promise<{
+    canceled?: boolean;
+    env_file: string | null;
+    profiles: unknown[];
+  }>;
+  confirmProviderOrigin: (payload: {
+    profileId: string;
+    payload: Record<string, unknown>;
+  }) => Promise<{ approved: boolean; profile?: unknown }>;
   confirmJudgeTransfer: (payload: {
     provider_profile: string;
     model: string;
@@ -57,6 +67,9 @@ const api: RagshellApi = {
   confirmWorkflowTrust: (payload) => ipcRenderer.invoke("confirm-workflow-trust", payload),
   approveWorker: (payload) => ipcRenderer.invoke("approve-worker", payload),
   scaffoldWorker: (payload) => ipcRenderer.invoke("scaffold-worker", payload),
+  reloadEnv: () => ipcRenderer.invoke("reload-env"),
+  importEnvFile: () => ipcRenderer.invoke("import-env-file"),
+  confirmProviderOrigin: (payload) => ipcRenderer.invoke("confirm-provider-origin", payload),
   confirmJudgeTransfer: (payload) => ipcRenderer.invoke("confirm-judge-transfer", payload),
 };
 

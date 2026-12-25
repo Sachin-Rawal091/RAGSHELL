@@ -182,13 +182,16 @@ def _record_cache_timing(
 
 
 def _resolve_async_node_timeout(node_type: str, config: dict[str, Any]) -> float | None:
+    import math
+
     raw = config.get("timeout_seconds")
     if raw is not None:
         try:
             configured = float(raw)
         except (TypeError, ValueError):
             configured = 0.0
-        if configured > 0:
+        if math.isfinite(configured) and configured > 0:
+            configured = min(configured, 600.0)
             # Give self-timed subprocess/HTTP nodes a small outer grace margin so their
             # internal timeout/process-tree cleanup fires cleanly before outer abort.
             return configured + 5.0 if node_type not in _ASYNC_LLM_NODE_TYPES else configured + 1.0
@@ -409,7 +412,12 @@ def make_wrapped_run(
             emit(RunEvent(type=RunEventType.ERROR, node_id=node_id, data=error_msg))
             raise
         except Exception as exc:
-            error_msg = str(exc)
+            from engine.logging_config import scrub_log_text
+
+            secret_vals = (
+                list(ctx.runtime_secrets.values()) if isinstance(ctx.runtime_secrets, dict) else ()
+            )
+            error_msg = scrub_log_text(str(exc), secret_vals)
             emit(RunEvent(type=RunEventType.ERROR, node_id=node_id, data=error_msg))
             raise
         finally:

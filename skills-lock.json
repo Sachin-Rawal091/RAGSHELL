@@ -1,6 +1,18 @@
 {
   "version": 1,
   "skills": {
+    "ai-avatar-video": {
+      "source": "inference-sh/skills",
+      "sourceType": "github",
+      "skillPath": "tools/video/ai-avatar-video/SKILL.md",
+      "computedHash": "ef110bd9269f6519f5b8bd52d068863198df51994d80fe0f10aa8bb26e3ef308"
+    },
+    "ai-video-generation": {
+      "source": "inference-sh/skills",
+      "sourceType": "github",
+      "skillPath": "tools/video/ai-video-generation/SKILL.md",
+      "computedHash": "2c9b64d6803a66f0d14648a72ce48f02516f7f32fc4dbb8d33be00c48916247a"
+    },
     "napkin": {
       "source": "github/awesome-copilot",
       "sourceType": "github",
@@ -36,6 +48,12 @@
       "sourceType": "github",
       "skillPath": "skills/security-audit/SKILL.md",
       "computedHash": "4ec5848818a9c1571164bcfc803ff240352931a762946f57625c909b874305ce"
+    },
+    "storyboard-creation": {
+      "source": "inference-sh/skills",
+      "sourceType": "github",
+      "skillPath": "guides/video/storyboard-creation/SKILL.md",
+      "computedHash": "d04ecd94af3515baa52d1f8935961645df74e7b4d61046096e157240b262117b"
     },
     "systematic-debugging": {
       "source": "obra/superpowers",

@@ -28,6 +28,8 @@ export function upsertChatTurnStart(
   return copy;
 }
 
+export const MAX_STREAM_TEXT_CHARS = 512_000;
+
 /**
  * Append streamed tokens to the matching *runId* turn without mutating prior turns.
  */
@@ -40,10 +42,13 @@ export function appendChatTurnTokens(
   const idx = turns.findIndex((t) => t.runId === runId);
   if (idx === -1) return turns;
   const target = turns[idx];
+  if (target.answer.length >= MAX_STREAM_TEXT_CHARS) return turns;
+  const remaining = MAX_STREAM_TEXT_CHARS - target.answer.length;
+  const nextChunk = tokenChunk.length > remaining ? tokenChunk.slice(0, remaining) : tokenChunk;
   const copy = [...turns];
   copy[idx] = {
     ...target,
-    answer: target.answer + tokenChunk,
+    answer: target.answer + nextChunk,
   };
   return copy;
 }

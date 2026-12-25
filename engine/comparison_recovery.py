@@ -7,6 +7,7 @@ child execution in SQLite first and never auto-replays interrupted side-effectin
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
@@ -164,16 +165,31 @@ class ComparisonRecoveryManager:
                         # Crash recovery: child run completed before trial row updated
                         from engine.comparison_scoring import extract_answer_and_chunks
                         from engine.comparison_telemetry import summarize_run_telemetry
+                        from engine.logging_config import scrub_log_text
                         from engine.workflow_compare import build_bounded_trace_previews
 
+                        env_secrets = {
+                            k: v
+                            for k, v in os.environ.items()
+                            if v
+                            and any(
+                                k.upper().endswith(sfx)
+                                for sfx in ("_API_KEY", "_SECRET", "_TOKEN")
+                            )
+                        }
                         node_runs = self._store.get_node_runs(str(run_id))
                         g_key = "graph_a" if tr.get("side") == "a" else "graph_b"
                         tel = summarize_run_telemetry(node_runs, run_row, cmp_row.get(g_key))
                         ans, _ = extract_answer_and_chunks(node_runs, None)
                         hydrated_traces = build_bounded_trace_previews(
-                            node_runs, runtime_secrets={}
+                            node_runs, runtime_secrets=env_secrets
                         )
-                        hydrated_result = {"answer": ans, "telemetry": tel}
+                        safe_ans = (
+                            scrub_log_text(ans, list(env_secrets.values()))
+                            if isinstance(ans, str)
+                            else ans
+                        )
+                        hydrated_result = {"answer": safe_ans, "telemetry": tel}
                     self._store.update_comparison_trial(
                         tid,
                         status=outcome,

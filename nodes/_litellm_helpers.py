@@ -175,15 +175,16 @@ def _summarize_litellm_exception(exc: BaseException) -> str:
         preferred = candidates[0]
         raw_msg, _ = _extract_clean_error_text(str(preferred))
     raw_msg = re.sub(r"\s+", " ", raw_msg).strip()
-    if len(raw_msg) > 320:
-        raw_msg = raw_msg[:317] + "..."
     prefix_parts: list[str] = []
     if status is not None:
         prefix_parts.append(f"HTTP {status}")
     prefix_parts.append(type(preferred).__name__)
     header = " ".join(prefix_parts)
     combined = f"{header}: {raw_msg}" if raw_msg else header
-    return scrub_log_text(combined)
+    scrubbed = scrub_log_text(combined)
+    if len(scrubbed) > 320:
+        return scrubbed[:317] + "..."
+    return scrubbed
 
 
 def _extract_finish_reasons(obj: Any) -> tuple[list[str], bool]:
@@ -558,6 +559,8 @@ async def execute_litellm_completion(
 
             if streaming:
                 collected: list[str] = []
+                collected_bytes = 0
+                max_stream_bytes = 4 * 1024 * 1024  # 4 MiB hard cap per completion
                 latest_chunk_usage: Any = None
                 finish_reasons: list[str] = []
                 saw_reasoning = False
@@ -596,13 +599,19 @@ async def execute_litellm_completion(
 
                         chunk_reasons, chunk_reasoning = _extract_finish_reasons(chunk)
                         for cr in chunk_reasons:
-                            if cr not in finish_reasons:
+                            if cr not in finish_reasons and len(finish_reasons) < 16:
                                 finish_reasons.append(cr)
                         if chunk_reasoning:
                             saw_reasoning = True
 
                         delta = _extract_chunk_delta(chunk)
                         if delta:
+                            collected_bytes += len(delta.encode("utf-8", errors="ignore"))
+                            if collected_bytes > max_stream_bytes:
+                                raise ValueError(
+                                    f"{node_label} streamed output exceeded "
+                                    f"{max_stream_bytes} bytes limit"
+                                )
                             collected.append(delta)
                             if on_token is not None:
                                 # Delivery is synchronous dispatch to the active run stream;
@@ -696,12 +705,14 @@ async def execute_litellm_completion(
                     err_summary,
                 )
                 if provider == "ollama" and extract_http_status_code(exc) == 404:
+                    import shlex
+
                     short_name = model.removeprefix("ollama/").removeprefix("ollama_chat/")
                     raise RuntimeError(
                         f"Ollama model {model!r} is not installed locally (Ragshell does not "
-                        f"auto-download models). Run `ollama pull {short_name}` or select an "
-                        f"installed model. Details: {exc}"
-                    ) from exc
+                        f"auto-download models). Run `ollama pull {shlex.quote(short_name)}` or "
+                        f"select an installed model. Details: {err_summary}"
+                    ) from None
                 raise
 
             delay = _compute_backoff_delay(attempt, exc)

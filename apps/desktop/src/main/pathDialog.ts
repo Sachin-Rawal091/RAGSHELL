@@ -55,7 +55,7 @@ export function resolveProjectRoot(candidates: string[], fallback?: string): str
       current = parent;
     }
   }
-  const fallbackPath = fallback ? path.resolve(fallback) : process.cwd();
+  const fallbackPath = fallback ? path.resolve(fallback) : os.homedir();
   return isExistingDirectory(fallbackPath) ? fallbackPath : os.homedir();
 }
 

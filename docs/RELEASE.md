@@ -3,11 +3,11 @@
 This document defines the release pipeline skeleton required before shipping public desktop installers (`AUD-02`).
 
 ## Status
-- **License (`AUD-01`):** Pending maintainer selection.
+- **License (`AUD-01`):** Apache License 2.0 ([`LICENSE`](../LICENSE)).
 - **Packaging config:** Skeleton present at [`apps/desktop/electron-builder.yml`](../apps/desktop/electron-builder.yml). No `electron-builder` dependency or signing keys are committed yet.
 
 ## Prerequisites Before First Public Release
-1. **License Selection:** Commit a root `LICENSE` file and add `"license"` to `pyproject.toml` and `apps/desktop/package.json`.
+1. **License Selection:** Done — root [`LICENSE`](../LICENSE) (`Apache-2.0`) committed and declared in `pyproject.toml`, `sdk-python/pyproject.toml`, and `apps/desktop/package.json`.
 2. **Bundled Python Engine Strategy:** Choose one:
    - PyInstaller / Nuitka standalone binary placed under `extraResources/engine`, or
    - Embedded Python distribution with locked wheel cache.
@@ -23,5 +23,5 @@ This document defines the release pipeline skeleton required before shipping pub
 5. **Uninstall Behavior:**
    - NSIS keeps user data (`deleteAppDataOnUninstall: false`) by default so users do not accidentally lose workflows or local LanceDB indices. Document the manual user-data removal paths (`%APPDATA%\Ragshell`, `~/Library/Application Support/Ragshell`, `~/.config/Ragshell`).
 6. **Pre-Release Verification Checklist:**
-   - Live `npm audit --omit=dev --audit-level=high` and `uv run pip-audit` (resolve or document `orjson` advisories).
+   - Live `npm audit --audit-level=high` and `uv run pip-audit` (resolve or document `orjson` advisories).
    - Cold-start + run + cancel + uninstall smoke test on Windows, macOS, and Linux.

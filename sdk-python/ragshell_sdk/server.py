@@ -99,24 +99,35 @@ def _invoke_callable_with_events(
     ctx: NodeContext,
     event_queue: queue.Queue[dict[str, Any]],
     loop_holder: _AsyncLoopThread,
+    *,
+    cleanup_cb: Callable[[], None] | None = None,
+    future_holder: dict[str, Any] | None = None,
 ) -> None:
     fn = spec.fn
     sig = inspect.signature(fn)
     merged_cfg = dict(spec.default_config)
     merged_cfg.update(config or {})
+    declared_inputs = {
+        p["name"]
+        for p in (spec.manifest.get("inputs") or [])
+        if isinstance(p, dict) and p.get("name")
+    }
 
     args: list[Any] = []
     kwargs: dict[str, Any] = {}
 
     if spec.uses_inputs_dict:
-        values_by_name = {"inputs": inputs, "config": merged_cfg, "ctx": ctx}
+        filtered_inputs = {
+            k: v for k, v in (inputs or {}).items() if not declared_inputs or k in declared_inputs
+        }
+        values_by_name = {"inputs": filtered_inputs, "config": merged_cfg, "ctx": ctx}
         for name, param in sig.parameters.items():
             if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                 continue
             if name in values_by_name:
                 val = values_by_name[name]
-            elif name in inputs:
-                val = inputs[name]
+            elif name in filtered_inputs:
+                val = filtered_inputs[name]
             elif name in merged_cfg:
                 val = merged_cfg[name]
             else:
@@ -131,12 +142,12 @@ def _invoke_callable_with_events(
                 continue
             if name == "ctx":
                 val = ctx
-            elif name in inputs:
+            elif name == "config":
+                val = merged_cfg
+            elif name in inputs and (not declared_inputs or name in declared_inputs):
                 val = inputs[name]
             elif name in merged_cfg:
                 val = merged_cfg[name]
-            elif name == "config":
-                val = merged_cfg
             else:
                 continue
             if param.kind == inspect.Parameter.POSITIONAL_ONLY:
@@ -174,10 +185,14 @@ def _invoke_callable_with_events(
                 return {default_out_key: "".join(tokens)}
 
             fut = asyncio.run_coroutine_threadsafe(_drain_async_gen(), loop_holder.ensure_loop())
+            if future_holder is not None:
+                future_holder["future"] = fut
             result = fut.result()
             event_queue.put({"type": "output", "data": result})
         elif inspect.iscoroutinefunction(fn):
             fut = asyncio.run_coroutine_threadsafe(fn(*args, **kwargs), loop_holder.ensure_loop())
+            if future_holder is not None:
+                future_holder["future"] = fut
             result = fut.result()
             event_queue.put({"type": "output", "data": _normalize_output(result)})
         elif inspect.isgeneratorfunction(fn):
@@ -200,7 +215,12 @@ def _invoke_callable_with_events(
     except Exception as exc:
         event_queue.put({"type": "error", "data": str(exc)})
     finally:
-        event_queue.put({"type": "_eof"})
+        if cleanup_cb is not None:
+            cleanup_cb()
+        try:
+            event_queue.put({"type": "_eof"}, timeout=1.0)
+        except queue.Full:
+            pass
 
 
 class _LoopbackThreadingHTTPServer(ThreadingHTTPServer):
@@ -248,8 +268,9 @@ def create_worker_server(
             "(set RAGSHELL_WORKER_TOKEN or pass auth_token=..., "
             "or explicitly set allow_insecure_no_auth=True for isolated local tests)."
         )
-    active_cancels: dict[str, dict[str, threading.Event]] = {}
+    active_cancels: dict[str, dict[str, tuple[threading.Event, dict[str, Any]]]] = {}
     cancel_lock = threading.Lock()
+    run_semaphore = threading.Semaphore(16)
     loop_holder = _AsyncLoopThread()
 
     class _WorkerHandler(BaseHTTPRequestHandler):
@@ -258,9 +279,11 @@ def create_worker_server(
 
         def _send_json(self, code: int, payload: Any) -> None:
             body = json.dumps(payload).encode("utf-8")
+            self.close_connection = True
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
             self.wfile.flush()
@@ -306,6 +329,9 @@ def create_worker_server(
         def do_POST(self) -> None:
             if not self._authorize():
                 return
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json(411, {"detail": "Transfer-Encoding is not supported"})
+                return
 
             raw_len = self.headers.get("Content-Length")
             try:
@@ -324,25 +350,34 @@ def create_worker_server(
             raw_body = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
                 self._send_json(400, {"detail": "Invalid JSON body"})
+                return
+            if not isinstance(body, dict):
+                self._send_json(400, {"detail": "JSON body must be an object"})
                 return
 
             if self.path == "/cancel":
                 run_id = body.get("run_id")
+                cancelled = 0
                 with cancel_lock:
-                    if run_id and run_id in active_cancels:
-                        for ev in active_cancels[run_id].values():
+                    if run_id is not None and str(run_id).strip():
+                        target_map = active_cancels.get(str(run_id).strip()) or {}
+                        for ev, _fholder in target_map.values():
                             ev.set()
+                            cancelled += 1
                     else:
-                        for per_run in active_cancels.values():
-                            for ev in per_run.values():
-                                ev.set()
-                self._send_json(200, {"status": "cancelled"})
+                        self._send_json(400, {"detail": "run_id is required"})
+                        return
+                self._send_json(200, {"status": "cancelled", "count": cancelled})
                 return
 
             if self.path != "/run":
                 self._send_json(404, {"detail": "Not found"})
+                return
+
+            if not run_semaphore.acquire(blocking=False):
+                self._send_json(429, {"detail": "Worker concurrency limit reached"})
                 return
 
             run_id = str(body.get("run_id") or uuid.uuid4().hex)
@@ -354,10 +389,19 @@ def create_worker_server(
             wants_stream = "application/x-ndjson" in accept or bool(body.get("stream", False))
 
             cancel_ev = threading.Event()
+            future_holder: dict[str, Any] = {}
             with cancel_lock:
-                active_cancels.setdefault(run_id, {})[req_token] = cancel_ev
+                active_cancels.setdefault(run_id, {})[req_token] = (cancel_ev, future_holder)
 
-            ev_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+            def _cleanup_entry() -> None:
+                with cancel_lock:
+                    per_run = active_cancels.get(run_id)
+                    if per_run is not None:
+                        per_run.pop(req_token, None)
+                        if not per_run:
+                            active_cancels.pop(run_id, None)
+
+            ev_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1024)
             ctx = NodeContext(
                 run_id=run_id,
                 node_id=node_id,
@@ -368,16 +412,19 @@ def create_worker_server(
             worker_thread = threading.Thread(
                 target=_invoke_callable_with_events,
                 args=(spec, inputs, config, ctx, ev_queue, loop_holder),
+                kwargs={"cleanup_cb": _cleanup_entry, "future_holder": future_holder},
                 daemon=True,
             )
             worker_thread.start()
 
             try:
                 if wants_stream:
+                    self.close_connection = True
                     self.send_response(200)
                     self.send_header("Content-Type", "application/x-ndjson")
                     self.send_header("Transfer-Encoding", "chunked")
                     self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
                     self.end_headers()
 
                     while True:
@@ -409,13 +456,11 @@ def create_worker_server(
                         self._send_json(200, final_output)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 cancel_ev.set()
+                fut = future_holder.get("future")
+                if fut is not None and hasattr(fut, "cancel"):
+                    fut.cancel()
             finally:
-                with cancel_lock:
-                    per_run = active_cancels.get(run_id)
-                    if per_run is not None:
-                        per_run.pop(req_token, None)
-                        if not per_run:
-                            active_cancels.pop(run_id, None)
+                run_semaphore.release()
 
         def log_message(self, format: str, *args: Any) -> None:
             # Never pollute stdout with HTTP access logs; keep stderr minimal.

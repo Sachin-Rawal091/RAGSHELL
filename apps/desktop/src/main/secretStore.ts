@@ -78,6 +78,10 @@ export function validateSecretRef(secretRef: unknown): string {
   return trimmed;
 }
 
+export interface SetSecretOptions {
+  allowWeakFallback?: boolean;
+}
+
 export class EncryptedSecretStore {
   private readonly filePath: string;
   private readonly cipher: SecretCipher;
@@ -262,7 +266,35 @@ export class EncryptedSecretStore {
     }
   }
 
-  setSecret(secretRef: string, plainText: string): void {
+  private assertSafeBackendForWrite(options?: SetSecretOptions): void {
+    const status = this.getStorageBackendStatus();
+    if (status.isWeakFallback && !options?.allowWeakFallback) {
+      throw new Error(
+        `OS keychain backend '${status.backend}' provides weak plaintext-equivalent storage on Linux. Explicit user consent is required.`
+      );
+    }
+  }
+
+  private removeOrRefreshBackupAfterDelete(map: Record<string, string>): void {
+    const bakPath = `${this.filePath}.bak`;
+    if (!this.fsOps.existsSync(bakPath)) {
+      return;
+    }
+    try {
+      if (Object.keys(map).length === 0) {
+        this.fsOps.unlinkSync(bakPath);
+      } else {
+        this.fsOps.copyFileSync(this.filePath, bakPath);
+        if (this.platform !== "win32" && typeof this.fsOps.chmodSync === "function") {
+          this.fsOps.chmodSync(bakPath, 0o600);
+        }
+      }
+    } catch {
+      // best-effort backup scrubbing; primary store already updated atomically
+    }
+  }
+
+  setSecret(secretRef: string, plainText: string, options?: SetSecretOptions): void {
     const validRef = validateSecretRef(secretRef);
     if (typeof plainText !== "string" || plainText.trim().length === 0) {
       throw new Error("API key cannot be empty.");
@@ -272,6 +304,7 @@ export class EncryptedSecretStore {
         "OS secure keychain encryption (Electron safeStorage) is unavailable on this machine. Use .env or shell environment variables instead."
       );
     }
+    this.assertSafeBackendForWrite(options);
 
     const encrypted = this.cipher.encryptString(plainText.trim());
     const map = this.readRawMap();
@@ -279,7 +312,11 @@ export class EncryptedSecretStore {
     this.writeRawMap(map);
   }
 
-  async setSecretAsync(secretRef: string, plainText: string): Promise<void> {
+  async setSecretAsync(
+    secretRef: string,
+    plainText: string,
+    options?: SetSecretOptions
+  ): Promise<void> {
     const validRef = validateSecretRef(secretRef);
     if (typeof plainText !== "string" || plainText.trim().length === 0) {
       throw new Error("API key cannot be empty.");
@@ -287,6 +324,12 @@ export class EncryptedSecretStore {
     if (!(await this.isEncryptionAvailableAsync())) {
       throw new Error(
         "OS secure keychain encryption (Electron safeStorage) is unavailable on this machine. Use .env or shell environment variables instead."
+      );
+    }
+    const status = await this.getStorageBackendStatusAsync();
+    if (status.isWeakFallback && !options?.allowWeakFallback) {
+      throw new Error(
+        `OS keychain backend '${status.backend}' provides weak plaintext-equivalent storage on Linux. Explicit user consent is required.`
       );
     }
     let encrypted: Buffer;
@@ -310,6 +353,7 @@ export class EncryptedSecretStore {
     }
     delete map[validRef];
     this.writeRawMap(map);
+    this.removeOrRefreshBackupAfterDelete(map);
     return true;
   }
 

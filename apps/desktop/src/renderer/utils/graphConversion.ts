@@ -7,7 +7,7 @@ import type {
   RunEvent,
   RunFlowSnapshotNode,
 } from "../types";
-import { decorateEdgesWithPortColors } from "./edgeUtils";
+import { decorateEdgesWithPortColors, lookupManifest } from "./edgeUtils";
 
 export interface ConvertedFlowGraph {
   nodes: Node[];
@@ -27,7 +27,7 @@ export function convertGraphDefinitionToFlow(
   const validNodeIds = new Set<string>();
 
   graph.nodes.forEach((gnode, index) => {
-    const manifest = manifests[gnode.type];
+    const manifest = lookupManifest(manifests, gnode.type);
     if (!manifest) {
       if (!missingNodeTypes.includes(gnode.type)) {
         missingNodeTypes.push(gnode.type);
@@ -73,16 +73,32 @@ export function convertGraphDefinitionToFlow(
   return { nodes, edges, missingNodeTypes };
 }
 
-export function stableStringify(value: unknown): string {
+export function stableStringify(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet(),
+  depth = 0,
+  maxDepth = 32
+): string {
+  if (depth >= maxDepth) {
+    return '"[max_depth]"';
+  }
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
   }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+  if (seen.has(value)) {
+    return '"[circular]"';
   }
-  const record = value as Record<string, unknown>;
-  const keys = Object.keys(record).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(record[k])}`).join(",")}}`;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => stableStringify(item, seen, depth + 1, maxDepth)).join(",")}]`;
+    }
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(record[k], seen, depth + 1, maxDepth)}`).join(",")}}`;
+  } finally {
+    seen.delete(value);
+  }
 }
 
 /**

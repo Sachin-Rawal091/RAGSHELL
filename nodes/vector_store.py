@@ -111,9 +111,11 @@ class LanceDBStore(VectorStoreInterface):
     """In-process LanceDB vector storage implementing VectorStoreInterface."""
 
     def __init__(self, uri: str = ".ragshell/lancedb", table_name: str = "default_table") -> None:
+        from engine.security import validate_resource_id
+
         self.uri = uri
         self._norm_uri = os.path.abspath(uri)
-        self.table_name = table_name
+        self.table_name = validate_resource_id(table_name, label="table_name")
         self._db = _get_lancedb_connection(uri)
 
     def _table_exists(self) -> bool:
@@ -269,7 +271,19 @@ class LanceDBStore(VectorStoreInterface):
 
         try:
             rows = _exec(tbl)
-        except Exception:
+        except Exception as exc:
+            msg = str(exc).lower()
+            is_missing_fts = any(
+                tok in msg
+                for tok in (
+                    "inverted index",
+                    "fts index",
+                    "no index",
+                    "cannot perform full text",
+                )
+            )
+            if not is_missing_fts:
+                raise
             _invalidate_table_handle(self._norm_uri, self.table_name)
             tbl = self._open_existing_table_sync(use_cache=False)
             if tbl is None:
@@ -334,12 +348,17 @@ class LanceDBStore(VectorStoreInterface):
             return {"items": [], "total": 0, "truncated": False}
 
         total_rows = int(tbl.count_rows())
-        scan_cap = max(1, min(int(max_scan), max(total_rows, 1)))
+        scan_cap = max(1, min(int(max_scan), 10_000, max(total_rows, 1)))
         raw_rows = tbl.search().select(cols).limit(scan_cap).to_list()
         needle = (query or "").strip().lower()
+        safe_offset = max(0, int(offset))
+        safe_limit = max(1, min(100, int(limit)))
+        need_matches = safe_offset + safe_limit
 
         matched: list[dict[str, Any]] = []
+        scanned = 0
         for row in raw_rows:
+            scanned += 1
             meta_raw = row.get("metadata")
             if isinstance(meta_raw, dict):
                 meta = meta_raw
@@ -347,7 +366,7 @@ class LanceDBStore(VectorStoreInterface):
                 try:
                     parsed = json.loads(meta_raw)
                     meta = parsed if isinstance(parsed, dict) else {}
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, RecursionError):
                     meta = {}
             else:
                 meta = {}
@@ -385,13 +404,13 @@ class LanceDBStore(VectorStoreInterface):
                     "text_preview": snippet,
                 }
             )
+            if not needle and len(matched) >= need_matches:
+                break
 
-        safe_offset = max(0, int(offset))
-        safe_limit = max(1, min(100, int(limit)))
         return {
             "items": matched[safe_offset : safe_offset + safe_limit],
-            "total": len(matched),
-            "truncated": total_rows > scan_cap,
+            "total": total_rows if not needle else len(matched),
+            "truncated": (total_rows > scan_cap) or (bool(needle) and total_rows > scanned),
         }
 
 
@@ -572,12 +591,23 @@ async def lancedb_store_run(
         table_exists = await asyncio.to_thread(store._table_exists)
         existing_record = ctx.store.get_index_record(cfg.table_name) if ctx.store else None
         if table_exists:
-            effective_record = existing_record or {
-                "embedder_model": "",
-                "dimension": 0,
-                "chunker_hash": "",
-                "prefix_scheme": "",
-            }
+            if existing_record is not None:
+                effective_record = existing_record
+            else:
+                orphan_tbl = await asyncio.to_thread(
+                    store._open_existing_table_sync, use_cache=False
+                )
+                orphan_dim = (
+                    await asyncio.to_thread(store._table_dimension_sync, orphan_tbl)
+                    if orphan_tbl is not None
+                    else 0
+                )
+                effective_record = {
+                    "embedder_model": "",
+                    "dimension": orphan_dim,
+                    "chunker_hash": "",
+                    "prefix_scheme": "",
+                }
             validate_index_fingerprint(
                 cfg.table_name,
                 effective_record,

@@ -171,7 +171,7 @@ def test_legacy_data_migration_preserves_originals_and_verifies_integrity(tmp_pa
     dst_store = RunStore(target_db)
     wf = dst_store.get_workflow("wf-old")
     assert wf is not None
-    assert wf["trust_level"] == "trusted"
+    assert wf["trust_level"] == "untrusted"
     assert wf["trust_hash"] == compute_workflow_trust_hash(wf["graph"])
     dst_store.close()
 

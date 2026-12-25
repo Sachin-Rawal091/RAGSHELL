@@ -75,22 +75,22 @@ def find_bundled_sdk_source() -> Path:
         if wheels:
             return wheels[0]
 
-    # Packaged Electron resource fallback (next to bundled resources/app)
-    for base in (Path(sys.executable).resolve().parent, Path.cwd()):
-        for candidate in (
-            base / "resources" / "assets",
-            base / "resources" / "sdk-python",
-            base.parent / "sdk-python",
-        ):
-            if candidate.is_dir():
-                direct = sorted(candidate.glob("ragshell_sdk-*.whl"), reverse=True)
-                if direct:
-                    return direct[0]
-                c_dist = candidate / "dist"
-                if c_dist.is_dir():
-                    wheels = sorted(c_dist.glob("ragshell_sdk-*.whl"), reverse=True)
-                    if wheels:
-                        return wheels[0]
+    # Packaged Electron resource fallback (next to sys.executable only; never untrusted CWD)
+    base = Path(sys.executable).resolve().parent
+    for candidate in (
+        base / "resources" / "assets",
+        base / "resources" / "sdk-python",
+        base.parent / "sdk-python",
+    ):
+        if candidate.is_dir():
+            direct = sorted(candidate.glob("ragshell_sdk-*.whl"), reverse=True)
+            if direct:
+                return direct[0]
+            c_dist = candidate / "dist"
+            if c_dist.is_dir():
+                wheels = sorted(c_dist.glob("ragshell_sdk-*.whl"), reverse=True)
+                if wheels:
+                    return wheels[0]
 
     if repo_sdk.is_dir() and os.environ.get("RAGSHELL_SDK_ALLOW_SOURCE") == "1":
         return repo_sdk
@@ -167,13 +167,31 @@ def probe_sdk_on_disk(python_exe: Path) -> bool:
     return False
 
 
-def format_sdk_install_command(python_exe: Path) -> list[str]:
+def resolve_uv_binary() -> str | None:
+    """Resolve ``uv`` from PATH entries excluding CWD / relative entries."""
+    cwd_norm = os.path.normcase(os.path.abspath(os.getcwd()))
+    raw_path = os.environ.get("PATH", "")
+    safe_dirs: list[str] = []
+    for entry in raw_path.split(os.pathsep):
+        clean = entry.strip()
+        if not clean or clean == "." or not os.path.isabs(clean):
+            continue
+        if os.path.normcase(os.path.abspath(clean)) == cwd_norm:
+            continue
+        safe_dirs.append(clean)
+    if not safe_dirs:
+        return None
+    found = shutil.which("uv", path=os.pathsep.join(safe_dirs))
+    return str(Path(found).resolve()) if found else None
+
+
+def format_sdk_install_command(python_exe: Path, *, uv_bin: str | None = None) -> list[str]:
     """Return the exact CLI command used to install Ragshell's prebuilt SDK wheel."""
     sdk_source = find_bundled_sdk_source()
-    uv_bin = shutil.which("uv")
-    if uv_bin:
+    resolved_uv = uv_bin if uv_bin is not None else resolve_uv_binary()
+    if resolved_uv:
         return [
-            uv_bin,
+            resolved_uv,
             "pip",
             "install",
             "--python",
@@ -192,12 +210,25 @@ def format_sdk_install_command(python_exe: Path) -> list[str]:
     ]
 
 
-def install_bundled_sdk(python_exe: Path) -> tuple[bool, str]:
-    """Install Ragshell's zero-dependency SDK into *python_exe*'s environment."""
+def install_bundled_sdk(
+    python_exe: Path,
+    *,
+    expected_command: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Install Ragshell's zero-dependency SDK into *python_exe*'s environment cleanly."""
+    from engine.security import build_sandboxed_child_env
+
     cmd = format_sdk_install_command(python_exe)
+    if expected_command is not None and list(expected_command) != list(cmd):
+        return (
+            False,
+            "SDK install command changed after consent preview; aborting installation.",
+        )
+    safe_env = build_sandboxed_child_env(allow_proxy_env=False)
     try:
         proc = subprocess.run(
             cmd,
+            env=safe_env,
             capture_output=True,
             text=True,
             timeout=120,

@@ -1,15 +1,25 @@
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 
-export const LONG_RUNNING_PREFIXES = [
-  "/runs",
-  "/comparisons",
-  "/providers/test",
-  "/workers/register",
+export const LONG_RUNNING_ROUTES: Array<{ method: string; path: string }> = [
+  { method: "POST", path: "/runs" },
+  { method: "POST", path: "/comparisons" },
+  { method: "POST", path: "/providers/test" },
+  { method: "POST", path: "/workers/register" },
 ];
 
-export function resolveRequestTimeoutMs(endpoint: string, override?: number): number {
+export function resolveRequestTimeoutMs(
+  endpoint: string,
+  override?: number,
+  method = "GET"
+): number {
   if (typeof override === "number") return override;
-  if (LONG_RUNNING_PREFIXES.some((prefix) => endpoint.startsWith(prefix))) {
+  const upperMethod = method.toUpperCase();
+  const cleanPath = endpoint.split("?", 1)[0];
+  if (
+    LONG_RUNNING_ROUTES.some(
+      (route) => route.method === upperMethod && cleanPath === route.path
+    )
+  ) {
     return 0;
   }
   return DEFAULT_REQUEST_TIMEOUT_MS;
@@ -22,7 +32,8 @@ export async function fetchWithTimeout(
   fetchImpl: typeof fetch = fetch
 ): Promise<Response> {
   const { timeoutMs: timeoutOverride, signal: callerSignal, ...fetchOptions } = options;
-  const timeoutMs = resolveRequestTimeoutMs(endpoint, timeoutOverride);
+  const method = (fetchOptions.method || "GET").toUpperCase();
+  const timeoutMs = resolveRequestTimeoutMs(endpoint, timeoutOverride, method);
   let controller: AbortController | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onCallerAbort: (() => void) | undefined;

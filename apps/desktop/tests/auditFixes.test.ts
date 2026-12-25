@@ -15,11 +15,13 @@ describe("httpUtils request timeout guard (AUD-17)", () => {
   it("applies default timeout to metadata routes and disables timeout on long-running routes", () => {
     assert.equal(resolveRequestTimeoutMs("/workflows"), DEFAULT_REQUEST_TIMEOUT_MS);
     assert.equal(resolveRequestTimeoutMs("/providers/catalog"), DEFAULT_REQUEST_TIMEOUT_MS);
-    assert.equal(resolveRequestTimeoutMs("/runs"), 0);
-    assert.equal(resolveRequestTimeoutMs("/comparisons/cmp_1"), 0);
-    assert.equal(resolveRequestTimeoutMs("/providers/test"), 0);
-    assert.equal(resolveRequestTimeoutMs("/workers/register"), 0);
-    assert.equal(resolveRequestTimeoutMs("/runs", 500), 500);
+    assert.equal(resolveRequestTimeoutMs("/runs", undefined, "GET"), DEFAULT_REQUEST_TIMEOUT_MS);
+    assert.equal(resolveRequestTimeoutMs("/comparisons/cmp_1", undefined, "GET"), DEFAULT_REQUEST_TIMEOUT_MS);
+    assert.equal(resolveRequestTimeoutMs("/runs", undefined, "POST"), 0);
+    assert.equal(resolveRequestTimeoutMs("/comparisons", undefined, "POST"), 0);
+    assert.equal(resolveRequestTimeoutMs("/providers/test", undefined, "POST"), 0);
+    assert.equal(resolveRequestTimeoutMs("/workers/register", undefined, "POST"), 0);
+    assert.equal(resolveRequestTimeoutMs("/runs", 500, "POST"), 500);
   });
 
   it("aborts stalled metadata requests when timeoutMs elapses", async () => {

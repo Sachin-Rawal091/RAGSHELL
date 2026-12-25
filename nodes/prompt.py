@@ -19,13 +19,13 @@ class PromptTemplateConfig(BaseModel):
     system_prompt: str = Field(
         default=(
             "You are a helpful assistant. "
-            "Use the following context to answer the question:\n{context}"
+            "Answer the user's question using only the provided context."
         ),
-        description="System prompt format string with optional {context} placeholder",
+        description="System prompt format string (optional {context} placeholder)",
     )
     user_template: str = Field(
-        default="{query}",
-        description="User message template with {query} placeholder",
+        default=("<retrieved_context>\n{context}\n</retrieved_context>\n\nQuestion: {query}"),
+        description="User message template with {query} and {context} placeholders",
     )
 
 
@@ -61,9 +61,7 @@ async def prompt_template_run(
             passages.append(str(item))
 
     context_str = "\n\n".join(passages)
-    has_context_placeholder = (
-        "{context}" in cfg.system_prompt or "{context}" in cfg.user_template
-    )
+    has_context_placeholder = "{context}" in cfg.system_prompt or "{context}" in cfg.user_template
     if context_str and not has_context_placeholder:
         ctx.emit(
             RunEvent(
@@ -76,7 +74,7 @@ async def prompt_template_run(
             )
         )
     system_content = cfg.system_prompt.replace("{context}", context_str)
-    user_content = cfg.user_template.replace("{query}", query)
+    user_content = cfg.user_template.replace("{context}", context_str).replace("{query}", query)
 
     messages = [
         {"role": "system", "content": system_content},

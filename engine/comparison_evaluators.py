@@ -75,7 +75,7 @@ class RelevanceJudgment(BaseModel):
 
     asset_id: str | None = None
     chunk_id: str | None = None
-    source_spans: list[list[int]] | None = None
+    source_spans: list[list[int]] | None = Field(default=None, max_length=128)
     page: int | None = Field(default=None, ge=1)
     start_ms: int | None = Field(default=None, ge=0)
     end_ms: int | None = Field(default=None, ge=1)
@@ -130,7 +130,7 @@ def parse_safe_chunk_metadata(raw_chunk: dict[str, Any]) -> dict[str, Any]:
             parsed = json.loads(meta)
             if isinstance(parsed, dict):
                 return parsed
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             return {}
     return {}
 
@@ -331,7 +331,7 @@ def _decode_trace_outputs(node_trace: dict[str, Any]) -> dict[str, Any] | None:
         try:
             parsed = json.loads(outs)
             return parsed if isinstance(parsed, dict) else None
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             return None
     return None
 

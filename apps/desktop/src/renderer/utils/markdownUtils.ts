@@ -26,11 +26,36 @@ export function isSafeMarkdownHref(href: string): boolean {
   return SAFE_URL_RE.test(trimmed);
 }
 
+const MAX_MD_DEPTH = 16;
+
+function parseHeadingLine(trimmed: string): { level: 1 | 2 | 3 | 4; text: string } | null {
+  let hashes = 0;
+  while (hashes < trimmed.length && hashes < 4 && trimmed[hashes] === "#") {
+    hashes += 1;
+  }
+  if (hashes === 0 || hashes >= trimmed.length || (trimmed[hashes] !== " " && trimmed[hashes] !== "\t")) {
+    return null;
+  }
+  let text = trimmed.slice(hashes).trim();
+  let end = text.length;
+  while (end > 0 && text[end - 1] === "#") {
+    end -= 1;
+  }
+  if (end < text.length && (end === 0 || text[end - 1] === " " || text[end - 1] === "\t")) {
+    text = text.slice(0, end).trim();
+  }
+  if (!text) return null;
+  return { level: hashes as 1 | 2 | 3 | 4, text };
+}
+
 /**
  * Parse inline markdown (`code`, **bold**, *italic*, [label](safe-url))
  * into pure AST tokens with zero HTML interpolation.
  */
-export function parseInlineMarkdown(input: string): InlineToken[] {
+export function parseInlineMarkdown(input: string, depth = 0): InlineToken[] {
+  if (depth >= MAX_MD_DEPTH) {
+    return input ? [{ type: "text", value: input }] : [];
+  }
   const tokens: InlineToken[] = [];
   let i = 0;
 
@@ -85,7 +110,7 @@ export function parseInlineMarkdown(input: string): InlineToken[] {
       if (end > i + 2) {
         tokens.push({
           type: "strong",
-          children: parseInlineMarkdown(input.slice(i + 2, end)),
+          children: parseInlineMarkdown(input.slice(i + 2, end), depth + 1),
         });
         i = end + 2;
         continue;
@@ -114,7 +139,7 @@ export function parseInlineMarkdown(input: string): InlineToken[] {
         if (end > i + 1 && input[end - 1] !== " ") {
           tokens.push({
             type: "em",
-            children: parseInlineMarkdown(input.slice(i + 1, end)),
+            children: parseInlineMarkdown(input.slice(i + 1, end), depth + 1),
           });
           i = end + 1;
           continue;
@@ -129,7 +154,6 @@ export function parseInlineMarkdown(input: string): InlineToken[] {
   return tokens;
 }
 
-const HEADING_RE = /^(#{1,4})\s+(.+?)\s*#*$/;
 const FENCE_RE = /^```([\w+-]*)\s*$/;
 const HR_RE = /^(?:-{3,}|\*{3,}|_{3,})\s*$/;
 const UL_RE = /^(\s*)([*\-•])\s+(.*)$/;
@@ -139,7 +163,8 @@ const QUOTE_RE = /^>\s?(.*)$/;
 function parseListBlock(
   lines: string[],
   startIndex: number,
-  kind: "ul" | "ol"
+  kind: "ul" | "ol",
+  depth = 0
 ): { block: MarkdownBlock; nextIndex: number } {
   const re = kind === "ul" ? UL_RE : OL_RE;
   const baseMatch = lines[startIndex].match(re)!;
@@ -171,9 +196,9 @@ function parseListBlock(
     const nestedUl = line.match(UL_RE);
     const nestedOl = line.match(OL_RE);
     const nested = nestedUl ?? nestedOl;
-    if (nested && nested[1].length > baseIndent && items.length > 0) {
+    if (nested && nested[1].length > baseIndent && items.length > 0 && depth < MAX_MD_DEPTH) {
       const childKind: "ul" | "ol" = nestedUl ? "ul" : "ol";
-      const parsedChild = parseListBlock(lines, i, childKind);
+      const parsedChild = parseListBlock(lines, i, childKind, depth + 1);
       const last = items[items.length - 1];
       last.children = [...(last.children ?? []), parsedChild.block];
       i = parsedChild.nextIndex;
@@ -190,8 +215,13 @@ function parseListBlock(
  * Parse a markdown string into safe structured block & inline AST nodes.
  * Zero HTML strings or dangerouslySetInnerHTML used.
  */
-export function parseMarkdown(source: string): MarkdownBlock[] {
+export function parseMarkdown(source: string, depth = 0): MarkdownBlock[] {
   const normalized = (source || "").replace(/\r\n?/g, "\n");
+  if (depth >= MAX_MD_DEPTH) {
+    return normalized.trim()
+      ? [{ type: "paragraph", lines: [[{ type: "text", value: normalized }]] }]
+      : [];
+  }
   const lines = normalized.split("\n");
   const blocks: MarkdownBlock[] = [];
   let i = 0;
@@ -228,12 +258,12 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
     }
 
     // Heading
-    const heading = trimmed.match(HEADING_RE);
+    const heading = parseHeadingLine(trimmed);
     if (heading) {
       blocks.push({
         type: "heading",
-        level: heading[1].length as 1 | 2 | 3 | 4,
-        tokens: parseInlineMarkdown(heading[2]),
+        level: heading.level,
+        tokens: parseInlineMarkdown(heading.text),
       });
       i += 1;
       continue;
@@ -248,13 +278,13 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
         qLines.push(m[1]);
         i += 1;
       }
-      blocks.push({ type: "blockquote", blocks: parseMarkdown(qLines.join("\n")) });
+      blocks.push({ type: "blockquote", blocks: parseMarkdown(qLines.join("\n"), depth + 1) });
       continue;
     }
 
     // Unordered list
     if (UL_RE.test(line)) {
-      const parsed = parseListBlock(lines, i, "ul");
+      const parsed = parseListBlock(lines, i, "ul", depth + 1);
       blocks.push(parsed.block);
       i = parsed.nextIndex;
       continue;
@@ -262,7 +292,7 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
 
     // Ordered list
     if (OL_RE.test(line)) {
-      const parsed = parseListBlock(lines, i, "ol");
+      const parsed = parseListBlock(lines, i, "ol", depth + 1);
       blocks.push(parsed.block);
       i = parsed.nextIndex;
       continue;
@@ -277,7 +307,7 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
         !curTrim ||
         FENCE_RE.test(curTrim) ||
         HR_RE.test(curTrim) ||
-        HEADING_RE.test(curTrim) ||
+        parseHeadingLine(curTrim) ||
         QUOTE_RE.test(curTrim) ||
         UL_RE.test(cur) ||
         OL_RE.test(cur)

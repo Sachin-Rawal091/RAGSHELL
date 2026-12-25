@@ -56,6 +56,16 @@ declare global {
         filename?: string;
         node_id?: string;
       }) => Promise<{ file_path: string; filename: string; created?: boolean }>;
+      reloadEnv?: () => Promise<{ env_file: string | null; profiles: unknown[] }>;
+      importEnvFile?: () => Promise<{
+        canceled?: boolean;
+        env_file: string | null;
+        profiles: unknown[];
+      }>;
+      confirmProviderOrigin?: (payload: {
+        profileId: string;
+        payload: Record<string, unknown>;
+      }) => Promise<{ approved: boolean; profile?: unknown }>;
       confirmJudgeTransfer?: (payload: {
         provider_profile: string;
         model: string;
@@ -302,10 +312,25 @@ export async function saveProviderProfile(
   profileId: string,
   payload: { provider: string; base_url?: string | null; secret_ref?: string | null }
 ): Promise<{ status: string; id: string }> {
-  return request(`/providers/${encodeURIComponent(profileId)}`, {
-    method: "PUT",
-    body: JSON.stringify(payload),
-  });
+  try {
+    return await request(`/providers/${encodeURIComponent(profileId)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    const status = (err as { status?: number } | null)?.status;
+    const msg = err instanceof Error ? err.message : String(err);
+    const bridge =
+      typeof window !== "undefined" ? window.ragshellApi?.confirmProviderOrigin : undefined;
+    if (status === 403 && msg.includes("Electron Main consent") && bridge) {
+      const res = await bridge({ profileId, payload });
+      if (!res.approved) {
+        throw new Error("Provider endpoint change canceled.");
+      }
+      return (res.profile as { status: string; id: string }) ?? { status: "saved", id: profileId };
+    }
+    throw err;
+  }
 }
 
 export async function deleteProviderProfile(
@@ -338,9 +363,32 @@ export async function reloadEnvFile(): Promise<{
   env_file: string | null;
   profiles: ProviderProfileRecord[];
 }> {
+  if (typeof window !== "undefined" && window.ragshellApi?.reloadEnv) {
+    return (await window.ragshellApi.reloadEnv()) as {
+      env_file: string | null;
+      profiles: ProviderProfileRecord[];
+    };
+  }
   return request("/providers/reload-env", {
     method: "POST",
   });
+}
+
+export async function importEnvFile(): Promise<{
+  canceled?: boolean;
+  env_file: string | null;
+  profiles: ProviderProfileRecord[];
+}> {
+  if (typeof window === "undefined" || !window.ragshellApi?.importEnvFile) {
+    throw new Error(
+      "Restart Ragshell desktop ('npm start') to load .env import IPC handlers."
+    );
+  }
+  return (await window.ragshellApi.importEnvFile()) as {
+    canceled?: boolean;
+    env_file: string | null;
+    profiles: ProviderProfileRecord[];
+  };
 }
 
 function rethrowSecretIpcError(err: unknown): never {

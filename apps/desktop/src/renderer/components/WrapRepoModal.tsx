@@ -88,6 +88,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
       void loadWorkersList();
     } else {
       setPendingConsent(null);
+      setInstallSdkConsent(false);
       setErrorMessage(null);
       setStatusMessage(null);
     }
@@ -219,7 +220,7 @@ export const WrapRepoModal: React.FC<WrapRepoModalProps> = ({
 
   const handleApprove = async (workerId: string) => {
     try {
-      const approved = await approveWorker(workerId, installSdkConsent);
+      const approved = await approveWorker(workerId, false);
       await loadWorkersList();
       onWorkersChanged();
       setStatusMessage(

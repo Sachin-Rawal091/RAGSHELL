@@ -125,7 +125,8 @@ def is_verified_local_endpoint(
             norm_prov in _LOCAL_ZERO_COST_PROVIDERS or norm_prov == _OPENAI_COMP_PROVIDER
         )
 
-    return norm_prov in _LOCAL_ZERO_COST_PROVIDERS
+    # Fail closed when neither resolved_origin nor a parseable loopback host is verified.
+    return False
 
 
 def lookup_model_pricing(model: str | None) -> tuple[float | None, float | None]:

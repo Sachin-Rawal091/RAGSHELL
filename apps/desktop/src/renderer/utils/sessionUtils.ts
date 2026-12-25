@@ -7,7 +7,7 @@ import type {
   NodeManifest,
   RunFlowSnapshot,
 } from "../types";
-import { decorateEdgesWithPortColors } from "./edgeUtils";
+import { decorateEdgesWithPortColors, lookupManifest } from "./edgeUtils";
 import { createEmptyModeRunState, type ModeRunState, type ModeRunStates } from "./modeRunState";
 
 export const UI_SESSION_STORAGE_KEY = "ragshell.uiSession.v1";
@@ -99,15 +99,37 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+const SENSITIVE_CONFIG_KEY_RE =
+  /(?:api[_-]?key|secret|token|password|credential|authorization|cookie|headers)/i;
+
+function scrubConfigForPersistence(value: unknown, depth = 0): unknown {
+  if (depth >= 12 || value === null || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubConfigForPersistence(item, depth + 1));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_CONFIG_KEY_RE.test(k)) {
+      continue;
+    }
+    out[k] = scrubConfigForPersistence(v, depth + 1);
+  }
+  return out;
+}
+
 /**
- * Strip full manifest schemas, transient run badges, and callback functions
+ * Strip full manifest schemas, transient run badges, secrets, and callback functions
  * before persisting React Flow canvas state.
  */
 export function serializeCanvasGraph(nodes: Node[], edges: Edge[]): SerializedCanvasGraph {
   const cleanNodes: SerializedCanvasNode[] = nodes.map((n) => {
     const rawData = isPlainRecord(n.data) ? n.data : {};
     const manifestId = typeof rawData.manifestId === "string" ? rawData.manifestId : "";
-    const config = isPlainRecord(rawData.config) ? { ...rawData.config } : {};
+    const config = isPlainRecord(rawData.config)
+      ? (scrubConfigForPersistence(rawData.config) as Record<string, unknown>)
+      : {};
     const x =
       n.position && typeof n.position.x === "number" && Number.isFinite(n.position.x)
         ? n.position.x
@@ -160,7 +182,7 @@ export function rehydrateCanvasGraph(
       continue;
     }
     const manifestId = typeof rawNode.data.manifestId === "string" ? rawNode.data.manifestId : "";
-    const manifest = manifests[manifestId];
+    const manifest = lookupManifest(manifests, manifestId);
     if (!manifest) {
       if (manifestId && !missingNodeTypes.includes(manifestId)) {
         missingNodeTypes.push(manifestId);

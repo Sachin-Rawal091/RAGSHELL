@@ -27,7 +27,9 @@ from fastapi import (
     Body,
     Depends,
     FastAPI,
+    Header,
     HTTPException,
+    Query,
     Request,
     Security,
     WebSocket,
@@ -82,6 +84,7 @@ from engine.security import (
     TRUSTED,
     UNTRUSTED,
     assert_directory_confined,
+    assert_lancedb_uri_allowed,
     collect_authorized_roots,
     compute_workflow_trust_hash,
     find_graph_security_risks,
@@ -283,11 +286,14 @@ class BootVerifyPayload(BaseModel):
 
 class JudgeGrantRequest(BaseModel):
     provider_profile: str = "auto"
-    model: str
-    api_base: str | None = None
+    model: str = Field(max_length=256)
+    api_base: str | None = Field(default=None, max_length=2048)
     ttl_seconds: int = Field(default=900, ge=30, le=1800)
     workflow_a_ref: str | None = None
     workflow_b_ref: str | None = None
+    expected_origin: str | None = None
+    expected_provider: str | None = None
+    expected_model: str | None = None
 
 
 class ComparisonPreviewRequest(BaseModel):
@@ -644,8 +650,22 @@ def create_app(
     app.state.worker_manager = WorkerManager()
     app.state.default_lancedb_uri = resolved_lancedb_uri
     app.state.runtime_secrets: dict[str, str] = {}
+
+    def _collect_all_engine_secrets() -> list[str]:
+        vals: list[str] = list(app.state.runtime_secrets.values())
+        for extra in (app.state.token, app.state.main_secret, app.state.boot_nonce):
+            if extra:
+                vals.append(str(extra))
+        vals.extend(list(app.state.ws_tickets.keys()))
+        for env_k, env_v in os.environ.items():
+            if env_v and any(
+                env_k.upper().endswith(sfx) for sfx in ("_API_KEY", "_SECRET", "_TOKEN")
+            ):
+                vals.append(env_v)
+        return vals
+
     app.state.unregister_log_secret_provider = register_runtime_secret_provider(
-        app.state.runtime_secrets.values
+        _collect_all_engine_secrets
     )
     app.state.node_cache: BoundedNodeCache = BoundedNodeCache()
     app.state.node_cache_timings: dict[str, float] = {}
@@ -668,6 +688,8 @@ def create_app(
     app.state.cancelled_comparisons: set[str] = set()
 
     def _resolve_worker_secret_env(secret_refs: list[str]) -> dict[str, str]:
+        from engine.security import _is_reserved_control_env_name, _is_sensitive_env_name
+
         resolved: dict[str, str] = {}
         for ref in secret_refs:
             raw_ref = str(ref).strip()
@@ -682,11 +704,14 @@ def create_app(
                 env_name = raw_ref.split(":")[-1].strip().upper()
                 if raw_ref.isidentifier():
                     env_name = raw_ref
-            val = app.state.runtime_secrets.get(secret_key) or os.environ.get(secret_key)
+            # Never allow injecting control-plane/loader env vars into workers.
+            if not env_name.isidentifier() or _is_reserved_control_env_name(env_name):
+                continue
+            val = app.state.runtime_secrets.get(secret_key)
+            if not val and not _is_sensitive_env_name(secret_key):
+                val = os.environ.get(secret_key)
             if val:
                 resolved[env_name] = val
-                if raw_ref.isidentifier():
-                    resolved[raw_ref] = val
         return resolved
 
     def _make_wrapped_worker_run_fn(target_worker_id: str):
@@ -775,6 +800,15 @@ def create_app(
             continue
         try:
             mf_dict = dict(manifest_raw)
+            claimed_id = str(mf_dict.get("id") or "").strip()
+            if claimed_id and claimed_id in app.state.builtin_node_ids:
+                logger.warning(
+                    "Refusing boot-time wrapped worker %r claiming built-in id %r",
+                    wid,
+                    claimed_id,
+                )
+                continue
+            mf_dict["id"] = wid
             mf_dict["cacheable"] = bool(persisted_worker.get("cacheable", False))
             mf = NodeManifest(**mf_dict)
             app.state.registry.register(mf, _make_wrapped_worker_run_fn(wid), overwrite=True)
@@ -843,13 +877,22 @@ def create_app(
                 hydrated_list.append(hydrated)
                 continue
             if target_uri not in tables_by_uri:
-                if not Path(target_uri).is_dir():
+                try:
+                    assert_lancedb_uri_allowed(
+                        target_uri,
+                        store=app.state.store,
+                        default_lancedb_uri=app.state.default_lancedb_uri,
+                    )
+                except PermissionError:
                     tables_by_uri[target_uri] = None
                 else:
-                    try:
-                        tables_by_uri[target_uri] = list_tables_for_uri(target_uri)
-                    except Exception:
+                    if not Path(target_uri).is_dir():
                         tables_by_uri[target_uri] = None
+                    else:
+                        try:
+                            tables_by_uri[target_uri] = list_tables_for_uri(target_uri)
+                        except Exception:
+                            tables_by_uri[target_uri] = None
             table_names = tables_by_uri[target_uri]
             if table_names is None or str(hydrated["collection_name"]) not in table_names:
                 hydrated["status"] = "missing"
@@ -875,7 +918,7 @@ def create_app(
     @app.get("/indices/{collection_name}/chunks", dependencies=[Depends(verify_token)])
     async def browse_index_chunks(
         collection_name: str,
-        q: str = "",
+        q: str = Query(default="", max_length=512),
         limit: int = 30,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -883,12 +926,24 @@ def create_app(
 
         clean_name = _validate_id_or_400(collection_name, label="collection_name")
         rec = app.state.store.get_index_record(clean_name)
-        target_uri = rec.get("uri") if rec and rec.get("uri") else app.state.default_lancedb_uri
+        target_uri = (rec.get("uri") if rec else None) or app.state.default_lancedb_uri
+        try:
+            assert_lancedb_uri_allowed(
+                target_uri,
+                store=app.state.store,
+                default_lancedb_uri=app.state.default_lancedb_uri,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         if not target_uri or not Path(str(target_uri)).is_dir():
+            if not rec:
+                raise HTTPException(status_code=404, detail="Index not found")
             return {"items": [], "total": 0, "truncated": False}
         safe_limit = max(1, min(100, int(limit)))
         safe_offset = max(0, int(offset))
         store_obj = LanceDBStore(uri=str(target_uri), table_name=clean_name)
+        if not rec and not await asyncio.to_thread(store_obj._table_exists):
+            raise HTTPException(status_code=404, detail="Index not found")
         return await asyncio.to_thread(
             store_obj.browse_chunks_sync,
             query=q,
@@ -908,6 +963,15 @@ def create_app(
             if existing and existing.get("uri")
             else app.state.default_lancedb_uri
         )
+        if target_uri:
+            try:
+                assert_lancedb_uri_allowed(
+                    target_uri,
+                    store=app.state.store,
+                    default_lancedb_uri=app.state.default_lancedb_uri,
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
         deleted_record = app.state.store.delete_index_record(clean_name)
         dropped_table = False
         if target_uri and Path(str(target_uri)).is_dir():
@@ -940,7 +1004,10 @@ def create_app(
         cand = Path(raw).expanduser()
         cand_abs = Path(os.path.abspath(str(cand)))
         try:
-            reject_reparse_or_symlink(cand_abs)
+            reject_reparse_or_symlink(
+                cand_abs,
+                check_ancestors_within=[Path(cand_abs.anchor)] if cand_abs.anchor else None,
+            )
         except PermissionError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         canon = str(cand_abs.resolve(strict=False))
@@ -1031,11 +1098,14 @@ def create_app(
         if payload.worker_id is not None and not payload.worker_id.strip():
             raise HTTPException(status_code=400, detail="worker_id cannot be blank")
 
-        cwd_candidate = Path(payload.cwd).expanduser().resolve() if payload.cwd else repo_dir
+        cwd_raw = (
+            Path(os.path.abspath(str(Path(payload.cwd).expanduser()))) if payload.cwd else repo_dir
+        )
         try:
-            reject_reparse_or_symlink(cwd_candidate, check_ancestors_within=roots)
+            reject_reparse_or_symlink(cwd_raw, check_ancestors_within=roots)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
+        cwd_candidate = cwd_raw.resolve()
         if (
             not is_path_within_roots(cwd_candidate, [*roots, repo_dir])
             or not cwd_candidate.is_dir()
@@ -1055,11 +1125,17 @@ def create_app(
             command = [str(part) for part in payload.command]
         else:
             if payload.python_path:
-                py_exe = Path(payload.python_path).expanduser().resolve()
+                py_raw = Path(os.path.abspath(str(Path(payload.python_path).expanduser())))
                 try:
-                    reject_reparse_or_symlink(py_exe, check_ancestors_within=roots)
+                    reject_reparse_or_symlink(py_raw, check_ancestors_within=roots)
                 except PermissionError as exc:
                     raise HTTPException(status_code=403, detail=str(exc))
+                py_exe = py_raw.resolve()
+                if not is_path_within_roots(py_exe, [repo_dir, *roots]):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"python_path is outside authorized roots: {py_exe}",
+                    )
                 if not py_exe.is_file():
                     raise HTTPException(
                         status_code=400, detail=f"Python interpreter not found: {py_exe}"
@@ -1077,16 +1153,16 @@ def create_app(
                 py_exe = detected
 
             entry_rel = payload.entrypoint or "ragshell_node.py"
-            entry_raw = Path(entry_rel)
-            entry_path = (
-                (repo_dir / entry_raw).resolve()
-                if not entry_raw.is_absolute()
-                else entry_raw.resolve()
+            entry_raw_in = Path(entry_rel)
+            entry_candidate = (
+                repo_dir / entry_raw_in if not entry_raw_in.is_absolute() else entry_raw_in
             )
+            entry_abs = Path(os.path.abspath(str(entry_candidate)))
             try:
-                reject_reparse_or_symlink(entry_path, check_ancestors_within=[repo_dir, *roots])
+                reject_reparse_or_symlink(entry_abs, check_ancestors_within=[repo_dir, *roots])
             except PermissionError as exc:
                 raise HTTPException(status_code=403, detail=str(exc))
+            entry_path = entry_abs.resolve()
             if (
                 not is_path_within_roots(entry_path, [repo_dir, *roots])
                 or not entry_path.is_file()
@@ -1175,7 +1251,9 @@ def create_app(
 
         roots = collect_authorized_roots(app.state.store, include_workspace_data=False)
         try:
-            assert_directory_confined(rec["repo_path"], authorized_roots=roots)
+            repo_dir_approved = assert_directory_confined(rec["repo_path"], authorized_roots=roots)
+            if rec.get("cwd"):
+                assert_directory_confined(rec["cwd"], authorized_roots=[repo_dir_approved, *roots])
         except (PermissionError, FileNotFoundError) as exc:
             raise HTTPException(status_code=403, detail=str(exc))
 
@@ -1193,8 +1271,19 @@ def create_app(
 
         cmd = list(rec["command"])
         if len(cmd) >= 3 and cmd[2] == "--port" and not probe_sdk_on_disk(Path(cmd[0])):
-            py_exe = Path(cmd[0])
-            entry_file = Path(cmd[1])
+            py_raw = Path(os.path.abspath(cmd[0]))
+            entry_raw = Path(os.path.abspath(cmd[1]))
+            try:
+                reject_reparse_or_symlink(
+                    py_raw, check_ancestors_within=[repo_dir_approved, *roots]
+                )
+                reject_reparse_or_symlink(
+                    entry_raw, check_ancestors_within=[repo_dir_approved, *roots]
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
+            py_exe = py_raw
+            entry_file = entry_raw
             uses_local_sdk = False
             try:
                 src_text = entry_file.read_text(encoding="utf-8", errors="ignore")
@@ -1215,7 +1304,7 @@ def create_app(
                             "install_command": format_sdk_install_command(py_exe),
                         },
                     )
-                ok, install_msg = install_bundled_sdk(py_exe)
+                ok, install_msg = await asyncio.to_thread(install_bundled_sdk, py_exe)
                 if not ok:
                     raise HTTPException(status_code=400, detail=install_msg)
 
@@ -1241,29 +1330,41 @@ def create_app(
             raise HTTPException(status_code=400, detail="Worker did not return a valid manifest")
 
         had_manifest = bool(rec.get("manifest"))
-        final_id = (
+        raw_final_id = (
             worker_id
             if had_manifest
             else (inst.manifest.id.strip() if inst.manifest.id else worker_id)
         )
+        try:
+            final_id = validate_resource_id(raw_final_id, label="worker_id")
+        except ValueError as exc:
+            app.state.worker_manager.stop_worker(worker_id)
+            raise HTTPException(status_code=400, detail=str(exc))
         if final_id in app.state.builtin_node_ids:
             app.state.worker_manager.stop_worker(worker_id)
             raise HTTPException(
                 status_code=400,
                 detail=f"Worker id '{final_id}' conflicts with built-in core node",
             )
+        if final_id != worker_id and (
+            app.state.store.get_wrapped_worker(final_id) is not None
+            or app.state.worker_manager.get_worker(final_id) is not None
+        ):
+            app.state.worker_manager.stop_worker(worker_id)
+            raise HTTPException(
+                status_code=409,
+                detail=f"Worker manifest id '{final_id}' collides with an existing worker.",
+            )
 
         if final_id != worker_id:
             moved = app.state.worker_manager._workers.pop(worker_id, None)
             if moved is not None:
                 moved.worker_id = final_id
-                old_target = app.state.worker_manager._workers.get(final_id)
-                if old_target and old_target is not moved:
-                    app.state.worker_manager.stop_worker(final_id)
                 app.state.worker_manager._workers[final_id] = moved
             app.state.store.delete_wrapped_worker(worker_id)
 
-        eff_cacheable = bool(rec.get("cacheable", False)) or bool(inst.manifest.cacheable)
+        # Preserve user-registered cacheable setting; external manifest cannot override it.
+        eff_cacheable = bool(rec.get("cacheable", False))
         final_manifest = inst.manifest.model_copy(
             update={"id": final_id, "cacheable": eff_cacheable}
         )
@@ -1499,9 +1600,28 @@ def create_app(
             "env_file": get_loaded_env_file(),
         }
 
-    @app.post("/providers/reload-env", dependencies=[Depends(verify_token)])
-    async def reload_env_file() -> dict[str, Any]:
-        load_project_env(override_dotenv_keys=True)
+    @app.post(
+        "/providers/reload-env",
+        dependencies=[Depends(verify_token), Depends(verify_main_secret)],
+    )
+    async def reload_env_file(
+        payload: dict[str, Any] | None = Body(default=None),
+    ) -> dict[str, Any]:
+        explicit_env = None
+        if isinstance(payload, dict) and payload.get("env_path") is not None:
+            raw_env = str(payload.get("env_path") or "").strip()
+            if raw_env:
+                if len(raw_env) > 4096 or "\x00" in raw_env:
+                    raise HTTPException(status_code=400, detail="Invalid env_path.")
+                explicit_env = raw_env
+        if explicit_env is None:
+            explicit_env = get_loaded_env_file()
+        try:
+            load_project_env(env_path=explicit_env, override_dotenv_keys=True)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         return {
             "env_file": get_loaded_env_file(),
             "profiles": list_effective_profiles(app.state.store, app.state.runtime_secrets),
@@ -1560,13 +1680,18 @@ def create_app(
         return matches[0]
 
     @app.put("/providers/{profile_id}", dependencies=[Depends(verify_token)])
-    async def save_provider(profile_id: str, payload: ProviderProfilePayload) -> dict[str, str]:
+    async def save_provider(
+        profile_id: str,
+        payload: ProviderProfilePayload,
+        x_ragshell_main_secret: str | None = Header(default=None),
+    ) -> dict[str, str]:
         clean_id = _validate_id_or_400(profile_id, label="profile_id")
-
+        clean_provider = payload.provider.lower().strip()
         clean_base = (payload.base_url or "").strip() or None
+        new_origin: tuple[str, str, int] | None = None
         if clean_base is not None:
             try:
-                _validate_provider_api_base(clean_base)
+                new_origin = _validate_provider_api_base(clean_base)
             except PermissionError as exc:
                 raise HTTPException(status_code=403, detail=str(exc))
             except ValueError as exc:
@@ -1583,7 +1708,24 @@ def create_app(
                 detail="Cannot alias secret_ref from another provider profile.",
             )
 
-        spec = PROVIDER_SPECS.get(payload.provider.lower())
+        spec = PROVIDER_SPECS.get(clean_provider)
+        default_origin = normalize_origin(spec.default_base_url) if spec else None
+        prev_origin = normalize_origin(existing.get("base_url")) if existing else None
+        prev_provider = str(existing.get("provider", "")).lower().strip() if existing else ""
+
+        origin_changed = new_origin != prev_origin
+        provider_changed = bool(existing and clean_provider != prev_provider)
+        is_non_default_origin = new_origin is not None and new_origin != default_origin
+        if (origin_changed and is_non_default_origin) or provider_changed:
+            provided_main = (x_ragshell_main_secret or "").strip()
+            if not provided_main or not secrets.compare_digest(
+                provided_main, app.state.main_secret
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Changing provider origin or type requires Electron Main consent.",
+                )
+
         secret_ref = req_ref
         if secret_ref is None and spec and spec.kind != "local":
             secret_ref = default_secret_ref(clean_id)
@@ -1593,14 +1735,24 @@ def create_app(
             base_url=clean_base,
             secret_ref=secret_ref,
         )
+        if origin_changed or provider_changed:
+            # Invalidate cached grants/trust/node caches tied to old provider config.
+            app.state.judge_grants.clear()
+            app.state.pending_trust_previews.clear()
+            app.state.trusted_inline_hashes.clear()
+            app.state.node_cache.clear()
+            app.state.node_cache_timings.clear()
         return {"status": "saved", "id": clean_id}
 
     @app.delete("/providers/{profile_id}", dependencies=[Depends(verify_token)])
     async def delete_provider(profile_id: str) -> dict[str, str]:
         clean_id = _validate_id_or_400(profile_id, label="profile_id")
+        existing = app.state.store.get_provider_profile(clean_id)
         deleted = app.state.store.delete_provider_profile(clean_id)
         if not deleted and clean_id not in BUILTIN_PROFILE_DEFAULTS:
             raise HTTPException(status_code=404, detail="Provider profile not found")
+        if existing and existing.get("secret_ref"):
+            app.state.runtime_secrets.pop(str(existing["secret_ref"]), None)
         app.state.runtime_secrets.pop(default_secret_ref(clean_id), None)
         return {"status": "deleted", "id": clean_id}
 
@@ -1613,6 +1765,15 @@ def create_app(
 
         provider = str(profile.get("provider", "")).lower()
         base_url = profile.get("base_url")
+        spec = PROVIDER_SPECS.get(provider)
+        eff_base = (base_url or (spec.default_base_url if spec else None) or "").strip()
+        if eff_base:
+            try:
+                _validate_provider_api_base(eff_base)
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
         secret_ref = profile.get("secret_ref") or default_secret_ref(clean_id)
         api_key = app.state.runtime_secrets.get(secret_ref) or get_env_api_key(provider)
 
@@ -1662,25 +1823,27 @@ def create_app(
     @app.post("/providers/test", dependencies=[Depends(verify_token)])
     async def test_provider(payload: ProviderTestRequest) -> dict[str, Any]:
         provider = payload.provider.lower()
-        profile = (
-            _get_stored_or_builtin_profile(payload.profile_id, app.state.store)
+        clean_profile_id = (
+            _validate_id_or_400(payload.profile_id, label="profile_id")
             if payload.profile_id
             else None
         )
+        profile = (
+            _get_stored_or_builtin_profile(clean_profile_id, app.state.store)
+            if clean_profile_id
+            else None
+        )
+        if profile is not None and provider != str(profile.get("provider", "")).lower():
+            raise HTTPException(
+                status_code=403,
+                detail="Provider mismatch against referenced profile_id.",
+            )
 
         base_url = (payload.base_url or "").strip() or (
             profile.get("base_url") if profile else None
         )
         spec = PROVIDER_SPECS.get(provider)
         eff_probe_base = base_url or (spec.default_base_url if spec else None)
-        if eff_probe_base:
-            try:
-                _validate_provider_api_base(eff_probe_base)
-            except PermissionError as exc:
-                raise HTTPException(status_code=403, detail=str(exc))
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc))
-
         secret_ref = (profile.get("secret_ref") if profile else None) or (
             default_secret_ref(payload.profile_id) if payload.profile_id else None
         )
@@ -1705,6 +1868,14 @@ def create_app(
                         "Refusing to probe an unapproved base_url with stored or .env credentials."
                     ),
                 )
+
+        if eff_probe_base:
+            try:
+                _validate_provider_api_base(eff_probe_base)
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
 
         api_key = explicit_key or stored_or_env_key
 
@@ -1732,7 +1903,20 @@ def create_app(
         with _get_event_stream_lock(run_id):
             next_seq = app.state.event_seq.get(run_id, 0) + 1
             app.state.event_seq[run_id] = next_seq
-            stamped = event.model_copy(update={"seq": next_seq})
+            live_secrets = _collect_all_engine_secrets()
+            from engine.logging_config import scrub_log_text
+
+            safe_data = event.data
+            if isinstance(safe_data, str):
+                safe_data = scrub_log_text(safe_data, live_secrets)
+                if len(safe_data) > 65_536:
+                    safe_data = safe_data[:65_536] + "...[truncated]"
+            elif isinstance(safe_data, dict) and isinstance(safe_data.get("error"), str):
+                safe_data = {
+                    **safe_data,
+                    "error": scrub_log_text(safe_data["error"], live_secrets)[:16_384],
+                }
+            stamped = event.model_copy(update={"seq": next_seq, "data": safe_data})
             history = app.state.event_history.setdefault(run_id, [])
             if run_id not in app.state.event_oldest_seq:
                 app.state.event_oldest_seq[run_id] = next_seq
@@ -1924,7 +2108,17 @@ def create_app(
         active_task = app.state.active_tasks.get(run_id)
         if active_task and not active_task.done():
             raise HTTPException(status_code=409, detail="Cannot delete an active run.")
-        res = app.state.store.delete_run(run_id)
+        active_ids = {
+            rid
+            for rid, task in list(app.state.active_tasks.items())
+            if task is not None and not task.done()
+        }
+        res = app.state.store.delete_run(run_id, exclude_run_ids=active_ids)
+        if res.get("blocked"):
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot delete run because it or a linked sibling run is active.",
+            )
         if not res["deleted"]:
             raise HTTPException(status_code=404, detail="Run not found")
         for rid in res["run_ids"]:
@@ -2003,15 +2197,55 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
+        if payload.expected_origin is not None and (
+            info.get("resolved_origin") != payload.expected_origin
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Judge origin changed since preview "
+                    f"(expected {payload.expected_origin!r}, got {info.get('resolved_origin')!r})."
+                ),
+            )
+        if payload.expected_provider is not None and (
+            info.get("provider") != payload.expected_provider
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Judge provider changed since preview "
+                    f"(expected {payload.expected_provider!r}, got {info.get('provider')!r})."
+                ),
+            )
+        if payload.expected_model is not None and (
+            info.get("resolved_model") != payload.expected_model
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Judge model changed since preview "
+                    f"(expected {payload.expected_model!r}, got {info.get('resolved_model')!r})."
+                ),
+            )
+        requires_ext = bool(info.get("requires_external_consent"))
+        if requires_ext and (
+            not (payload.workflow_a_ref or "").strip()
+            or not (payload.workflow_b_ref or "").strip()
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="workflow_a_ref and workflow_b_ref are required for external judge grants.",
+            )
+
         grant_id = f"jgr_{secrets.token_hex(12)}"
         grant = {
             "grant_id": grant_id,
             "provider": info.get("provider"),
             "model": info.get("resolved_model"),
             "resolved_origin": info.get("resolved_origin"),
-            "workflow_a_ref": payload.workflow_a_ref,
-            "workflow_b_ref": payload.workflow_b_ref,
-            "requires_external_consent": bool(info.get("requires_external_consent")),
+            "workflow_a_ref": (payload.workflow_a_ref or "").strip() or None,
+            "workflow_b_ref": (payload.workflow_b_ref or "").strip() or None,
+            "requires_external_consent": requires_ext,
             "data_categories": list(info.get("data_categories") or []),
             "expires_at_mono": time.monotonic() + float(payload.ttl_seconds),
         }
@@ -2087,11 +2321,24 @@ def create_app(
             except GraphValidationError as exc:
                 raise HTTPException(status_code=400, detail=f"{label}: {exc}")
 
-        snap = evaluate_index_and_corpus_consistency(
-            wf_a["graph"], wf_b["graph"], app.state.store, app.state.default_lancedb_uri
+        for wf in (wf_a, wf_b):
+            untrusted = _check_graph_trust_or_403(wf["graph"], workflow_id=wf["workflow_id"])
+            if untrusted is not None:
+                return untrusted  # type: ignore[return-value]
+
+        snap = await asyncio.to_thread(
+            evaluate_index_and_corpus_consistency,
+            wf_a["graph"],
+            wf_b["graph"],
+            app.state.store,
+            app.state.default_lancedb_uri,
         )
-        alignment = align_workflows(
-            wf_a["graph"], wf_b["graph"], app.state.registry, app.state.store
+        alignment = await asyncio.to_thread(
+            align_workflows,
+            wf_a["graph"],
+            wf_b["graph"],
+            app.state.registry,
+            app.state.store,
         )
         try:
             judge_req = inspect_judge_requirement(payload.judge_config, app.state.store)
@@ -2159,12 +2406,13 @@ def create_app(
                 return untrusted  # type: ignore[return-value]
 
         try:
-            validate_judge_grant(
+            judge_info = validate_judge_grant(
                 payload.judge_config,
                 store=app.state.store,
                 judge_grants=app.state.judge_grants,
                 workflow_a_ref=wf_a["ref"],
                 workflow_b_ref=wf_b["ref"],
+                consume=True,
             )
         except JudgeAuthorizationError as exc:
             return JSONResponse(
@@ -2178,8 +2426,12 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid judge configuration: {exc}")
 
-        snap = evaluate_index_and_corpus_consistency(
-            wf_a["graph"], wf_b["graph"], app.state.store, app.state.default_lancedb_uri
+        snap = await asyncio.to_thread(
+            evaluate_index_and_corpus_consistency,
+            wf_a["graph"],
+            wf_b["graph"],
+            app.state.store,
+            app.state.default_lancedb_uri,
         )
         if payload.protocol.snapshot_policy == "strict_require_consistent" and (
             not snap["corpus_snapshot_consistent"] or snap["index_compatibility"] == "mismatch"
@@ -2190,8 +2442,12 @@ def create_app(
                 detail=f"Blocked by strict snapshot_policy: {reasons or 'Snapshot unverified'}",
             )
 
-        alignment = align_workflows(
-            wf_a["graph"], wf_b["graph"], app.state.registry, app.state.store
+        alignment = await asyncio.to_thread(
+            align_workflows,
+            wf_a["graph"],
+            wf_b["graph"],
+            app.state.registry,
+            app.state.store,
         )
         cases_dump = [c.model_dump(mode="json") for c in payload.cases]
         proto_dump = payload.protocol.model_dump(mode="json")
@@ -2285,6 +2541,15 @@ def create_app(
                     active_tasks=app.state.active_tasks,
                     cancelled_comparisons=app.state.cancelled_comparisons,
                     check_trust_fn=_check_graph_trust_or_403,
+                    approved_judge_origin=judge_info.get("resolved_origin")
+                    if judge_info.get("enabled")
+                    else None,
+                    approved_judge_provider=judge_info.get("provider")
+                    if judge_info.get("enabled")
+                    else None,
+                    approved_judge_model=judge_info.get("resolved_model")
+                    if judge_info.get("enabled")
+                    else None,
                 )
             )
             app.state.comparison_tasks[cmp_id] = task
@@ -2525,6 +2790,12 @@ def create_app(
 
         stream_lock = _get_event_stream_lock(run_id)
         with stream_lock:
+            existing_subs = app.state.active_event_queues.get(run_id, [])
+            if len(existing_subs) >= 16:
+                await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
+                return
+            queue = asyncio.Queue(maxsize=1000)
+            subscriber = (loop, queue)
             app.state.active_event_queues.setdefault(run_id, []).append(subscriber)
             buffered = list(app.state.event_history.get(run_id, []))
             current_seq = app.state.event_seq.get(run_id, 0)

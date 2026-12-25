@@ -29,6 +29,21 @@ export interface TraceNodeRow {
   autoExpanded: boolean;
 }
 
+import { MAX_STREAM_TEXT_CHARS } from "./chatUtils";
+
+const CLIENT_SECRET_RE =
+  /(?:authorization["']?\s*:\s*["']?(?:bearer|basic)\s+|bearer\s+|x-api-key["']?\s*:\s*["']?|x-goog-api-key["']?\s*:\s*["']?|x-ragshell-main-secret["']?\s*:\s*["']?|["']?(?:api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|ws[_-]?ticket|password|credential)["']?\s*[=:]\s*["']?)([^\s"',;}{&]+)|\b(?:sk-[a-zA-Z0-9_-]{8,}|gsk_[a-zA-Z0-9_-]{8,}|AIza[a-zA-Z0-9_-]{8,})\b/gi;
+
+export function redactClientText(input: string): string {
+  if (!input) return input;
+  return input.replace(CLIENT_SECRET_RE, (full, val?: string) => {
+    if (val) {
+      return `${full.slice(0, full.length - val.length)}[REDACTED]`;
+    }
+    return "[REDACTED]";
+  });
+}
+
 export interface TraceModel {
   runStatus: TraceRunStatus;
   headline: string;
@@ -235,7 +250,10 @@ export function buildTraceModel(
     } else if (ev.type === "token") {
       const piece = extractTokenText(ev.data);
       if (piece) {
-        row.streamText += piece;
+        if (row.streamText.length < MAX_STREAM_TEXT_CHARS) {
+          const remaining = MAX_STREAM_TEXT_CHARS - row.streamText.length;
+          row.streamText += piece.length > remaining ? piece.slice(0, remaining) : piece;
+        }
         row.tokenCount += 1;
       }
       if (row.status === "waiting") {

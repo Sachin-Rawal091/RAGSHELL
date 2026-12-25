@@ -86,20 +86,34 @@ def _redact_string_value(text: str) -> dict[str, Any]:
     }
 
 
-def redact_trace_payload(value: Any, *, key_name: str | None = None) -> Any:
+def redact_trace_payload(
+    value: Any,
+    *,
+    key_name: str | None = None,
+    _depth: int = 0,
+    _max_depth: int = 32,
+) -> Any:
     """Recursively strip raw text payloads while retaining IDs, hashes, lengths, and metrics."""
+    if _depth >= _max_depth:
+        return {"__redacted__": True, "reason": "max_depth"}
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
         if key_name in _SAFE_TRACE_METADATA_KEYS and len(value) <= 256:
             return value
         return _redact_string_value(value)
-    if isinstance(value, list):
-        return [redact_trace_payload(item, key_name=key_name) for item in value]
-    if isinstance(value, tuple):
-        return [redact_trace_payload(item, key_name=key_name) for item in value]
+    if isinstance(value, (list, tuple)):
+        return [
+            redact_trace_payload(item, key_name=None, _depth=_depth + 1, _max_depth=_max_depth)
+            for item in value
+        ]
     if isinstance(value, dict):
-        return {str(k): redact_trace_payload(v, key_name=str(k)) for k, v in value.items()}
+        return {
+            str(k): redact_trace_payload(
+                v, key_name=str(k), _depth=_depth + 1, _max_depth=_max_depth
+            )
+            for k, v in value.items()
+        }
     return _redact_string_value(str(value))
 
 
@@ -409,7 +423,7 @@ class RunStore:
                 )
 
     def _create_pre_fk_backup(self) -> None:
-        """Take a consistent backup before rebuilding node_run for foreign-key cascade."""
+        """Take a consistent owner-only backup before rebuilding node_run for FK cascade."""
         if self._is_memory:
             return
         db_file = Path(self._db_path)
@@ -418,6 +432,13 @@ class RunStore:
         bak_path = db_file.with_name(f"{db_file.name}.pre-fk.bak")
         if bak_path.exists():
             bak_path = db_file.with_name(f"{db_file.name}.pre-fk.{int(time.time())}.bak")
+        if os.name != "nt":
+            fd = os.open(
+                str(bak_path),
+                os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            os.close(fd)
         if self._conn.in_transaction:
             self._conn.commit()
         bak_conn = sqlite3.connect(str(bak_path))
@@ -425,6 +446,11 @@ class RunStore:
             self._conn.backup(bak_conn)
         finally:
             bak_conn.close()
+        if os.name != "nt":
+            try:
+                os.chmod(bak_path, 0o600)
+            except OSError:
+                pass
 
     def _copy_legacy_node_run_rows(self) -> None:
         nr_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(node_run)").fetchall()}
@@ -709,6 +735,12 @@ class RunStore:
         out_blob = _serialize_trace_blob(
             outputs, mode=mode, pre_json=outputs_json, decode_fallback=None
         )
+        stored_error: str | None = error
+        if error is not None:
+            if mode == "off":
+                stored_error = None
+            elif mode == "redacted":
+                stored_error = json.dumps(_redact_string_value(error), separators=(",", ":"))
         with self._lock:
             self._conn.execute(
                 "INSERT OR REPLACE INTO node_run "
@@ -725,7 +757,7 @@ class RunStore:
                     in_blob,
                     out_blob,
                     duration_ms,
-                    error,
+                    stored_error,
                     max(1, int(iteration)),
                     1 if cache_hit else 0,
                     original_duration_ms,
@@ -768,14 +800,18 @@ class RunStore:
             stale_ids = [str(r["id"]) for r in rows if str(r["id"]) not in skip]
             if not stale_ids:
                 return 0
-            placeholders = ",".join("?" for _ in stale_ids)
-            cur = self._conn.execute(
-                f"UPDATE run SET status = 'interrupted', finished_at = COALESCE(finished_at, ?) "
-                f"WHERE id IN ({placeholders})",
-                (now, *stale_ids),
-            )
+            total_updated = 0
+            for batch in _chunked(stale_ids):
+                placeholders = ",".join("?" for _ in batch)
+                cur = self._conn.execute(
+                    f"UPDATE run SET status = 'interrupted', "
+                    f"finished_at = COALESCE(finished_at, ?) "
+                    f"WHERE id IN ({placeholders})",
+                    (now, *batch),
+                )
+                total_updated += int(cur.rowcount)
             self._conn.commit()
-            return int(cur.rowcount)
+            return total_updated
 
     def list_runs(
         self,
@@ -834,22 +870,41 @@ class RunStore:
                 )
             return out
 
-    def delete_run(self, run_id: str) -> dict[str, Any]:
-        """Delete a run cleanly; compare-group members delete the entire group atomically."""
+    def delete_run(
+        self, run_id: str, *, exclude_run_ids: set[str] | None = None
+    ) -> dict[str, Any]:
+        """Delete a run cleanly; reject if the run or any compare-group sibling is active."""
+        blocked_ids = exclude_run_ids or set()
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, compare_group_id FROM run WHERE id = ?", (run_id,)
+                "SELECT id, compare_group_id, status FROM run WHERE id = ?", (run_id,)
             ).fetchone()
             if not row:
                 return {"deleted": False, "run_ids": [], "compare_group_id": None}
             cg_id = row["compare_group_id"]
             if cg_id:
                 group_rows = self._conn.execute(
-                    "SELECT id FROM run WHERE compare_group_id = ?", (cg_id,)
+                    "SELECT id, status FROM run WHERE compare_group_id = ?", (cg_id,)
                 ).fetchall()
+                for gr in group_rows:
+                    gid = str(gr["id"])
+                    if gid in blocked_ids or str(gr["status"]) in ("running", "pending"):
+                        return {
+                            "deleted": False,
+                            "blocked": "active_sibling",
+                            "run_ids": [],
+                            "compare_group_id": str(cg_id),
+                        }
                 deleted_ids = [str(r["id"]) for r in group_rows]
                 self._conn.execute("DELETE FROM run WHERE compare_group_id = ?", (cg_id,))
             else:
+                if str(row["id"]) in blocked_ids or str(row["status"]) in ("running", "pending"):
+                    return {
+                        "deleted": False,
+                        "blocked": "active",
+                        "run_ids": [],
+                        "compare_group_id": None,
+                    }
                 deleted_ids = [str(row["id"])]
                 self._conn.execute("DELETE FROM run WHERE id = ?", (run_id,))
             self._conn.commit()
@@ -1490,6 +1545,7 @@ class RunStore:
         dataset_name: str | None = None,
     ) -> dict[str, Any]:
         now = datetime.now(timezone.utc).isoformat()
+        mode = get_trace_payload_mode(self._trace_payload_mode)
         with self._lock:
             self._conn.execute(
                 """
@@ -1547,6 +1603,27 @@ class RunStore:
             )
             for idx, c in enumerate(cases):
                 rel_j = c.get("relevance_judgments")
+                stored_query = (
+                    c["query"]
+                    if mode == "full"
+                    else (
+                        json.dumps(_redact_string_value(str(c["query"])), separators=(",", ":"))
+                        if mode == "redacted"
+                        else ""
+                    )
+                )
+                stored_expected = (
+                    c.get("expected_answer")
+                    if mode == "full" or c.get("expected_answer") is None
+                    else (
+                        json.dumps(
+                            _redact_string_value(str(c["expected_answer"])),
+                            separators=(",", ":"),
+                        )
+                        if mode == "redacted"
+                        else None
+                    )
+                )
                 self._conn.execute(
                     """
                     INSERT INTO workflow_comparison_case (
@@ -1559,11 +1636,9 @@ class RunStore:
                         c["id"],
                         comparison_id,
                         idx,
-                        c["query"],
-                        c.get("expected_answer"),
-                        json.dumps(rel_j, separators=(",", ":"), default=str)
-                        if rel_j is not None
-                        else None,
+                        stored_query,
+                        stored_expected,
+                        _serialize_trace_blob(rel_j, mode=mode) if rel_j is not None else None,
                     ),
                 )
             self._conn.commit()
@@ -1640,6 +1715,7 @@ class RunStore:
         index_snapshots: dict[str, Any] | None = None,
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
+        mode = get_trace_payload_mode(self._trace_payload_mode)
         with self._lock:
             sets = ["status = ?"]
             params: list[Any] = [status]
@@ -1648,7 +1724,12 @@ class RunStore:
                 params.append(json.dumps(summary, separators=(",", ":"), default=str))
             if error is not None:
                 sets.append("error = ?")
-                params.append(error)
+                if mode == "off":
+                    params.append(None)
+                elif mode == "redacted":
+                    params.append(json.dumps(_redact_string_value(error), separators=(",", ":")))
+                else:
+                    params.append(error)
             if corpus_snapshot_consistent is not None:
                 sets.append("corpus_snapshot_consistent = ?")
                 params.append(1 if corpus_snapshot_consistent else 0)
@@ -1706,7 +1787,17 @@ class RunStore:
         evaluator_results: dict[str, Any] | None = None,
         error: str | None = None,
     ) -> None:
+        mode = get_trace_payload_mode(self._trace_payload_mode)
         with self._lock:
+            stored_error = (
+                None
+                if mode == "off"
+                else (
+                    json.dumps(_redact_string_value(error), separators=(",", ":"))
+                    if (mode == "redacted" and error is not None)
+                    else error
+                )
+            )
             self._conn.execute(
                 """
                 UPDATE workflow_comparison_case
@@ -1728,9 +1819,7 @@ class RunStore:
                     json.dumps(deterministic_b, separators=(",", ":"), default=str)
                     if deterministic_b is not None
                     else None,
-                    json.dumps(judge, separators=(",", ":"), default=str)
-                    if judge is not None
-                    else None,
+                    _serialize_trace_blob(judge, mode=mode) if judge is not None else None,
                     json.dumps(operational_a, separators=(",", ":"), default=str)
                     if operational_a is not None
                     else None,
@@ -1740,7 +1829,7 @@ class RunStore:
                     json.dumps(evaluator_results, separators=(",", ":"), default=str)
                     if evaluator_results is not None
                     else None,
-                    error,
+                    stored_error,
                     case_id,
                 ),
             )
@@ -1827,15 +1916,21 @@ class RunStore:
             if cache_hits is not None:
                 sets.append("cache_hits = ?")
                 params.append(int(cache_hits))
+            mode = get_trace_payload_mode(self._trace_payload_mode)
             if traces is not None:
                 sets.append("traces_json = ?")
-                params.append(json.dumps(traces, separators=(",", ":"), default=str))
+                params.append(_serialize_trace_blob(traces, mode=mode))
             if result is not None:
                 sets.append("result_json = ?")
-                params.append(json.dumps(result, separators=(",", ":"), default=str))
+                params.append(_serialize_trace_blob(result, mode=mode))
             if error is not None:
                 sets.append("error = ?")
-                params.append(error)
+                if mode == "off":
+                    params.append(None)
+                elif mode == "redacted":
+                    params.append(json.dumps(_redact_string_value(error), separators=(",", ":")))
+                else:
+                    params.append(error)
             if status in ("finished", "failed", "cancelled", "interrupted"):
                 sets.append("finished_at = COALESCE(finished_at, ?)")
                 params.append(now)
@@ -1953,21 +2048,27 @@ class RunStore:
         error: str | None = None,
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
+        mode = get_trace_payload_mode(self._trace_payload_mode)
         with self._lock:
             sets = ["status = ?"]
             params: list[Any] = [status]
             if baseline_snapshot is not None:
                 sets.append("baseline_snapshot_json = ?")
-                params.append(json.dumps(baseline_snapshot, separators=(",", ":"), default=str))
+                params.append(_serialize_trace_blob(baseline_snapshot, mode=mode))
             if swapped_snapshot is not None:
                 sets.append("swapped_snapshot_json = ?")
-                params.append(json.dumps(swapped_snapshot, separators=(",", ":"), default=str))
+                params.append(_serialize_trace_blob(swapped_snapshot, mode=mode))
             if attribution is not None:
                 sets.append("attribution_json = ?")
-                params.append(json.dumps(attribution, separators=(",", ":"), default=str))
+                params.append(_serialize_trace_blob(attribution, mode=mode))
             if error is not None:
                 sets.append("error = ?")
-                params.append(error)
+                if mode == "off":
+                    params.append(None)
+                elif mode == "redacted":
+                    params.append(json.dumps(_redact_string_value(error), separators=(",", ":")))
+                else:
+                    params.append(error)
             if status in ("finished", "failed", "cancelled", "interrupted"):
                 sets.append("finished_at = COALESCE(finished_at, ?)")
                 params.append(now)

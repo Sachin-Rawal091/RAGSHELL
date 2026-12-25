@@ -195,7 +195,7 @@ PROVIDER_SPECS: dict[str, ProviderSpec] = {
         id="openai_compatible",
         label="OpenAI-Compatible (Custom URL)",
         kind="custom",
-        env_var="OPENAI_API_KEY",
+        env_var=None,
         alt_env_vars=(),
         default_base_url="http://127.0.0.1:1234/v1",
         supports_chat=True,
@@ -777,12 +777,6 @@ def _allowed_provider_origins(
         ori = normalize_origin(str(profile["base_url"]))
         if ori:
             origins.add(ori)
-    if store is not None:
-        for saved in store.list_provider_profiles():
-            if not provider or str(saved.get("provider", "")).lower() == provider:
-                ori = normalize_origin(saved.get("base_url"))
-                if ori:
-                    origins.add(ori)
     if provider in ("ollama", "ollama_chat"):
         origins.add(("http", "localhost", 11434))
         env_ollama = os.environ.get("OLLAMA_API_BASE", "").strip()
@@ -814,25 +808,17 @@ def _validate_provider_api_base(api_base: str) -> tuple[str, str, int]:
         )
         is_loopback_target = ip_obj.is_loopback
     else:
-        is_loopback_target = host == "localhost" or host.endswith(".localhost")
+        # Fail closed: require DNS resolution and verify all resolved IPs.
+        pinned = validate_and_pin_url(
+            api_base,
+            allow_private_network=False,
+            blocked_ports=blocked_ports,
+        )
+        is_loopback_target = all(normalize_ip(ip).is_loopback for ip in pinned.validated_ips)
         if is_loopback_target and port in blocked_ports:
             raise PermissionError(
                 f"Blocked provider endpoint targeting engine loopback port {port}"
             )
-        try:
-            pinned = validate_and_pin_url(
-                api_base,
-                allow_private_network=False,
-                blocked_ports=blocked_ports,
-            )
-            is_loopback_target = all(normalize_ip(ip).is_loopback for ip in pinned.validated_ips)
-        except ValueError as exc:
-            # Allow offline non-internal HTTPS hostnames when DNS is unavailable in isolated tests,
-            # while still checking literal/internal hostnames and requiring HTTPS.
-            if "DNS resolution failed" not in str(exc) and "No IP addresses resolved" not in str(
-                exc
-            ):
-                raise
 
     if scheme != "https" and not is_loopback_target:
         raise PermissionError(
@@ -883,21 +869,36 @@ def resolve_effective_provider_endpoint(
     api_base: str | None = clean_explicit_base
     if api_base is None and profile and profile.get("base_url"):
         api_base = str(profile["base_url"]).strip() or None
-    if api_base is None and provider == "ollama":
+    if api_base is None and provider in ("ollama", "ollama_chat"):
         env_ollama_base = os.environ.get("OLLAMA_API_BASE", "").strip()
         if env_ollama_base:
             api_base = env_ollama_base
 
     origin: tuple[str, str, int] | None = None
+    validated_ips: list[str] = []
     if api_base is not None:
-        origin = _validate_provider_api_base(api_base)
+        parsed_origin = normalize_origin(api_base)
         if enforce_explicit_origin_allowlist and clean_explicit_base is not None:
+            if parsed_origin is None:
+                raise ValueError(f"Invalid provider api_base URL: {api_base!r}")
             allowed_origins = _allowed_provider_origins(provider, profile, store)
-            if origin not in allowed_origins:
+            if parsed_origin not in allowed_origins:
                 raise PermissionError(
                     f"Refusing unapproved api_base override {api_base!r}; "
                     "save it as a Provider Profile in Settings first."
                 )
+        origin = _validate_provider_api_base(api_base)
+        try:
+            if is_ip_literal(origin[1]):
+                validated_ips = [str(normalize_ip(origin[1]))]
+            else:
+                validated_ips = validate_and_pin_url(
+                    api_base,
+                    allow_private_network=False,
+                    blocked_ports=get_blocked_engine_ports(),
+                ).validated_ips
+        except Exception:
+            validated_ips = []
 
     return {
         "provider": provider or None,
@@ -908,6 +909,7 @@ def resolve_effective_provider_endpoint(
         "resolved_model": resolved_model,
         "api_base": api_base,
         "origin": origin,
+        "validated_ips": validated_ips,
     }
 
 
@@ -947,6 +949,7 @@ def resolve_provider_connection_details(
         "api_base": api_base,
         "api_key": api_key,
         "origin": endpoint.get("origin"),
+        "validated_ips": endpoint.get("validated_ips") or [],
         "profile_id": endpoint.get("profile_id"),
     }
 
@@ -1064,22 +1067,39 @@ async def probe_provider_models(
     )
     parsed_url = urllib.parse.urlsplit(url.strip())
 
+    max_probe_bytes = 2 * 1024 * 1024  # 2 MiB hard ceiling
+    raw_body_bytes = b""
+    status_code = 0
     try:
         async with httpx.AsyncClient(
             timeout=timeout, follow_redirects=False, trust_env=False
         ) as client:
-            resp: httpx.Response | None = None
+            last_err: Exception | None = None
             for idx, ip_str in enumerate(target.validated_ips):
                 candidate_url = build_pinned_url(target.scheme, ip_str, target.port, parsed_url)
                 try:
-                    resp = await client.get(
-                        candidate_url, headers=req_headers, extensions=extensions
-                    )
-                    break
-                except httpx.ConnectError:
+                    async with client.stream(
+                        "GET", candidate_url, headers=req_headers, extensions=extensions
+                    ) as resp:
+                        status_code = resp.status_code
+                        if status_code not in (301, 302, 303, 307, 308) and status_code < 400:
+                            buf = bytearray()
+                            async for chunk in resp.aiter_bytes():
+                                buf.extend(chunk)
+                                if len(buf) > max_probe_bytes:
+                                    raise ValueError(
+                                        "Provider models response exceeded "
+                                        f"{max_probe_bytes} bytes"
+                                    )
+                            raw_body_bytes = bytes(buf)
+                        last_err = None
+                        break
+                except httpx.ConnectError as exc:
+                    last_err = exc
                     if idx + 1 >= len(target.validated_ips):
                         raise
-            assert resp is not None
+            if last_err is not None:
+                raise last_err
     except Exception as exc:
         return {
             "ok": False,
@@ -1090,26 +1110,24 @@ async def probe_provider_models(
             "message": redact_secrets(str(exc), secret_values),
         }
 
-    if resp.status_code in (301, 302, 303, 307, 308):
+    if status_code in (301, 302, 303, 307, 308):
         return {
             "ok": False,
-            "code": resp.status_code,
+            "code": status_code,
             "models": [],
             "chat_models": [],
             "embedding_models": [],
-            "message": (
-                f"HTTP redirect ({resp.status_code}) blocked on credentialed provider probe"
-            ),
+            "message": (f"HTTP redirect ({status_code}) blocked on credentialed provider probe"),
         }
 
-    if resp.status_code >= 400:
+    if status_code >= 400:
         return {
             "ok": False,
-            "code": resp.status_code,
+            "code": status_code,
             "models": [],
             "chat_models": [],
             "embedding_models": [],
-            "message": f"Provider returned HTTP {resp.status_code}",
+            "message": f"Provider returned HTTP {status_code}",
         }
 
     models: list[str] = []
@@ -1120,7 +1138,7 @@ async def probe_provider_models(
         return {"id": eid, "dimension": _known_embedding_dimension(eid) or default_dim}
 
     try:
-        data = resp.json()
+        data = json.loads(raw_body_bytes.decode("utf-8", errors="replace"))
         if norm_provider in ("ollama", "ollama_chat"):
             for m in data.get("models", []):
                 if not isinstance(m, dict) or not m.get("name"):

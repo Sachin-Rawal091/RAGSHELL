@@ -8,7 +8,9 @@ LangChain and LangGraph must NEVER be imported here (D8).
 
 from __future__ import annotations
 
+import hashlib
 import re
+from collections import OrderedDict
 from functools import lru_cache
 from typing import Any
 
@@ -23,8 +25,12 @@ from engine.retrieval_evaluator import match_chunks_against_judgments
 CONTEXT_EVAL_VERSION = "ctx-v1.1"
 _FALLBACK_TOK_RE = re.compile(r"\w+|[^\w\s]")
 _CITATION_BRACKET_RE = re.compile(r"\[(\d{1,3})\]")
-_CITATION_SOURCE_RE = re.compile(r"\[source:\s*([^\]]+)\]", re.I)
+_CITATION_SOURCE_RE = re.compile(r"\[source:\s*([^\]]{1,256})\]", re.I)
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_TOKEN_CACHE: OrderedDict[str, tuple[tuple[int, str], int]] = OrderedDict()
+_TOKEN_CACHE_MAX_ENTRIES = 512
+_TOKEN_CACHE_MAX_CHARS = 256_000
+_token_cache_chars = 0
 
 
 @lru_cache(maxsize=1)
@@ -37,18 +43,34 @@ def _get_tiktoken_encoder() -> Any | None:
         return None
 
 
-@lru_cache(maxsize=512)
 def count_text_tokens(text: str) -> tuple[int, str]:
-    """Count tokens using cached `tiktoken` when available, else fast regex estimate."""
+    """Count tokens using hash-keyed byte-bounded cache with `tiktoken` or regex fallback."""
+    global _token_cache_chars
     if not text:
         enc = _get_tiktoken_encoder()
         return 0, "tokens" if enc is not None else "tokens_est"
+    digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+    cached = _TOKEN_CACHE.get(digest)
+    if cached is not None:
+        _TOKEN_CACHE.move_to_end(digest)
+        return cached[0]
     enc = _get_tiktoken_encoder()
     if enc is not None:
-        return len(enc.encode(text, disallowed_special=())), "tokens"
-    # Fast calibrated subword estimate (~1.15x words/punct)
-    pieces = len(_FALLBACK_TOK_RE.findall(text))
-    return max(1, round(pieces * 1.15)), "tokens_est"
+        res = (len(enc.encode(text, disallowed_special=())), "tokens")
+    else:
+        pieces = len(_FALLBACK_TOK_RE.findall(text))
+        res = (max(1, round(pieces * 1.15)), "tokens_est")
+    entry_cost = min(len(text), 4096)
+    if entry_cost <= _TOKEN_CACHE_MAX_CHARS:
+        _TOKEN_CACHE[digest] = (res, entry_cost)
+        _token_cache_chars += entry_cost
+        while (
+            len(_TOKEN_CACHE) > _TOKEN_CACHE_MAX_ENTRIES
+            or _token_cache_chars > _TOKEN_CACHE_MAX_CHARS
+        ):
+            _k, (_, evicted_cost) = _TOKEN_CACHE.popitem(last=False)
+            _token_cache_chars = max(0, _token_cache_chars - evicted_cost)
+    return res
 
 
 def extract_citations(answer: str) -> dict[str, Any]:

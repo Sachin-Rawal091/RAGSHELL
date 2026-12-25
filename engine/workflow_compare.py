@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import statistics
 import time
 import uuid
@@ -61,6 +62,7 @@ from engine.graph_transform import (
     apply_and_validate_swap,
     compute_graph_hash,
 )
+from engine.logging_config import scrub_log_text
 from engine.paths import resolve_lancedb_uri
 from engine.providers import (
     resolve_effective_provider_endpoint,
@@ -69,7 +71,14 @@ from engine.providers import (
 from engine.registry import NodeRegistry
 from engine.reliability_evaluator import PROMPT_INJECTION_CANARY_SUITE, ReliabilityEvaluator
 from engine.retrieval_evaluator import RetrievalEvaluator
-from engine.security import assert_lancedb_uri_allowed, redact_secrets
+from engine.security import (
+    assert_lancedb_uri_allowed,
+    collect_authorized_roots,
+    is_path_within_roots,
+    redact_secrets,
+    reject_reparse_or_symlink,
+    validate_resource_id,
+)
 from engine.store import RunStore
 from engine.templates import ALL_TEMPLATES
 from engine.validation import validate_graph
@@ -99,7 +108,7 @@ class ComparisonProtocol(BaseModel):
     warmup_trials: int = Field(default=0, ge=0, le=1)
     concurrency: Literal["sequential"] = "sequential"
     snapshot_policy: SnapshotPolicy = "warn_and_qualify"
-    equivalence_margin: float | None = Field(default=None, ge=0.0)
+    equivalence_margin: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     include_security_suite: bool = False
 
 
@@ -108,7 +117,7 @@ class ComparisonTestCaseInput(BaseModel):
 
     query: str = Field(min_length=1, max_length=MAX_QUERY_CHARS)
     expected_answer: str | None = Field(default=None, max_length=MAX_QUERY_CHARS)
-    relevant_items: list[RelevanceJudgment] = Field(default_factory=list)
+    relevant_items: list[RelevanceJudgment] = Field(default_factory=list, max_length=100)
     eval_k: int | None = Field(default=None, ge=1, le=50)
 
 
@@ -116,11 +125,11 @@ class JudgeConfigSpec(BaseModel):
     """Optional external/local semantic LLM judge configuration."""
 
     enabled: bool = False
-    provider_profile: str = "auto"
-    model: str = ""
-    api_base: str | None = None
-    temperature: float = Field(default=0.0, ge=0.0, le=1.0)
-    grant_id: str | None = None
+    provider_profile: str = Field(default="auto", max_length=128)
+    model: str = Field(default="", max_length=256)
+    api_base: str | None = Field(default=None, max_length=2048)
+    temperature: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    grant_id: str | None = Field(default=None, max_length=128)
 
 
 class JudgeAuthorizationError(PermissionError):
@@ -225,6 +234,18 @@ def _extract_graph_sources(
                 cfg.get("table_name")
                 or ("default_table" if ntype == "lancedb_store" else "chunks")
             )
+            try:
+                table_name = validate_resource_id(table_name, label="table_name")
+            except ValueError as exc:
+                unpinned_nodes.append(
+                    {
+                        "node_id": node.id,
+                        "node_type": ntype,
+                        "side": side_label,
+                        "reason": f"Invalid table_name: {exc}",
+                    }
+                )
+                continue
             raw_uri = cfg.get("uri")
             resolved_uri = resolve_lancedb_uri(raw_uri, default_lancedb_uri=default_lancedb_uri)
             rec = store.get_index_record(table_name)
@@ -278,22 +299,38 @@ def _extract_graph_sources(
             }
             if raw_path:
                 try:
-                    p = Path(raw_path).expanduser().resolve()
+                    raw_p = Path(raw_path).expanduser()
+                    roots = collect_authorized_roots(store)
+                    reject_reparse_or_symlink(raw_p, check_ancestors_within=roots)
+                    p = raw_p.resolve(strict=True)
+                    if not is_path_within_roots(p, roots):
+                        raise PermissionError(f"Loader path is outside authorized roots: {raw_p}")
                     entries: list[tuple[str, int, int]] = []
                     if p.is_file():
-                        st = p.stat()
+                        st = os.lstat(p)
                         entries.append((p.name, int(st.st_size), int(st.st_mtime_ns)))
                     elif p.is_dir():
-                        for child in sorted(p.rglob("*")):
-                            if child.is_file():
-                                st = child.stat()
-                                entries.append(
-                                    (
-                                        str(child.relative_to(p)),
-                                        int(st.st_size),
-                                        int(st.st_mtime_ns),
+                        for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
+                            dirnames.sort()
+                            filenames.sort()
+                            dp = Path(dirpath)
+                            for fname in filenames:
+                                child = dp / fname
+                                try:
+                                    st = os.lstat(child)
+                                    if os.path.islink(child):
+                                        continue
+                                    entries.append(
+                                        (
+                                            str(child.relative_to(p)),
+                                            int(st.st_size),
+                                            int(st.st_mtime_ns),
+                                        )
                                     )
-                                )
+                                except OSError:
+                                    continue
+                                if len(entries) >= 5000:
+                                    break
                             if len(entries) >= 5000:
                                 break
                     if entries:
@@ -519,6 +556,7 @@ def validate_judge_grant(
     judge_grants: OrderedDict[str, dict[str, Any]],
     workflow_a_ref: str | None = None,
     workflow_b_ref: str | None = None,
+    consume: bool = False,
 ) -> dict[str, Any]:
     """Enforce backend-scoped grant when sending queries/context/outputs to external Judge."""
     info = inspect_judge_requirement(judge_config, store)
@@ -529,43 +567,51 @@ def validate_judge_grant(
     grant = judge_grants.get(grant_id) if grant_id else None
     now_mono = time.monotonic()
     if not grant or grant.get("expires_at_mono", 0.0) <= now_mono:
+        if grant_id and grant:
+            judge_grants.pop(grant_id, None)
         raise JudgeAuthorizationError(
             "External Judge evaluation requires Main-authorized data transfer grant.",
             info=info,
         )
     if grant.get("provider") != info.get("provider"):
         raise JudgeAuthorizationError("Judge grant provider mismatch.", info=info)
-    if grant.get("model") and grant.get("model") != info.get("resolved_model"):
+    if not grant.get("model") or grant.get("model") != info.get("resolved_model"):
         raise JudgeAuthorizationError("Judge grant model mismatch.", info=info)
-    if grant.get("resolved_origin") and grant.get("resolved_origin") != info.get(
-        "resolved_origin"
-    ):
+    if grant.get("resolved_origin") != info.get("resolved_origin"):
         raise JudgeAuthorizationError("Judge grant endpoint origin mismatch.", info=info)
     if (
-        grant.get("workflow_a_ref")
-        and workflow_a_ref
-        and grant["workflow_a_ref"] != workflow_a_ref
-    ) or (
-        grant.get("workflow_b_ref")
-        and workflow_b_ref
-        and grant["workflow_b_ref"] != workflow_b_ref
+        not grant.get("workflow_a_ref")
+        or not grant.get("workflow_b_ref")
+        or grant["workflow_a_ref"] != workflow_a_ref
+        or grant["workflow_b_ref"] != workflow_b_ref
     ):
         raise JudgeAuthorizationError("Judge grant workflow scope mismatch.", info=info)
+    if consume:
+        judge_grants.pop(grant_id, None)
     return info
+
+
+def _scrub_preview_str(text: str, runtime_secrets: dict[str, str]) -> str:
+    extra = list(runtime_secrets.values())
+    cleaned = scrub_log_text(redact_secrets(text, extra), extra)
+    if len(cleaned) > MAX_PREVIEW_STR:
+        return cleaned[:MAX_PREVIEW_STR] + f"... [+{len(cleaned) - MAX_PREVIEW_STR} chars]"
+    return cleaned
 
 
 def _bound_preview_value(
     val: Any,
     *,
     runtime_secrets: dict[str, str],
+    _depth: int = 0,
+    _max_depth: int = 16,
 ) -> Any:
+    if _depth >= _max_depth:
+        return "[... max depth ...]"
     if val is None or isinstance(val, (bool, int, float)):
         return val
     if isinstance(val, str):
-        cleaned = redact_secrets(val, list(runtime_secrets.values()))
-        if len(cleaned) > MAX_PREVIEW_STR:
-            return cleaned[:MAX_PREVIEW_STR] + f"... [+{len(cleaned) - MAX_PREVIEW_STR} chars]"
-        return cleaned
+        return _scrub_preview_str(val, runtime_secrets)
     if isinstance(val, list):
         bounded: list[Any] = []
         for idx, item in enumerate(val[:MAX_PREVIEW_CHUNKS]):
@@ -576,15 +622,32 @@ def _bound_preview_value(
                     item.get("source_spans") or loc.get("source_spans") or meta.get("source_spans")
                 )
                 entry: dict[str, Any] = {
-                    "chunk_id": item.get("chunk_id") or item.get("id") or f"chunk_{idx}",
-                    "asset_id": item.get("asset_id") or meta.get("asset_id"),
+                    "chunk_id": _scrub_preview_str(
+                        str(item.get("chunk_id") or item.get("id") or f"chunk_{idx}"),
+                        runtime_secrets,
+                    ),
+                    "asset_id": (
+                        _scrub_preview_str(
+                            str(item.get("asset_id") or meta.get("asset_id")), runtime_secrets
+                        )
+                        if (item.get("asset_id") or meta.get("asset_id")) is not None
+                        else None
+                    ),
                     "score": extract_chunk_score(item),
                     "text_preview": _bound_preview_value(
-                        item["text"], runtime_secrets=runtime_secrets
+                        item["text"],
+                        runtime_secrets=runtime_secrets,
+                        _depth=_depth + 1,
+                        _max_depth=_max_depth,
                     ),
                 }
                 if spans is not None:
-                    entry["source_spans"] = spans
+                    entry["source_spans"] = _bound_preview_value(
+                        spans,
+                        runtime_secrets=runtime_secrets,
+                        _depth=_depth + 1,
+                        _max_depth=_max_depth,
+                    )
                 page = item.get("page", loc.get("page", meta.get("page")))
                 if isinstance(page, int) and not isinstance(page, bool):
                     entry["page"] = page
@@ -595,14 +658,26 @@ def _bound_preview_value(
                     entry["end_ms"] = ems
                 bounded.append(entry)
             else:
-                bounded.append(_bound_preview_value(item, runtime_secrets=runtime_secrets))
+                bounded.append(
+                    _bound_preview_value(
+                        item,
+                        runtime_secrets=runtime_secrets,
+                        _depth=_depth + 1,
+                        _max_depth=_max_depth,
+                    )
+                )
         return bounded
     if isinstance(val, dict):
         return {
-            str(k): _bound_preview_value(v, runtime_secrets=runtime_secrets)
+            _scrub_preview_str(str(k), runtime_secrets): _bound_preview_value(
+                v,
+                runtime_secrets=runtime_secrets,
+                _depth=_depth + 1,
+                _max_depth=_max_depth,
+            )
             for k, v in list(val.items())[:25]
         }
-    return _bound_preview_value(str(val), runtime_secrets=runtime_secrets)
+    return _scrub_preview_str(str(val), runtime_secrets)
 
 
 def build_bounded_trace_previews(
@@ -617,13 +692,13 @@ def build_bounded_trace_previews(
         if isinstance(ins, str):
             try:
                 ins = json.loads(ins)
-            except Exception:
+            except (ValueError, RecursionError):
                 ins = {"raw": ins}
         outs = nr.get("outputs")
         if isinstance(outs, str):
             try:
                 outs = json.loads(outs)
-            except Exception:
+            except (ValueError, RecursionError):
                 outs = {"raw": outs}
         previews.append(
             {
@@ -633,7 +708,7 @@ def build_bounded_trace_previews(
                 "original_duration_ms": nr.get("original_duration_ms"),
                 "cache_hit": bool(nr.get("cache_hit", False)),
                 "error": (
-                    redact_secrets(str(nr["error"]), list(runtime_secrets.values()))
+                    _scrub_preview_str(str(nr["error"]), runtime_secrets)
                     if nr.get("error")
                     else None
                 ),
@@ -1222,6 +1297,9 @@ async def run_comparison_job(
     active_tasks: dict[str, asyncio.Task[Any]],
     cancelled_comparisons: set[str],
     check_trust_fn: Any,
+    approved_judge_origin: str | None = None,
+    approved_judge_provider: str | None = None,
+    approved_judge_model: str | None = None,
 ) -> None:
     """Execute a persisted immutable workflow comparison across all cases and trials."""
     cmp_row = store.get_comparison(comparison_id)
@@ -1269,6 +1347,18 @@ async def run_comparison_job(
 
     store.update_comparison_parent_status(comparison_id, status="running")
     cmp_short = comparison_id.replace("cmp_", "")[:12]
+
+    if check_trust_fn is not None:
+        for side_graph in (graph_a, graph_b):
+            untrusted = check_trust_fn(side_graph, workflow_id=None)
+            if untrusted is not None:
+                store.update_comparison_parent_status(
+                    comparison_id,
+                    status="failed",
+                    error="Comparison blocked: workflow contains unapproved privileged nodes.",
+                    mark_finished=True,
+                )
+                return
 
     corpus_consistent = bool(cmp_row.get("corpus_snapshot_consistent"))
     corpus_state = str(cmp_row.get("corpus_snapshot_state") or "unverified")
@@ -1482,21 +1572,41 @@ async def run_comparison_job(
 
             judge_result: dict[str, Any] | None = None
             if judge_cfg and judge_cfg.enabled:
-                judge_result = await evaluate_case_with_judge(
-                    query=query,
-                    expected_answer=expected,
-                    answer_a=rep_a["answer"],
-                    answer_b=rep_b["answer"],
-                    chunks_a=rep_a["chunks"],
-                    chunks_b=rep_b["chunks"],
-                    judge_config=judge_cfg.model_dump(mode="json"),
-                    resolve_provider_fn=lambda **kw: resolve_provider_connection_details(
-                        store=store,
-                        runtime_secrets=runtime_secrets,
-                        **kw,
-                    ),
-                    completion_fn=execute_litellm_completion,
-                )
+                judge_drift_err: str | None = None
+                try:
+                    live_jinfo = inspect_judge_requirement(judge_cfg, store)
+                    if approved_judge_origin is not None and (
+                        live_jinfo.get("resolved_origin") != approved_judge_origin
+                    ):
+                        judge_drift_err = "Judge origin changed after grant issuance"
+                    elif approved_judge_provider is not None and (
+                        live_jinfo.get("provider") != approved_judge_provider
+                    ):
+                        judge_drift_err = "Judge provider changed after grant issuance"
+                    elif approved_judge_model is not None and (
+                        live_jinfo.get("resolved_model") != approved_judge_model
+                    ):
+                        judge_drift_err = "Judge model changed after grant issuance"
+                except Exception as exc:
+                    judge_drift_err = f"Judge verification failed: {exc}"
+                if judge_drift_err:
+                    judge_result = {"status": "failed", "error": judge_drift_err}
+                else:
+                    judge_result = await evaluate_case_with_judge(
+                        query=query,
+                        expected_answer=expected,
+                        answer_a=rep_a["answer"],
+                        answer_b=rep_b["answer"],
+                        chunks_a=rep_a["chunks"],
+                        chunks_b=rep_b["chunks"],
+                        judge_config=judge_cfg.model_dump(mode="json"),
+                        resolve_provider_fn=lambda **kw: resolve_provider_connection_details(
+                            store=store,
+                            runtime_secrets=runtime_secrets,
+                            **kw,
+                        ),
+                        completion_fn=execute_litellm_completion,
+                    )
 
             op_a = _aggregate_side_operational(trials_a)
             op_b = _aggregate_side_operational(trials_b)

@@ -99,6 +99,8 @@ htmlcov/
 # ------------------------------------------------------------------------------
 .ragshell/
 lancedb/
+.lancedb.migrating.*
+*.migrating.*
 *.db
 *.db-wal
 *.db-shm
@@ -118,9 +120,12 @@ logs/
 *.dmp
 
 # ------------------------------------------------------------------------------
-# Local Tooling, Backups & Temporary Files
+# Local Tooling, Audit Outputs, Backups & Temporary Files
 # ------------------------------------------------------------------------------
 .stitch/
+security-audit-skill/
+*.sarif
+apps/desktop/dist-electron/
 *.bak
 *.tmp
 *.temp

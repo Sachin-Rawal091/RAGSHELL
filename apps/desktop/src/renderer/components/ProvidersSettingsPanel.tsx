@@ -10,18 +10,21 @@ import {
   RefreshCw,
   ShieldCheck,
   Trash2,
+  Upload,
 } from "lucide-react";
 import type { ProviderCatalogEntry, ProviderProfileRecord } from "../types";
 import {
-  deleteProviderProfile,
   deleteProviderSecret,
   discoverProviderModels,
+  importEnvFile,
   isKeychainAvailable,
   reloadEnvFile,
-  saveProviderProfile,
-  saveProviderSecret,
   testProviderConnection,
 } from "../api";
+import {
+  deleteProviderProfileAndSecret,
+  saveProviderProfileAndSecret,
+} from "../utils/providerSettingsActions";
 import {
   formatKeySourceBadge,
   isDirectBaseUrlProvider,
@@ -153,15 +156,16 @@ export const ProvidersSettingsPanel: React.FC<ProvidersSettingsPanelProps> = ({
     setIsSaving(true);
     setStatusMessage(null);
     try {
-      await saveProviderProfile(profileId, {
+      const { savedNewKey } = await saveProviderProfileAndSecret({
+        profileId,
         provider: effectiveProvider,
-        base_url: baseUrl.trim() || null,
-        secret_ref: secretRef,
+        baseUrl: baseUrl.trim() || null,
+        secretRef,
+        isLocal,
+        newApiKey: apiKeyInput,
+        previousProfile: creatingCustom ? null : activeProfile,
       });
-
-      const hadNewKey = Boolean(!isLocal && apiKeyInput.trim() && secretRef);
-      if (hadNewKey && secretRef) {
-        await saveProviderSecret(secretRef, apiKeyInput.trim());
+      if (savedNewKey) {
         setApiKeyInput("");
       }
 
@@ -171,7 +175,7 @@ export const ProvidersSettingsPanel: React.FC<ProvidersSettingsPanelProps> = ({
       await onCatalogUpdated();
       setStatusMessage({
         type: "ok",
-        text: `Saved '${profileId}' (${hadNewKey ? "with encrypted keychain key" : "profile updated"}).`,
+        text: `Saved '${profileId}' (${savedNewKey ? "with encrypted keychain key" : "profile updated"}).`,
       });
     } catch (err) {
       setStatusMessage({
@@ -211,10 +215,7 @@ export const ProvidersSettingsPanel: React.FC<ProvidersSettingsPanelProps> = ({
     setIsSaving(true);
     setStatusMessage(null);
     try {
-      if (activeProfile.secret_ref && keychainReady) {
-        await deleteProviderSecret(activeProfile.secret_ref).catch(() => {});
-      }
-      await deleteProviderProfile(activeProfile.id);
+      await deleteProviderProfileAndSecret(activeProfile);
       setSelectedId("ollama_local");
       await onCatalogUpdated();
       setStatusMessage({ type: "info", text: `Removed profile '${activeProfile.id}'.` });
@@ -315,6 +316,29 @@ export const ProvidersSettingsPanel: React.FC<ProvidersSettingsPanelProps> = ({
     }
   };
 
+  const handleImportEnv = async () => {
+    setIsReloadingEnv(true);
+    setStatusMessage(null);
+    try {
+      const res = await importEnvFile();
+      if (res.canceled) return;
+      await onCatalogUpdated();
+      setStatusMessage({
+        type: res.env_file ? "ok" : "info",
+        text: res.env_file
+          ? `Loaded allowlisted keys from ${res.env_file}`
+          : "No allowlisted keys loaded from selected file.",
+      });
+    } catch (err) {
+      setStatusMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setIsReloadingEnv(false);
+    }
+  };
+
   const baseUrlField = (
     <div className="rs-set-field">
       <label className="rs-set-field-label">
@@ -369,20 +393,32 @@ export const ProvidersSettingsPanel: React.FC<ProvidersSettingsPanelProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm"
-          disabled={isReloadingEnv}
-          onClick={handleReloadEnv}
-          title="Reload keys from project-root .env file"
-        >
-          <RefreshCw
-            size={12}
-            className={isReloadingEnv ? "ragshell-spin" : undefined}
-            aria-hidden="true"
-          />
-          <span>Reload .env</span>
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexShrink: 0 }}>
+          <button
+            type="button"
+            className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm"
+            disabled={isReloadingEnv}
+            onClick={handleImportEnv}
+            title="Select a .env file to load allowlisted provider keys into memory"
+          >
+            <Upload size={12} aria-hidden="true" />
+            <span>Import .env</span>
+          </button>
+          <button
+            type="button"
+            className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm"
+            disabled={isReloadingEnv}
+            onClick={handleReloadEnv}
+            title="Reload keys from project-root or currently loaded .env file"
+          >
+            <RefreshCw
+              size={12}
+              className={isReloadingEnv ? "ragshell-spin" : undefined}
+              aria-hidden="true"
+            />
+            <span>Reload .env</span>
+          </button>
+        </div>
       </div>
 
       {/* Two-panel Profile List + Detail Form */}

@@ -100,13 +100,17 @@ def test_resolve_provider_connection_blocks_key_exfiltration_to_unapproved_api_b
         base_url="https://proxy.corp.example.com",
         secret_ref="provider_key:corp_proxy",
     )
-    saved_conn = resolve_provider_connection(
-        provider_profile="corp_proxy",
-        model="gpt-4o-mini",
-        explicit_api_base="HTTPS://PROXY.CORP.EXAMPLE.COM:443/v1",
-        store=store,
-        runtime_secrets={"provider_key:corp_proxy": "sk-corp-123"},
-    )
+    with patch(
+        "engine.security.socket.getaddrinfo",
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    ):
+        saved_conn = resolve_provider_connection(
+            provider_profile="corp_proxy",
+            model="gpt-4o-mini",
+            explicit_api_base="HTTPS://PROXY.CORP.EXAMPLE.COM:443/v1",
+            store=store,
+            runtime_secrets={"provider_key:corp_proxy": "sk-corp-123"},
+        )
     assert saved_conn["api_key"] == "sk-corp-123"
 
     # 5. Plain HTTP off-loopback is rejected even on custom endpoints
@@ -149,16 +153,19 @@ async def test_probe_provider_models_blocks_ssrf_and_redirects():
         headers={"Location": "https://evil.example.com/steal"},
     )
 
-    async def _mock_get(self, url, **kwargs):
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _mock_stream(self, method, url, **kwargs):
         assert self.follow_redirects is False
-        return redirect_resp
+        yield redirect_resp
 
     with (
         patch(
             "engine.security.socket.getaddrinfo",
             return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
         ),
-        patch("httpx.AsyncClient.get", new=_mock_get),
+        patch("httpx.AsyncClient.stream", new=_mock_stream),
     ):
         res_redir = await probe_provider_models(
             provider="anthropic",

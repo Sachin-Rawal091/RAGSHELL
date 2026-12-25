@@ -235,9 +235,40 @@ async function syncAllSecretsToEngine(): Promise<void> {
   );
 }
 
+function sanitizeDialogText(raw: unknown, maxLen = 400): string {
+  const s = String(raw ?? "")
+    // Strip ASCII control chars (keep space) and Unicode bidi override controls
+    .replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, " ")
+    .trim();
+  return s.length > maxLen ? `${s.slice(0, maxLen)}...` : s;
+}
+
+function getEffectiveDevServerUrl(): string | undefined {
+  return !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined;
+}
+
+function hasSymlinkInAncestors(targetPath: string): boolean {
+  let current = path.resolve(targetPath);
+  while (true) {
+    try {
+      const st = fs.lstatSync(current);
+      if (st.isSymbolicLink()) return true;
+    } catch {
+      // path segment doesn't exist yet; continue upward
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return false;
+}
+
 function getProjectRoot(): string {
   if (!cachedProjectRoot) {
-    cachedProjectRoot = resolveProjectRoot([app.getAppPath(), __dirname], process.cwd());
+    cachedProjectRoot = resolveProjectRoot(
+      [app.getAppPath(), __dirname],
+      app.isPackaged ? app.getPath("userData") : process.cwd()
+    );
   }
   return cachedProjectRoot;
 }
@@ -330,9 +361,9 @@ function startEngine(): Promise<void> {
       command = venvPosixPython;
       args = ["-m", "engine.cli", ...cliArgs];
     } else {
-      command = "uv";
+      command = process.platform === "win32" ? "uv.exe" : "uv";
       args = ["run", "ragshell", ...cliArgs];
-      useShell = process.platform === "win32";
+      useShell = false;
     }
 
     await new Promise<void>((resolve, reject) => {
@@ -340,6 +371,8 @@ function startEngine(): Promise<void> {
       let settled = false;
       let stdoutBuf = "";
 
+      const userDataDir = app.getPath("userData");
+      const engineDbPath = path.join(userDataDir, "ragshell.db");
       // Arguments are static/internal only (never user-derived).
       // process.env is inherited so user-configured .env, Ollama, and proxy vars remain reachable.
       engineProcess = spawn(command, args, {
@@ -353,9 +386,14 @@ function startEngine(): Promise<void> {
           RAGSHELL_AUTH_TOKEN: engineToken,
           RAGSHELL_MAIN_SECRET: mainSecret,
           RAGSHELL_BOOT_NONCE: bootNonce,
-          RAGSHELL_DATA_DIR: app.getPath("userData"),
-          RAGSHELL_LEGACY_DB_PATH: path.join(projectRoot, "ragshell.db"),
-          RAGSHELL_LEGACY_LANCEDB_URI: path.join(projectRoot, ".ragshell", "lancedb"),
+          RAGSHELL_DATA_DIR: userDataDir,
+          RAGSHELL_DB_PATH: engineDbPath,
+          ...(!app.isPackaged
+            ? {
+                RAGSHELL_LEGACY_DB_PATH: path.join(projectRoot, "ragshell.db"),
+                RAGSHELL_LEGACY_LANCEDB_URI: path.join(projectRoot, ".ragshell", "lancedb"),
+              }
+            : {}),
           ...(bundledSdkPath ? { RAGSHELL_SDK_PATH: bundledSdkPath } : {}),
         },
       });
@@ -451,7 +489,7 @@ function startEngine(): Promise<void> {
 }
 
 function assertAuthorizedIpc(event: Electron.IpcMainInvokeEvent, channel: string): void {
-  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+  const devServerUrl = getEffectiveDevServerUrl();
   if (
     !isAuthorizedIpcSender(event.sender, mainWindow, devServerUrl) ||
     !event.senderFrame ||
@@ -481,7 +519,7 @@ function createWindow() {
   });
 
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+  const devServerUrl = getEffectiveDevServerUrl();
   mainWindow.webContents.on("will-navigate", (event, targetUrl) => {
     if (!isAllowedNavigationUrl(targetUrl, devServerUrl)) {
       event.preventDefault();
@@ -730,6 +768,19 @@ app.whenReady().then(() => {
       ? path.resolve(cleanPath)
       : path.resolve(getProjectRoot(), cleanPath);
 
+    if (hasSymlinkInAncestors(resolvedPreview)) {
+      throw new Error("Refusing to authorize a path containing symbolic links or junctions.");
+    }
+    let canonPath = resolvedPreview;
+    try {
+      canonPath = fs.realpathSync(resolvedPreview);
+    } catch {
+      throw new Error("Path does not exist or cannot be accessed.");
+    }
+    if (hasSymlinkInAncestors(canonPath)) {
+      throw new Error("Refusing to authorize canonical path containing symbolic links.");
+    }
+
     const parentWindow = resolveParentWindow(event.sender);
     if (!parentWindow) {
       return { approved: false };
@@ -741,13 +792,13 @@ app.whenReady().then(() => {
       cancelId: 1,
       title: "Authorize Typed Filesystem Path",
       message: `Allow Ragshell loaders to access this local ${kind}?`,
-      detail: `Path: ${resolvedPreview}`,
+      detail: `Path: ${sanitizeDialogText(canonPath, 1024)}`,
     });
     if (choice.response !== 0) {
       return { approved: false };
     }
-    await authorizePathInEngine(resolvedPreview, kind);
-    return { approved: true, pathCanon: resolvedPreview };
+    await authorizePathInEngine(canonPath, kind);
+    return { approved: true, pathCanon: canonPath };
   });
 
   // Encrypted OS keychain secrets management (safeStorage -> engine RAM)
@@ -769,7 +820,30 @@ app.whenReady().then(() => {
     if (typeof value !== "string" || value.trim().length === 0) {
       throw new Error("API key cannot be empty.");
     }
-    await getSecretStore().setSecretAsync(cleanRef, value.trim());
+    const store = getSecretStore();
+    const backendStatus = await store.getStorageBackendStatusAsync();
+    let allowWeakFallback = false;
+    if (backendStatus.isWeakFallback) {
+      const parentWindow = resolveParentWindow(event.sender);
+      if (!parentWindow) {
+        throw new Error("No active window to confirm weak secret storage fallback.");
+      }
+      const consent = await dialog.showMessageBox(parentWindow, {
+        type: "warning",
+        buttons: ["Store With Weak Fallback", "Cancel"],
+        defaultId: 1,
+        cancelId: 1,
+        title: "Weak Linux Secret Storage Detected",
+        message: `Your system keyring backend is '${sanitizeDialogText(backendStatus.backend, 64)}'.`,
+        detail:
+          "Secrets saved on this backend may be readable by other local processes running as your user. Continue only if you accept this risk.",
+      });
+      if (consent.response !== 0) {
+        throw new Error("Secret save canceled: weak secret storage not approved.");
+      }
+      allowWeakFallback = true;
+    }
+    await store.setSecretAsync(cleanRef, value.trim(), { allowWeakFallback });
     secretStoreError = null;
     await waitForEngineReady();
     await sendEngineJson(
@@ -797,6 +871,109 @@ app.whenReady().then(() => {
       { "X-Ragshell-Main-Secret": mainSecret }
     );
     return { ok: true };
+  });
+
+  ipcMain.handle("reload-env", async (event) => {
+    assertAuthorizedIpc(event, "reload-env");
+    await waitForEngineReady();
+    return await sendEngineJson(
+      "POST",
+      "/providers/reload-env",
+      {},
+      { "X-Ragshell-Main-Secret": mainSecret }
+    );
+  });
+
+  ipcMain.handle("import-env-file", async (event) => {
+    assertAuthorizedIpc(event, "import-env-file");
+    const parentWindow = resolveParentWindow(event.sender);
+    if (!parentWindow) {
+      throw new Error("No active application window for file picker.");
+    }
+    const result = await dialog.showOpenDialog(parentWindow, {
+      title: "Select .env File to Load Provider Keys",
+      defaultPath: getProjectRoot(),
+      properties: ["openFile"],
+      filters: [
+        { name: "Environment Files", extensions: ["env", "*"] },
+      ],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return { canceled: true, env_file: null, profiles: [] };
+    }
+    const selectedPath = result.filePaths[0];
+    if (hasSymlinkInAncestors(selectedPath)) {
+      throw new Error("Refusing to load a .env file containing symbolic links or junctions.");
+    }
+    const canonPath = fs.realpathSync(selectedPath);
+    const stat = fs.lstatSync(canonPath);
+    if (!stat.isFile() || stat.size > 256 * 1024) {
+      throw new Error("Selected .env file must be a regular file under 256 KiB.");
+    }
+    const choice = await dialog.showMessageBox(parentWindow, {
+      type: "question",
+      buttons: ["Load Allowlisted Keys", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      title: "Load .env File",
+      message: "Load allowlisted provider API keys from this file into Ragshell memory?",
+      detail: [
+        `File: ${sanitizeDialogText(canonPath, 1024)}`,
+        "Only allowlisted provider keys are loaded. Non-provider variables are ignored and no files on disk are modified.",
+      ].join("\n\n"),
+    });
+    if (choice.response !== 0) {
+      return { canceled: true, env_file: null, profiles: [] };
+    }
+    await waitForEngineReady();
+    return await sendEngineJson(
+      "POST",
+      "/providers/reload-env",
+      { env_path: canonPath },
+      { "X-Ragshell-Main-Secret": mainSecret }
+    );
+  });
+
+  ipcMain.handle("confirm-provider-origin", async (event, rawPayload: unknown) => {
+    assertAuthorizedIpc(event, "confirm-provider-origin");
+    if (!rawPayload || typeof rawPayload !== "object") {
+      throw new Error("Invalid confirm-provider-origin payload.");
+    }
+    const { profileId, payload } = rawPayload as {
+      profileId?: unknown;
+      payload?: unknown;
+    };
+    const cleanProfileId = typeof profileId === "string" ? profileId.trim() : "";
+    if (!cleanProfileId || !payload || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new Error("profileId and payload object are required.");
+    }
+    const parentWindow = resolveParentWindow(event.sender);
+    if (!parentWindow) {
+      return { approved: false };
+    }
+    const body = payload as Record<string, unknown>;
+    const providerLabel = sanitizeDialogText(body.provider ?? "(unchanged)", 80);
+    const apiBaseLabel = sanitizeDialogText(body.api_base ?? "(default)", 512);
+    const choice = await dialog.showMessageBox(parentWindow, {
+      type: "warning",
+      buttons: ["Approve Provider Endpoint", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      title: "Confirm Provider Endpoint Change",
+      message: `Allow profile '${sanitizeDialogText(cleanProfileId, 80)}' to send credentials/prompts to this endpoint?`,
+      detail: [`Provider: ${providerLabel}`, `API Base: ${apiBaseLabel}`].join("\n"),
+    });
+    if (choice.response !== 0) {
+      return { approved: false };
+    }
+    await waitForEngineReady();
+    const updated = await sendEngineJson(
+      "PUT",
+      `/providers/${encodeURIComponent(cleanProfileId)}`,
+      body,
+      { "X-Ragshell-Main-Secret": mainSecret }
+    );
+    return { approved: true, profile: updated };
   });
 
   ipcMain.handle("confirm-workflow-trust", async (event, rawPayload: unknown) => {
@@ -833,9 +1010,12 @@ app.whenReady().then(() => {
     const riskList = Array.isArray(previewObj.risks) ? previewObj.risks : [];
     const lines = riskList.slice(0, 8).map((r) => {
       const obj = (r && typeof r === "object" ? r : {}) as Record<string, unknown>;
-      return `• ${String(obj.node_id ?? "?")} (${String(obj.node_type ?? "?")}): ${String(
-        obj.reason ?? "privileged operation"
-      )}${obj.target ? ` -> ${String(obj.target)}` : ""}`;
+      return `• ${sanitizeDialogText(obj.node_id ?? "?", 80)} (${sanitizeDialogText(
+        obj.node_type ?? "?",
+        80
+      )}): ${sanitizeDialogText(obj.reason ?? "privileged operation", 200)}${
+        obj.target ? ` -> ${sanitizeDialogText(obj.target, 240)}` : ""
+      }`;
     });
 
     const parentWindow = resolveParentWindow(event.sender);
@@ -853,7 +1033,7 @@ app.whenReady().then(() => {
       detail: [
         lines.length > 0 ? lines.join("\n") : "• Privileged operations detected.",
         riskList.length > 8 ? `...and ${riskList.length - 8} more item(s).` : "",
-        `Trust hash: ${cleanHash.slice(0, 16)}...`,
+        `Trust hash: ${cleanHash}`,
       ]
         .filter(Boolean)
         .join("\n\n"),
@@ -997,10 +1177,21 @@ app.whenReady().then(() => {
         ttl_seconds: ttl,
         workflow_a_ref: wfAStr,
         workflow_b_ref: wfBStr,
+        expected_origin: typeof inspected.resolved_origin === "string" ? inspected.resolved_origin : null,
+        expected_provider: resolvedProviderStr,
+        expected_model: resolvedModelStr,
       },
       { "X-Ragshell-Main-Secret": mainSecret }
     );
     const obj = (res && typeof res === "object" ? res : {}) as Record<string, unknown>;
+    if (
+      (typeof inspected.resolved_origin === "string" &&
+        obj.resolved_origin !== inspected.resolved_origin) ||
+      obj.provider !== resolvedProviderStr ||
+      obj.model !== resolvedModelStr
+    ) {
+      throw new Error("Issued judge grant did not match the approved preview parameters.");
+    }
     return {
       approved: true,
       grant_id: typeof obj.grant_id === "string" ? obj.grant_id : undefined,
@@ -1038,13 +1229,13 @@ app.whenReady().then(() => {
     }
 
     const cmdStr = Array.isArray(targetWorker.command)
-      ? (targetWorker.command as unknown[]).map(String).join(" ")
+      ? JSON.stringify((targetWorker.command as unknown[]).map((p) => sanitizeDialogText(p, 240)))
       : "(custom command)";
     const secretRefs = Array.isArray(targetWorker.secret_refs)
-      ? (targetWorker.secret_refs as unknown[]).map(String)
+      ? (targetWorker.secret_refs as unknown[]).map((s) => sanitizeDialogText(s, 80))
       : [];
     const envPass = Array.isArray(targetWorker.env_passthrough)
-      ? (targetWorker.env_passthrough as unknown[]).map(String)
+      ? (targetWorker.env_passthrough as unknown[]).map((s) => sanitizeDialogText(s, 80))
       : [];
     const previewCommandHash = String(targetWorker.command_hash ?? "").trim().toLowerCase();
     if (!previewCommandHash) {
@@ -1055,22 +1246,23 @@ app.whenReady().then(() => {
       buttons: ["Approve & Launch Worker", "Cancel"],
       defaultId: 1,
       cancelId: 1,
-      title: `Approve External Worker (${cleanId})`,
+      title: `Approve External Worker (${sanitizeDialogText(cleanId, 80)})`,
       message: "Review the exact command and environment permissions before spawning external repo code.",
       detail: [
         `Command: ${cmdStr}`,
-        `Working Dir: ${String(targetWorker.cwd ?? targetWorker.repo_path ?? "(default)")}`,
+        `Working Dir: ${sanitizeDialogText(targetWorker.cwd ?? targetWorker.repo_path ?? "(default)", 512)}`,
         `Secret Refs: ${secretRefs.length > 0 ? secretRefs.join(", ") : "(none)"}`,
         `Env Passthrough: ${envPass.length > 0 ? envPass.join(", ") : "(none)"}`,
         `Proxy Env: ${targetWorker.allow_proxy_env ? "Enabled" : "Disabled"}`,
-        `Command Hash: ${previewCommandHash.slice(0, 16)}...`,
+        `Command Hash: ${previewCommandHash}`,
       ].join("\n"),
     });
     if (previewChoice.response !== 0) {
       throw new Error("Worker approval canceled.");
     }
 
-    let allowInstall = Boolean(installSdk);
+    // Always force install_sdk=false on first attempt; never trust renderer-supplied installSdk.
+    let allowInstall = false;
     let approveRes = await submitWorkerApproveAttempt(cleanId, allowInstall, previewCommandHash);
 
     if (
@@ -1120,6 +1312,17 @@ app.whenReady().then(() => {
     if (!repoPathStr) {
       throw new Error("repo_path is required for scaffolding.");
     }
+    if (/[\\/]/.test(fileStr) || fileStr.includes("..") || !/^[a-zA-Z0-9_.-]+\.py$/.test(fileStr)) {
+      throw new Error("Invalid scaffold filename; expected a simple .py filename.");
+    }
+    if (hasSymlinkInAncestors(repoPathStr)) {
+      throw new Error("Refusing to scaffold inside a path containing symbolic links.");
+    }
+    const canonRepoPath = fs.realpathSync(repoPathStr);
+    const cleanNodeId =
+      typeof node_id === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(node_id.trim())
+        ? node_id.trim()
+        : undefined;
     const parentWindow = resolveParentWindow(event.sender);
     if (!parentWindow) {
       throw new Error("No active application window for scaffold confirmation.");
@@ -1130,8 +1333,8 @@ app.whenReady().then(() => {
       defaultId: 1,
       cancelId: 1,
       title: "Scaffold Starter Worker File",
-      message: `Create starter adapter script "${fileStr}" inside target repository?`,
-      detail: `Target folder: ${repoPathStr}\n(Existing files will never be overwritten.)`,
+      message: `Create starter adapter script "${sanitizeDialogText(fileStr, 100)}" inside target repository?`,
+      detail: `Target folder: ${sanitizeDialogText(canonRepoPath, 512)}\n(Existing files will never be overwritten.)`,
     });
     if (choice.response !== 0) {
       throw new Error("Scaffold canceled.");
@@ -1141,9 +1344,9 @@ app.whenReady().then(() => {
       "POST",
       "/workers/scaffold",
       {
-        repo_path: repoPathStr,
+        repo_path: canonRepoPath,
         filename: fileStr,
-        node_id: typeof node_id === "string" ? node_id : undefined,
+        node_id: cleanNodeId,
         overwrite: false,
       },
       { "X-Ragshell-Main-Secret": mainSecret }

@@ -53,10 +53,17 @@ def main():
 @click.argument("graph_file", type=click.Path(exists=True, path_type=Path))
 @click.option("--input", "-i", "user_input", required=True, help="The query text.")
 @click.option("--db", "db_path", default=":memory:", help="SQLite database path.")
-def run(graph_file: Path, user_input: str, db_path: str) -> None:
+@click.option(
+    "--trust",
+    is_flag=True,
+    default=False,
+    help="Explicitly approve privileged nodes for this single execution only.",
+)
+def run(graph_file: Path, user_input: str, db_path: str, trust: bool) -> None:
     """Compile and run a graph JSON file."""
     from engine.executor import Executor
     from engine.graph import GraphDefinition
+    from engine.security import find_graph_security_risks
     from engine.store import RunStore
 
     # Load graph
@@ -64,7 +71,28 @@ def run(graph_file: Path, user_input: str, db_path: str) -> None:
     graph = GraphDefinition.model_validate(raw)
 
     registry = _default_registry()
+    builtin_ids = frozenset(m.id for m in registry.all_manifests())
     with RunStore(db_path) as store:
+        risks = find_graph_security_risks(
+            graph,
+            builtin_node_ids=builtin_ids,
+            store=store,
+            saved_untrusted=True,
+        )
+        if risks and not trust:
+            click.echo("Refusing to run untrusted workflow with privileged nodes:", err=True)
+            for risk in risks:
+                click.echo(
+                    f"  - {risk.get('node_id')} ({risk.get('node_type')}): "
+                    f"{risk.get('reason')} -> {risk.get('target')}",
+                    err=True,
+                )
+            click.echo(
+                "Re-run with --trust to approve these operations for this execution only.",
+                err=True,
+            )
+            sys.exit(2)
+
         executor = Executor(graph, registry, store)
 
         try:
@@ -100,6 +128,73 @@ def _warmup_runtime() -> None:
         pass
 
 
+@main.command("migrate-legacy")
+@click.option(
+    "--legacy-db",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Source legacy SQLite DB path.",
+)
+@click.option(
+    "--legacy-lancedb",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Source legacy LanceDB directory.",
+)
+@click.option("--db", "db_path", default=None, help="Destination SQLite database path override.")
+@click.option("--yes", is_flag=True, default=False, help="Skip interactive confirmation prompt.")
+def migrate_legacy(
+    legacy_db: Path | None,
+    legacy_lancedb: Path | None,
+    db_path: str | None,
+    yes: bool,
+) -> None:
+    """Explicitly preview and import a legacy SQLite/LanceDB store (resets trust approvals)."""
+    from engine.paths import migrate_legacy_data_if_needed, resolve_runtime_paths
+
+    paths = resolve_runtime_paths(db_override=db_path)
+    src_db = legacy_db or (
+        Path(os.environ["RAGSHELL_LEGACY_DB_PATH"])
+        if (os.environ.get("RAGSHELL_LEGACY_DB_PATH") or "").strip()
+        else None
+    )
+    src_lance = legacy_lancedb or (
+        Path(os.environ["RAGSHELL_LEGACY_LANCEDB_URI"])
+        if (os.environ.get("RAGSHELL_LEGACY_LANCEDB_URI") or "").strip()
+        else None
+    )
+    if src_db is None and src_lance is None:
+        click.echo(
+            "No legacy source specified. Pass --legacy-db and/or --legacy-lancedb.",
+            err=True,
+        )
+        sys.exit(2)
+
+    click.echo("Legacy data migration preview:")
+    if src_db is not None:
+        click.echo(f"  Source DB:          {src_db}")
+        click.echo(f"  Destination DB:     {paths.db_path}")
+    if src_lance is not None:
+        click.echo(f"  Source LanceDB:     {src_lance}")
+        click.echo(f"  Destination LanceDB:{paths.lancedb_uri}")
+    click.echo("  Existing non-empty destination data will NOT be overwritten.")
+    click.echo("  Imported workflow trust, worker approvals, and authorized paths will be reset.")
+
+    if not yes and not click.confirm("Proceed with legacy migration?", default=False):
+        click.echo("Migration cancelled.")
+        return
+
+    res = migrate_legacy_data_if_needed(
+        target_db_path=paths.db_path,
+        target_lancedb_uri=paths.lancedb_uri,
+        legacy_db_path=src_db,
+        legacy_lancedb_uri=src_lance,
+    )
+    click.echo(json.dumps(res, indent=2))
+    if res.get("error"):
+        sys.exit(1)
+
+
 @main.command()
 @click.option(
     "--port", "-p", default=8000, type=int, help="Port to bind server to (0 = ephemeral)."
@@ -132,6 +227,13 @@ def serve(
     if host not in ("127.0.0.1", "localhost", "::1"):
         click.echo("Error: Engine must bind to loopback address (127.0.0.1) only.", err=True)
         sys.exit(1)
+
+    if token:
+        click.echo(
+            "Warning: --token exposes the bearer secret in process listings; "
+            "prefer RAGSHELL_AUTH_TOKEN environment variable.",
+            err=True,
+        )
 
     boot_nonce = (os.environ.get("RAGSHELL_BOOT_NONCE") or "").strip() or None
     if require_boot_nonce and not boot_nonce:

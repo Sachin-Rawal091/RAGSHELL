@@ -27,9 +27,10 @@ from engine.contracts import PortType
 from engine.manifest import NodeCategory, NodeManifest, PortDef
 from engine.registry import RunContext
 from engine.security import (
+    normalize_origin,
     open_pinned_stream,
     redact_secrets,
-    resolve_secret_headers,
+    resolve_secret_headers_with_keys,
     validate_and_pin_url,
 )
 
@@ -41,14 +42,13 @@ __all__ = [
 ]
 
 _MAX_REDIRECT_HOPS = 3
-_SENSITIVE_REDIRECT_HEADERS = frozenset(
+_SAFE_REDIRECT_HEADERS = frozenset(
     {
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "x-api-key",
-        "x-goog-api-key",
-        "x-auth-token",
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "content-type",
+        "user-agent",
     }
 )
 
@@ -127,9 +127,17 @@ def _extract_json_path(data: Any, path: str) -> Any:
 _BODY_PLACEHOLDER_RE = re.compile(r'("?)(\{([A-Za-z_][A-Za-z0-9_]*)\})("?)')
 
 
-def _render_body_template(template: str, inputs: dict[str, Any]) -> str:
+def _render_body_template(
+    template: str,
+    inputs: dict[str, Any],
+    *,
+    content_type: str = "",
+) -> str:
     stripped = template.lstrip()
     is_json_body = stripped.startswith("{") or stripped.startswith("[")
+    ct_lower = (content_type or "").lower()
+    is_form = "application/x-www-form-urlencoded" in ct_lower
+    is_xml = "xml" in ct_lower
 
     def _sub(match: re.Match[str]) -> str:
         q_open, _full, key, q_close = match.groups()
@@ -141,6 +149,11 @@ def _render_body_template(template: str, inputs: dict[str, Any]) -> str:
             if q_open and q_close:
                 inner = json.dumps(val) if isinstance(val, (dict, list)) else str(val)
                 return json.dumps(inner)
+            if q_open or q_close:
+                # Embedded inside a larger JSON string literal: escape inner chars only.
+                raw_s = json.dumps(val) if isinstance(val, (dict, list)) else str(val)
+                escaped_inner = json.dumps(raw_s)[1:-1]
+                return f"{q_open}{escaped_inner}{q_close}"
             if isinstance(val, (dict, list, bool, int, float)):
                 return json.dumps(val)
             return json.dumps(str(val))
@@ -150,6 +163,16 @@ def _render_body_template(template: str, inputs: dict[str, Any]) -> str:
             if (has_val and isinstance(raw_val, (dict, list)))
             else str(raw_val)
         )
+        if is_form:
+            val_str = urllib.parse.quote_plus(val_str)
+        elif is_xml:
+            val_str = (
+                val_str.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace('"', "&quot;")
+                .replace("'", "&apos;")
+            )
         return f"{q_open}{val_str}{q_close}"
 
     return _BODY_PLACEHOLDER_RE.sub(_sub, template)
@@ -164,14 +187,17 @@ async def http_node_run(
 ) -> dict[str, Any]:
     """Execute an SSRF-safe, byte-capped HTTP request and map response to output port."""
     cfg = HTTPNodeConfig(**(config or {}))
-    headers, secret_values = resolve_secret_headers(cfg.headers_json, ctx.runtime_secrets)
+    headers, secret_values, secret_header_keys = resolve_secret_headers_with_keys(
+        cfg.headers_json, ctx.runtime_secrets
+    )
 
     method = cfg.method.upper()
     content: bytes | None = None
     if method != "GET":
-        rendered = _render_body_template(cfg.body_template, inputs)
+        ct_val = next((v for k, v in headers.items() if k.lower() == "content-type"), "")
+        rendered = _render_body_template(cfg.body_template, inputs, content_type=ct_val)
         content = rendered.encode("utf-8")
-        if not any(k.lower() == "content-type" for k in headers):
+        if not ct_val:
             stripped = rendered.lstrip()
             if stripped.startswith("{") or stripped.startswith("["):
                 headers["Content-Type"] = "application/json"
@@ -187,7 +213,7 @@ async def http_node_run(
             transport=_transport,
         ) as client:
             while True:
-                prev_parsed = urllib.parse.urlsplit(current_url)
+                prev_origin = normalize_origin(current_url)
                 ctx_mgr, resp = await open_pinned_stream(
                     client,
                     method,
@@ -210,18 +236,21 @@ async def http_node_run(
                                 f"HTTP redirect limit exceeded (max {_MAX_REDIRECT_HOPS})"
                             )
                         next_url = urllib.parse.urljoin(current_url, resp.headers["location"])
-                        next_parsed = urllib.parse.urlsplit(next_url)
-                        if (
-                            next_parsed.scheme.lower(),
-                            next_parsed.netloc.lower(),
-                        ) != (
-                            prev_parsed.scheme.lower(),
-                            prev_parsed.netloc.lower(),
-                        ):
+                        next_origin = normalize_origin(next_url)
+                        if next_origin is None:
+                            raise ValueError(f"Invalid redirect target URL: {next_url!r}")
+                        if prev_origin and prev_origin[0] == "https" and next_origin[0] != "https":
+                            raise PermissionError(
+                                "Blocked HTTPS-to-HTTP scheme downgrade on redirect"
+                            )
+                        if next_origin != prev_origin:
                             headers = {
                                 hk: hv
                                 for hk, hv in headers.items()
-                                if hk.lower() not in _SENSITIVE_REDIRECT_HEADERS
+                                if (
+                                    hk.lower() in _SAFE_REDIRECT_HEADERS
+                                    and hk.lower() not in secret_header_keys
+                                )
                             }
                         current_url = next_url
                         hops += 1
@@ -239,19 +268,27 @@ async def http_node_run(
                                 f"HTTP response exceeded max_response_bytes "
                                 f"({cfg.max_response_bytes})"
                             )
-                    raw_text = bytes(buf).decode("utf-8", errors="replace")
+                    raw_text = redact_secrets(
+                        bytes(buf).decode("utf-8", errors="replace"),
+                        secret_values,
+                    )
                     break
                 finally:
                     await ctx_mgr.__aexit__(None, None, None)
     except httpx.HTTPStatusError as exc:
         msg = redact_secrets(str(exc), secret_values)
-        raise httpx.HTTPStatusError(msg, request=exc.request, response=exc.response) from None
+        sanitized_req = httpx.Request(exc.request.method, str(exc.request.url))
+        sanitized_resp = httpx.Response(exc.response.status_code, request=sanitized_req)
+        raise httpx.HTTPStatusError(msg, request=sanitized_req, response=sanitized_resp) from None
     except httpx.RequestError as exc:
         msg = redact_secrets(str(exc), secret_values)
-        req = getattr(exc, "_request", None)
-        raise type(exc)(msg, request=req) from None
+        raise RuntimeError(msg) from None
     except Exception as exc:
-        raise type(exc)(redact_secrets(str(exc), secret_values)) from None
+        msg = redact_secrets(str(exc), secret_values)
+        try:
+            raise type(exc)(msg) from None
+        except TypeError:
+            raise RuntimeError(msg) from None
 
     extracted: Any = raw_text
     try:

@@ -5,6 +5,7 @@ LangChain and LangGraph must NEVER be imported here (D8).
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any, Literal
 
@@ -34,6 +35,7 @@ class RouterNodeConfig(BaseModel):
     min_relevance_score: float = Field(default=0.5, ge=0.0, le=1.0)
     pattern: str = Field(
         default="",
+        max_length=256,
         description="Substring or regex pattern used by contains_text / regex_match rules",
     )
     threshold: float = Field(default=0.5)
@@ -84,9 +86,26 @@ async def router_node_run(
         if not cfg.pattern:
             matched = False
         else:
-            compiled = re.compile(cfg.pattern, flags=re.IGNORECASE)
-            haystack = query + "\n" + "\n".join(str(c.get("text", "")) for c in context)
-            matched = compiled.search(haystack) is not None
+            haystack = (query + "\n" + "\n".join(str(c.get("text", "")) for c in context))[:65_536]
+
+            def _run_regex() -> bool:
+                try:
+                    import regex as _rx
+
+                    return (
+                        _rx.compile(cfg.pattern, flags=_rx.IGNORECASE).search(
+                            haystack, timeout=0.5
+                        )
+                        is not None
+                    )
+                except ImportError:
+                    compiled = re.compile(cfg.pattern, flags=re.IGNORECASE)
+                    return compiled.search(haystack) is not None
+
+            try:
+                matched = await asyncio.to_thread(_run_regex)
+            except TimeoutError as exc:
+                raise ValueError(f"router_node regex_match timed out: {exc}") from exc
 
     if matched:
         return {

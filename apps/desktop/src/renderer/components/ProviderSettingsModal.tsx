@@ -9,6 +9,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import type {
@@ -16,15 +17,17 @@ import type {
   ProviderProfileRecord,
 } from "../types";
 import {
-  deleteProviderProfile,
   deleteProviderSecret,
   discoverProviderModels,
+  importEnvFile,
   isKeychainAvailable,
   reloadEnvFile,
-  saveProviderProfile,
-  saveProviderSecret,
   testProviderConnection,
 } from "../api";
+import {
+  deleteProviderProfileAndSecret,
+  saveProviderProfileAndSecret,
+} from "../utils/providerSettingsActions";
 import {
   formatKeySourceBadge,
   isDirectBaseUrlProvider,
@@ -178,14 +181,16 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
     setIsSaving(true);
     setStatusMessage(null);
     try {
-      await saveProviderProfile(profileId, {
+      const { savedNewKey } = await saveProviderProfileAndSecret({
+        profileId,
         provider: effectiveProvider,
-        base_url: baseUrl.trim() || null,
-        secret_ref: secretRef,
+        baseUrl: baseUrl.trim() || null,
+        secretRef,
+        isLocal,
+        newApiKey: apiKeyInput,
+        previousProfile: creatingCustom ? null : activeProfile,
       });
-
-      if (!isLocal && apiKeyInput.trim() && secretRef) {
-        await saveProviderSecret(secretRef, apiKeyInput.trim());
+      if (savedNewKey) {
         setApiKeyInput("");
       }
 
@@ -195,7 +200,7 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
       await onCatalogUpdated();
       setStatusMessage({
         type: "ok",
-        text: `Saved '${profileId}' (${apiKeyInput.trim() ? "with encrypted keychain key" : "profile updated"}).`,
+        text: `Saved '${profileId}' (${savedNewKey ? "with encrypted keychain key" : "profile updated"}).`,
       });
     } catch (err) {
       setStatusMessage({
@@ -235,10 +240,7 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
     setIsSaving(true);
     setStatusMessage(null);
     try {
-      if (activeProfile.secret_ref && keychainReady) {
-        await deleteProviderSecret(activeProfile.secret_ref).catch(() => {});
-      }
-      await deleteProviderProfile(activeProfile.id);
+      await deleteProviderProfileAndSecret(activeProfile);
       setSelectedId("ollama_local");
       await onCatalogUpdated();
       setStatusMessage({ type: "info", text: `Removed profile '${activeProfile.id}'.` });
@@ -343,6 +345,29 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
     }
   };
 
+  const handleImportEnv = async () => {
+    setIsReloadingEnv(true);
+    setStatusMessage(null);
+    try {
+      const res = await importEnvFile();
+      if (res.canceled) return;
+      await onCatalogUpdated();
+      setStatusMessage({
+        type: res.env_file ? "ok" : "info",
+        text: res.env_file
+          ? `Loaded allowlisted keys from ${res.env_file}`
+          : "No allowlisted keys loaded from selected file.",
+      });
+    } catch (err) {
+      setStatusMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setIsReloadingEnv(false);
+    }
+  };
+
   return (
     <div
       style={{
@@ -407,9 +432,31 @@ export const ProviderSettingsModal: React.FC<ProviderSettingsModalProps> = ({
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
             <button
               type="button"
+              onClick={handleImportEnv}
+              disabled={isReloadingEnv}
+              title="Select a .env file to load allowlisted provider keys into memory"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "5px",
+                padding: "5px 10px",
+                backgroundColor: "var(--border-subtle)",
+                color: "var(--text-primary)",
+                border: "1px solid color-mix(in srgb, var(--text-secondary) 55%, var(--border-subtle))",
+                borderRadius: "6px",
+                fontSize: "11px",
+                fontWeight: 600,
+                cursor: isReloadingEnv ? "wait" : "pointer",
+              }}
+            >
+              <Upload size={12} />
+              Import .env
+            </button>
+            <button
+              type="button"
               onClick={handleReloadEnv}
               disabled={isReloadingEnv}
-              title="Reload keys from project-root .env file"
+              title="Reload keys from project-root or currently loaded .env file"
               style={{
                 display: "flex",
                 alignItems: "center",

@@ -666,7 +666,9 @@ class TestScoringAndBlindJudge:
         assert r1["winner"] == "a"
         assert r2["label_mapping"] == {"X": "b", "Y": "a"}
         assert r2["winner"] == "b"  # Blind X win mapped back to B!
-        assert "<untrusted_data>" in captured_messages[0][1]["content"]
+        import re as _re
+
+        assert _re.search(r"<untrusted_data_[a-f0-9]+>", captured_messages[0][1]["content"])
 
         # Malformed JSON triggers fallback notice without silent switch
         async def mock_complete_bad(**kwargs):
@@ -1073,7 +1075,12 @@ class TestComparisonApiAndEndToEnd:
             grant_resp = client.post(
                 "/internal/judge-grants",
                 headers=_main_headers(),
-                json={"provider_profile": "openai", "model": "gpt-4o-mini"},
+                json={
+                    "provider_profile": "openai",
+                    "model": "gpt-4o-mini",
+                    "workflow_a_ref": "saved:wf_ja",
+                    "workflow_b_ref": "saved:wf_jb",
+                },
             )
             assert grant_resp.status_code == 200
             gid = grant_resp.json()["grant_id"]
@@ -2070,9 +2077,7 @@ class TestDualVerdictsAndRecommendationV2:
 
     def test_flaky_calls_on_every_case_do_not_block_run_and_n1_stays_inconclusive(self):
         # Every case has 1/5 failed trials on both sides (16/20 finished each) -> NOT both_failed!
-        flaky = [
-            self._case(f"f{i}", 40.0, 70.0, failed_a=1, failed_b=1) for i in range(5)
-        ]
+        flaky = [self._case(f"f{i}", 40.0, 70.0, failed_a=1, failed_b=1) for i in range(5)]
         vf = synthesize_comparison_verdict(
             case_results=flaky,
             corpus_snapshot_consistent=True,

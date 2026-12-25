@@ -49,7 +49,7 @@ class LiteLLMConfig(BaseModel):
         description="Optional endpoint override (e.g. http://127.0.0.1:11434 for Ollama)",
     )
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
-    max_tokens: int | None = Field(default=None)
+    max_tokens: int | None = Field(default=None, ge=1, le=65536)
     streaming: bool = Field(default=True, description="Stream tokens to UI in real time")
     timeout_seconds: float = Field(
         default=300.0,

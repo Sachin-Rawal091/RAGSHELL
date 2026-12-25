@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -325,7 +325,13 @@ class TestServerProviderAndSecretEndpoints:
                 ]
             },
         )
-        with patch("httpx.AsyncClient.get", new=AsyncMock(return_value=fake_resp)):
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def _fake_stream(self, method, url, **kwargs):
+            yield fake_resp
+
+        with patch("httpx.AsyncClient.stream", new=_fake_stream):
             test_res = client.post(
                 "/providers/test",
                 json={"provider": "gemini", "profile_id": "gemini_cloud"},

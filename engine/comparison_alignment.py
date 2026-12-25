@@ -46,14 +46,18 @@ def _node_role(node_type: str) -> str:
     return _COMPATIBLE_ROLES.get(node_type, f"type:{node_type}")
 
 
-def _sanitize_cfg(cfg: dict[str, Any] | None) -> dict[str, Any]:
+def _sanitize_cfg(
+    cfg: dict[str, Any] | None, *, _depth: int = 0, _max_depth: int = 16
+) -> dict[str, Any]:
+    if _depth >= _max_depth:
+        return {"__truncated__": "max_depth"}
     out: dict[str, Any] = {}
     for k, v in (cfg or {}).items():
         low = str(k).lower()
         if any(part in low for part in _SENSITIVE_CFG_KEY_PARTS):
             out[k] = "[REDACTED]" if v else v
         elif isinstance(v, dict):
-            out[k] = _sanitize_cfg(v)
+            out[k] = _sanitize_cfg(v, _depth=_depth + 1, _max_depth=_max_depth)
         else:
             out[k] = v
     return out
@@ -81,7 +85,7 @@ def compute_cycle_safe_order(
         if e.source_node in adj and e.target_node in adj:
             adj[e.source_node].append(e.target_node)
 
-    # Tarjan SCC
+    # Iterative Tarjan SCC (avoids Python RecursionError on large graphs)
     index_counter = 0
     indices: dict[str, int] = {}
     lowlink: dict[str, int] = {}
@@ -89,34 +93,45 @@ def compute_cycle_safe_order(
     stack: list[str] = []
     sccs: list[list[str]] = []
 
-    def _strongconnect(v: str) -> None:
-        nonlocal index_counter
-        indices[v] = index_counter
-        lowlink[v] = index_counter
+    for start_nid in sorted(nodes_by_id.keys(), key=_pos_key):
+        if start_nid in indices:
+            continue
+        indices[start_nid] = index_counter
+        lowlink[start_nid] = index_counter
         index_counter += 1
-        stack.append(v)
-        on_stack.add(v)
-
-        for w in sorted(adj.get(v, ()), key=_pos_key):
-            if w not in indices:
-                _strongconnect(w)
-                lowlink[v] = min(lowlink[v], lowlink[w])
-            elif w in on_stack:
-                lowlink[v] = min(lowlink[v], indices[w])
-
-        if lowlink[v] == indices[v]:
-            comp: list[str] = []
-            while True:
-                w = stack.pop()
-                on_stack.remove(w)
-                comp.append(w)
-                if w == v:
-                    break
-            sccs.append(comp)
-
-    for nid in sorted(nodes_by_id.keys(), key=_pos_key):
-        if nid not in indices:
-            _strongconnect(nid)
+        stack.append(start_nid)
+        on_stack.add(start_nid)
+        call_stack: list[tuple[str, list[str], int]] = [
+            (start_nid, sorted(adj.get(start_nid, ()), key=_pos_key), 0)
+        ]
+        while call_stack:
+            v, neighbors, n_idx = call_stack[-1]
+            if n_idx < len(neighbors):
+                w = neighbors[n_idx]
+                call_stack[-1] = (v, neighbors, n_idx + 1)
+                if w not in indices:
+                    indices[w] = index_counter
+                    lowlink[w] = index_counter
+                    index_counter += 1
+                    stack.append(w)
+                    on_stack.add(w)
+                    call_stack.append((w, sorted(adj.get(w, ()), key=_pos_key), 0))
+                elif w in on_stack:
+                    lowlink[v] = min(lowlink[v], indices[w])
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    lowlink[parent] = min(lowlink[parent], lowlink[v])
+                if lowlink[v] == indices[v]:
+                    comp: list[str] = []
+                    while True:
+                        w = stack.pop()
+                        on_stack.remove(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    sccs.append(comp)
 
     comp_of: dict[str, int] = {}
     for cid, comp in enumerate(sccs):
@@ -755,33 +770,46 @@ def _find_cycle_groups(graph: GraphDefinition) -> list[list[str]]:
     stack: list[str] = []
     cycles: list[list[str]] = []
 
-    def _tarjan(v: str) -> None:
-        nonlocal index_counter
-        indices[v] = index_counter
-        lowlink[v] = index_counter
+    for start_nid in sorted(adj):
+        if start_nid in indices:
+            continue
+        indices[start_nid] = index_counter
+        lowlink[start_nid] = index_counter
         index_counter += 1
-        stack.append(v)
-        on_stack.add(v)
-        for w in adj.get(v, ()):
-            if w not in indices:
-                _tarjan(w)
-                lowlink[v] = min(lowlink[v], lowlink[w])
-            elif w in on_stack:
-                lowlink[v] = min(lowlink[v], indices[w])
-        if lowlink[v] == indices[v]:
-            comp: list[str] = []
-            while True:
-                w = stack.pop()
-                on_stack.discard(w)
-                comp.append(w)
-                if w == v:
-                    break
-            if len(comp) > 1 or (len(comp) == 1 and comp[0] in adj.get(comp[0], ())):
-                cycles.append(sorted(comp))
-
-    for nid in sorted(adj):
-        if nid not in indices:
-            _tarjan(nid)
+        stack.append(start_nid)
+        on_stack.add(start_nid)
+        call_stack: list[tuple[str, list[str], int]] = [
+            (start_nid, sorted(adj.get(start_nid, ())), 0)
+        ]
+        while call_stack:
+            v, neighbors, n_idx = call_stack[-1]
+            if n_idx < len(neighbors):
+                w = neighbors[n_idx]
+                call_stack[-1] = (v, neighbors, n_idx + 1)
+                if w not in indices:
+                    indices[w] = index_counter
+                    lowlink[w] = index_counter
+                    index_counter += 1
+                    stack.append(w)
+                    on_stack.add(w)
+                    call_stack.append((w, sorted(adj.get(w, ())), 0))
+                elif w in on_stack:
+                    lowlink[v] = min(lowlink[v], indices[w])
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    lowlink[parent] = min(lowlink[parent], lowlink[v])
+                if lowlink[v] == indices[v]:
+                    comp: list[str] = []
+                    while True:
+                        w = stack.pop()
+                        on_stack.discard(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    if len(comp) > 1 or (len(comp) == 1 and comp[0] in adj.get(comp[0], ())):
+                        cycles.append(sorted(comp))
     return sorted(cycles)
 
 

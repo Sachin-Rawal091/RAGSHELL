@@ -208,7 +208,9 @@ async def bm25_retriever_run(
     query_items = tuple(query_counts.items())
     query_terms = tuple(query_counts.keys())
 
-    # Track per-query-term postings only; use C-level list.count() to avoid per-token Python loops
+    # Track per-query-term postings only; count each document's tokens once in O(T + Q)
+    from collections import Counter
+
     postings: dict[str, list[tuple[int, int]]] = {qt: [] for qt in query_terms}
     doc_lengths = [0] * n_docs
     total_len = 0
@@ -223,8 +225,9 @@ async def bm25_retriever_run(
         dl = len(tokens)
         doc_lengths[doc_idx] = dl
         total_len += dl
+        tf_map = Counter(tokens)
         for qt in query_terms:
-            tf = tokens.count(qt)
+            tf = tf_map.get(qt, 0)
             if tf:
                 postings[qt].append((doc_idx, tf))
 
@@ -556,6 +559,7 @@ class QueryTransformConfig(BaseModel):
     )
     expansion_terms: list[str] = Field(
         default_factory=list,
+        max_length=50,
         description=(
             "Explicit domain terms/phrases deduplicated and applied by 'expand' in both modes"
         ),
@@ -1114,6 +1118,8 @@ async def query_transform_run(
     except Exception as exc:
         if cfg.execution_mode != "auto":
             raise
+        from engine.logging_config import safe_error_summary
+
         reason = "invalid_output" if isinstance(exc, ValueError) else "llm_error"
         ctx.emit(
             RunEvent(
@@ -1124,7 +1130,7 @@ async def query_transform_run(
                     "technique": cfg.technique,
                     "model": effective_model,
                     "reason": reason,
-                    "error": str(exc)[:200],
+                    "error": safe_error_summary(exc, max_len=200),
                 },
             )
         )

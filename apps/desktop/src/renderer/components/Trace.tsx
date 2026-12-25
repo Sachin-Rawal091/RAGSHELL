@@ -19,6 +19,7 @@ import {
   buildTraceModel,
   formatTraceDuration,
   getDefaultExpandedNodeIds,
+  redactClientText,
   type TraceNodeRow,
 } from "../utils/traceEventModel";
 
@@ -39,11 +40,11 @@ export interface TraceProps {
 
 function formatPreviewValue(val: unknown): string {
   if (val === undefined || val === null) return "";
-  if (typeof val === "string") return val;
+  if (typeof val === "string") return redactClientText(val);
   try {
-    return JSON.stringify(val, null, 2);
+    return redactClientText(JSON.stringify(val, null, 2));
   } catch {
-    return String(val);
+    return redactClientText(String(val));
   }
 }
 

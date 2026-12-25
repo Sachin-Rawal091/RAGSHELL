@@ -24,6 +24,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
 
       - name: Set up uv
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
@@ -50,7 +52,7 @@ jobs:
           uv export --frozen --no-emit-project -o "${RUNNER_TEMP}/req.txt"
           # Temporary ignores only for unpatched upstream orjson==3.13.0 advisories
           # (transitive via langgraph-sdk / langsmith; no fix released on PyPI yet).
-          uvx pip-audit -r "${RUNNER_TEMP}/req.txt" --no-deps --disable-pip \
+          uvx --from pip-audit==2.9.0 pip-audit -r "${RUNNER_TEMP}/req.txt" --no-deps --disable-pip \
             --ignore-vuln PYSEC-2026-4403 \
             --ignore-vuln PYSEC-2026-4404 \
             --ignore-vuln PYSEC-2026-4405 \
@@ -69,6 +71,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -88,6 +92,6 @@ jobs:
           npm run build
           npm run build:electron
 
-      - name: Audit production desktop dependencies
+      - name: Audit desktop dependencies
         if: matrix.os == 'ubuntu-latest'
-        run: npm audit --omit=dev --audit-level=high
+        run: npm audit --audit-level=high

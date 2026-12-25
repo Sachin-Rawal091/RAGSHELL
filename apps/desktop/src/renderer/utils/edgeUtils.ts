@@ -35,6 +35,17 @@ function isManifestObject(value: unknown): value is NodeManifest {
   );
 }
 
+export function lookupManifest(
+  manifests: Record<string, NodeManifest>,
+  id: string | null | undefined
+): NodeManifest | null {
+  if (!id || typeof id !== "string" || !Object.prototype.hasOwnProperty.call(manifests, id)) {
+    return null;
+  }
+  const candidate = manifests[id];
+  return isManifestObject(candidate) ? candidate : null;
+}
+
 /**
  * Resolves the NodeManifest for a ReactFlow node from the manifests map or inline node data.
  */
@@ -47,12 +58,13 @@ export function getNodeManifest(
   }
 
   const data = node.data as Record<string, unknown>;
-  if (typeof data.manifestId === "string" && manifests[data.manifestId]) {
-    return manifests[data.manifestId];
+  if (typeof data.manifestId === "string") {
+    const matched = lookupManifest(manifests, data.manifestId);
+    if (matched) return matched;
   }
 
   if (isManifestObject(data.manifest)) {
-    return manifests[data.manifest.id] ?? data.manifest;
+    return lookupManifest(manifests, data.manifest.id) ?? data.manifest;
   }
 
   return null;

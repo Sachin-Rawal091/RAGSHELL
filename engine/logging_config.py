@@ -18,8 +18,16 @@ LOG_BACKUP_COUNT = 5
 _SECRET_PATTERN_RE = re.compile(
     r"(?i)"
     r"("
-    r"(?:authorization:\s*bearer\s+|bearer\s+|x-api-key:\s*|x-ragshell-main-secret:\s*|"
-    r"(?:api[_-]?key|token|secret)\s*[=:]\s*)([^\s\"',;}{]+)"
+    r"(?:"
+    r"authorization[\"']?\s*:\s*[\"']?(?:bearer|basic)\s+|"
+    r"bearer\s+|"
+    r"(?:set-)?cookie[\"']?\s*:\s*[\"']?|"
+    r"x-api-key[\"']?\s*:\s*[\"']?|"
+    r"x-goog-api-key[\"']?\s*:\s*[\"']?|"
+    r"x-ragshell-main-secret[\"']?\s*:\s*[\"']?|"
+    r"[\"']?(?:api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|ws[_-]?ticket|token|secret|password|credential)[\"']?\s*[=:]\s*[\"']?"
+    r")([^\s\"',;}{&]+)"
     r"|"
     r"\b(?:sk-[a-zA-Z0-9_-]{8,}|gsk_[a-zA-Z0-9_-]{8,}|AIza[a-zA-Z0-9_-]{8,})\b"
     r")"
@@ -115,6 +123,20 @@ def scrub_log_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
     if isinstance(extra_secrets, tuple) and _SORTED_SECRET_CACHE[1] is extra_secrets:
         return _scrub_prepared(text, extra_secrets)
     return _scrub_prepared(text, _sorted_unique_secrets(extra_secrets))
+
+
+def safe_error_summary(
+    exc_or_text: Any,
+    extra_secrets: Iterable[str] = (),
+    *,
+    max_len: int = 320,
+) -> str:
+    """Scrub secrets from the full text FIRST, then truncate to *max_len* characters."""
+    raw = str(exc_or_text)
+    scrubbed = scrub_log_text(raw, extra_secrets)
+    if max_len > 0 and len(scrubbed) > max_len:
+        return scrubbed[: max(0, max_len - 3)] + "..."
+    return scrubbed
 
 
 class SecretRedactingFilter(logging.Filter):

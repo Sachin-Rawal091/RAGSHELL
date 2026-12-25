@@ -11,12 +11,16 @@ LangChain and LangGraph must NEVER be imported here (D8).
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from typing import Any
 
 from engine.graph import GraphDefinition
 from engine.manifest import PortDef
 from engine.registry import NodeRegistry
+
+MAX_GRAPH_NODES = 200
+MAX_GRAPH_EDGES = 1000
+_RESERVED_NODE_IDS = frozenset({"__start__", "__end__"})
 
 
 class GraphValidationError(Exception):
@@ -37,9 +41,29 @@ def validate_graph(graph: GraphDefinition, registry: NodeRegistry) -> None:
     """
     errors: list[str] = []
 
-    # --- 1. Unknown node types ------------------------------------------------
+    if len(graph.nodes) > MAX_GRAPH_NODES:
+        raise GraphValidationError(
+            [f"Graph has {len(graph.nodes)} nodes; maximum allowed is {MAX_GRAPH_NODES}"]
+        )
+    if len(graph.edges) > MAX_GRAPH_EDGES:
+        raise GraphValidationError(
+            [f"Graph has {len(graph.edges)} edges; maximum allowed is {MAX_GRAPH_EDGES}"]
+        )
+
+    # --- 1. Unknown node types & ID validity ----------------------------------
+    seen_ids: set[str] = set()
     node_manifests: dict[str, object] = {}  # node instance id → manifest
     for gnode in graph.nodes:
+        if not gnode.id or not str(gnode.id).strip():
+            errors.append("Node ID must not be empty")
+            continue
+        if gnode.id in _RESERVED_NODE_IDS:
+            errors.append(f"Node ID '{gnode.id}' is reserved")
+            continue
+        if gnode.id in seen_ids:
+            errors.append(f"Duplicate node ID '{gnode.id}'")
+            continue
+        seen_ids.add(gnode.id)
         if gnode.type not in registry:
             errors.append(f"Node '{gnode.id}': unknown node type '{gnode.type}'")
         else:
@@ -130,10 +154,10 @@ def _find_cycle_nodes(node_ids: set[str], edges: list[tuple[str, str]]) -> list[
             adj[src].add(tgt)
             in_degree[tgt] += 1
 
-    queue = [nid for nid, deg in in_degree.items() if deg == 0]
+    queue = deque(nid for nid, deg in in_degree.items() if deg == 0)
     visited = 0
     while queue:
-        nid = queue.pop(0)
+        nid = queue.popleft()
         visited += 1
         for neighbour in adj.get(nid, set()):
             in_degree[neighbour] -= 1
@@ -213,9 +237,9 @@ def _check_cycles_and_loops(
         nid for nid in non_loop_ids if all(e.target_node != nid for e in graph.edges)
     ]
     reachable_from_root: set[str] = set()
-    bfs = list(root_candidates)
+    bfs = deque(root_candidates)
     while bfs:
-        cur = bfs.pop(0)
+        cur = bfs.popleft()
         if cur in reachable_from_root:
             continue
         reachable_from_root.add(cur)

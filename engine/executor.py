@@ -766,10 +766,17 @@ class Executor:
             )
             raise
         except Exception as exc:
+            from engine.logging_config import scrub_log_text
+
             wall_ms = (time.perf_counter() - run_t0) * 1000.0
             self._store.finish_run(active_run_id, status="error", wall_ms=wall_ms)
             run_finalized = True
-            _emit(RunEvent(type=RunEventType.ERROR, data=str(exc)))
+            secret_vals = (
+                list(self._runtime_secrets.values())
+                if isinstance(self._runtime_secrets, dict)
+                else ()
+            )
+            _emit(RunEvent(type=RunEventType.ERROR, data=scrub_log_text(str(exc), secret_vals)))
             _emit(
                 RunEvent(
                     type=RunEventType.FINISHED,

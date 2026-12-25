@@ -97,6 +97,7 @@ class RecursiveChunkerConfig(BaseModel):
     )
     separators: list[str] = Field(
         default=list(DEFAULT_SEPARATORS),
+        max_length=32,
         description="Ordered hierarchy of split separators (highest priority first)",
         json_schema_extra={"format": "separators_list"},
     )
@@ -398,10 +399,11 @@ def _local_grapheme_step_end(
         and text[end_probe].isascii()
         and text[end_probe] != "\r"
     ):
-        end_probe = min(n, end_probe + 256)
-        if end_probe - pos > 65_536:
-            end_probe = n
+        next_probe = min(n, end_probe + 256)
+        if next_probe - pos > 65_536:
+            end_probe = min(n, pos + 65_536)
             break
+        end_probe = next_probe
 
     sub = text[pos:end_probe]
     if sub.isascii() and "\r" not in sub and (end_probe == n or text[end_probe].isascii()):
@@ -827,59 +829,52 @@ def _collect_recursive_pieces(
     keep_separator: Literal["end", "start", "none"],
     out: list[tuple[int, int]],
 ) -> None:
-    """Recursively divide intervals exceeding *chunk_size* across *non_empty_seps*."""
-    if r_start >= r_end:
-        return
+    """Iteratively divide intervals exceeding *chunk_size* across *non_empty_seps*."""
+    max_pieces = 1_000_000
     is_char = measurer.unit == "characters"
-    span_measure = (r_end - r_start) if is_char else measurer.measure(doc_text[r_start:r_end])
-    if span_measure <= chunk_size:
-        out.append((r_start, r_end))
-        return
-
-    chosen_idx: int | None = None
-    for idx in range(sep_idx, len(non_empty_seps)):
-        sep = non_empty_seps[idx]
-        if doc_text.find(sep, r_start, r_end) != -1:
-            chosen_idx = idx
-            break
-
-    if chosen_idx is None:
-        out.append((r_start, r_end))
-        return
-
-    sub_pieces = _split_range_with_sep(
-        doc_text, r_start, r_end, non_empty_seps[chosen_idx], keep_separator
-    )
-    if len(sub_pieces) <= 1 and sub_pieces == [(r_start, r_end)]:
-        _collect_recursive_pieces(
-            doc_text,
-            r_start,
-            r_end,
-            non_empty_seps,
-            chosen_idx + 1,
-            measurer,
-            chunk_size,
-            keep_separator,
-            out,
+    stack: list[tuple[int, int, int]] = [(r_start, r_end, sep_idx)]
+    while stack:
+        cur_start, cur_end, cur_sep_idx = stack.pop()
+        if cur_start >= cur_end:
+            continue
+        if len(out) >= max_pieces:
+            raise ValueError(f"Document produced more than {max_pieces} recursive pieces")
+        span_measure = (
+            (cur_end - cur_start) if is_char else measurer.measure(doc_text[cur_start:cur_end])
         )
-        return
+        if span_measure <= chunk_size:
+            out.append((cur_start, cur_end))
+            continue
 
-    for ps, pe in sub_pieces:
-        p_size = (pe - ps) if is_char else measurer.measure(doc_text[ps:pe])
-        if p_size <= chunk_size or chosen_idx + 1 >= len(non_empty_seps):
-            out.append((ps, pe))
-        else:
-            _collect_recursive_pieces(
-                doc_text,
-                ps,
-                pe,
-                non_empty_seps,
-                chosen_idx + 1,
-                measurer,
-                chunk_size,
-                keep_separator,
-                out,
-            )
+        chosen_idx: int | None = None
+        for idx in range(cur_sep_idx, len(non_empty_seps)):
+            sep = non_empty_seps[idx]
+            if doc_text.find(sep, cur_start, cur_end) != -1:
+                chosen_idx = idx
+                break
+
+        if chosen_idx is None:
+            out.append((cur_start, cur_end))
+            continue
+
+        sub_pieces = _split_range_with_sep(
+            doc_text, cur_start, cur_end, non_empty_seps[chosen_idx], keep_separator
+        )
+        if len(sub_pieces) <= 1 and sub_pieces == [(cur_start, cur_end)]:
+            if chosen_idx + 1 < len(non_empty_seps):
+                stack.append((cur_start, cur_end, chosen_idx + 1))
+            else:
+                out.append((cur_start, cur_end))
+            continue
+
+        # Push in reverse so stack pop preserves exact left-to-right document order.
+        leaf_sep_idx = len(non_empty_seps)
+        for ps, pe in reversed(sub_pieces):
+            p_size = (pe - ps) if is_char else measurer.measure(doc_text[ps:pe])
+            if p_size <= chunk_size or chosen_idx + 1 >= leaf_sep_idx:
+                stack.append((ps, pe, leaf_sep_idx))
+            else:
+                stack.append((ps, pe, chosen_idx + 1))
 
 
 def _trim_overlap_leading_ws(doc_text: str, spans: list[tuple[int, int]]) -> list[tuple[int, int]]:

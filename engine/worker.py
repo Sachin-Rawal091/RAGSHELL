@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import secrets
 import socket
@@ -26,10 +27,19 @@ from typing import Any, Callable
 import httpx
 
 from engine.events import RunEvent, RunEventType
+from engine.logging_config import scrub_log_text
 from engine.manifest import NodeManifest
-from engine.security import build_sandboxed_child_env
+from engine.security import (
+    build_sandboxed_child_env,
+    get_blocked_engine_ports,
+    register_active_worker_port,
+    unregister_active_worker_port,
+)
 
 _READY_PREFIX = "RAGSHELL_WORKER_READY "
+_MAX_WORKER_LINE_CHARS = 16_384
+_MAX_WORKER_RESPONSE_BYTES = 16 * 1024 * 1024
+_MAX_WORKER_TIMEOUT_SECONDS = 600.0
 
 
 def get_free_loopback_port() -> int:
@@ -66,7 +76,15 @@ def terminate_process_tree(process: subprocess.Popen[Any]) -> None:
         process.wait(timeout=2.0)
     except subprocess.TimeoutExpired:
         try:
-            process.kill()
+            if sys.platform != "win32":
+                import signal
+
+                try:
+                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                except Exception:
+                    process.kill()
+            else:
+                process.kill()
             process.wait(timeout=2.0)
         except Exception:
             pass
@@ -114,6 +132,14 @@ class WorkerManager:
 
     def __init__(self) -> None:
         self._workers: dict[str, WorkerInstance] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def _lock_for(self, worker_id: str) -> asyncio.Lock:
+        lock = self._locks.get(worker_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[worker_id] = lock
+        return lock
 
     def get_worker(self, worker_id: str) -> WorkerInstance | None:
         return self._workers.get(worker_id)
@@ -152,13 +178,45 @@ class WorkerManager:
         allow_legacy_port_placeholder: bool = False,
     ) -> WorkerInstance:
         """Spawn a worker process, wait for ready handshake & /health, and load /manifest."""
+        async with self._lock_for(worker_id):
+            return await self._start_worker_locked(
+                worker_id,
+                command,
+                cwd=cwd,
+                extra_env=extra_env,
+                env_passthrough=env_passthrough,
+                allow_proxy_env=allow_proxy_env,
+                startup_timeout=startup_timeout,
+                token=token,
+                allow_legacy_port_placeholder=allow_legacy_port_placeholder,
+            )
+
+    async def _start_worker_locked(
+        self,
+        worker_id: str,
+        command: list[str],
+        *,
+        cwd: str | Path | None = None,
+        extra_env: dict[str, str] | None = None,
+        env_passthrough: list[str] | None = None,
+        allow_proxy_env: bool = False,
+        startup_timeout: float = 15.0,
+        token: str | None = None,
+        allow_legacy_port_placeholder: bool = False,
+    ) -> WorkerInstance:
         existing = self._workers.get(worker_id)
         if existing and existing.process.poll() is None:
             return existing
         if existing:
             self._workers.pop(worker_id, None)
+            unregister_active_worker_port(existing.port)
 
         worker_token = token or secrets.token_urlsafe(24)
+        secret_values = [worker_token]
+        if extra_env:
+            secret_values.extend(
+                str(v) for v in extra_env.values() if isinstance(v, str) and len(v) >= 4
+            )
         uses_port_placeholder = any("{port}" in part for part in command)
         if uses_port_placeholder and not (
             allow_legacy_port_placeholder
@@ -207,10 +265,15 @@ class WorkerManager:
             if stream is None:
                 return
             try:
-                for raw_line in iter(stream.readline, ""):
+                while True:
+                    raw_line = stream.readline(_MAX_WORKER_LINE_CHARS + 1)
+                    if not raw_line:
+                        break
                     line = raw_line.rstrip("\r\n")
+                    if len(line) > _MAX_WORKER_LINE_CHARS:
+                        line = line[:_MAX_WORKER_LINE_CHARS] + "... [truncated]"
                     if line:
-                        log_buffer.append(f"[{label}] {line}")
+                        log_buffer.append(f"[{label}] {scrub_log_text(line, secret_values)}")
                     if (
                         label == "stdout"
                         and not ready_event.is_set()
@@ -219,9 +282,24 @@ class WorkerManager:
                         payload_raw = line[len(_READY_PREFIX) :].strip()
                         try:
                             parsed = json.loads(payload_raw)
-                            if isinstance(parsed, dict) and isinstance(parsed.get("port"), int):
-                                ready_info.update(parsed)
-                                ready_event.set()
+                            if not isinstance(parsed, dict):
+                                continue
+                            r_port = parsed.get("port")
+                            r_pid = parsed.get("pid")
+                            if (
+                                isinstance(r_port, bool)
+                                or not isinstance(r_port, int)
+                                or not (1024 <= r_port <= 65535)
+                            ):
+                                continue
+                            if r_port in get_blocked_engine_ports():
+                                continue
+                            if r_pid is not None and (
+                                isinstance(r_pid, bool) or not isinstance(r_pid, int) or r_pid <= 0
+                            ):
+                                continue
+                            ready_info.update(parsed)
+                            ready_event.set()
                         except json.JSONDecodeError:
                             pass
             except Exception:
@@ -237,7 +315,7 @@ class WorkerManager:
         t_out.start()
         t_err.start()
 
-        deadline = time.monotonic() + startup_timeout
+        deadline = time.monotonic() + max(0.5, min(float(startup_timeout), 120.0))
         while not ready_event.is_set():
             if proc.poll() is not None:
                 t_err.join(timeout=0.5)
@@ -267,7 +345,9 @@ class WorkerManager:
         )
 
         try:
-            async with httpx.AsyncClient(timeout=2.0) as client:
+            async with httpx.AsyncClient(
+                timeout=2.0, trust_env=False, follow_redirects=False
+            ) as client:
                 healthy = False
                 health_deadline = time.monotonic() + max(5.0, deadline - time.monotonic())
                 while time.monotonic() < health_deadline:
@@ -298,11 +378,14 @@ class WorkerManager:
 
                 mf_resp = await client.get(f"{base_url}/manifest", headers=auth_headers)
                 mf_resp.raise_for_status()
+                if len(mf_resp.content) > 1024 * 1024:
+                    raise RuntimeError(f"Worker '{worker_id}' manifest exceeds 1 MiB limit")
                 instance.manifest = NodeManifest(**mf_resp.json())
         except Exception:
             terminate_process_tree(proc)
             raise
 
+        register_active_worker_port(port)
         self._workers[worker_id] = instance
         return instance
 
@@ -326,8 +409,14 @@ class WorkerManager:
         raw_timeout = (
             timeout if timeout is not None else (config or {}).get("timeout_seconds", 120.0)
         )
-        effective_timeout = max(0.1, float(raw_timeout))
-        grace = max(0.1, float(cancel_grace_seconds))
+        try:
+            parsed_timeout = float(raw_timeout)
+        except (TypeError, ValueError):
+            parsed_timeout = 120.0
+        if not math.isfinite(parsed_timeout) or parsed_timeout <= 0:
+            parsed_timeout = 120.0
+        effective_timeout = max(0.1, min(parsed_timeout, _MAX_WORKER_TIMEOUT_SECONDS))
+        grace = max(0.1, min(float(cancel_grace_seconds), 30.0))
         headers = {
             "Authorization": f"Bearer {worker.token}",
             "Accept": "application/x-ndjson, application/json",
@@ -342,7 +431,9 @@ class WorkerManager:
 
         async def _execute_call() -> dict[str, Any]:
             http_timeout = httpx.Timeout(effective_timeout, connect=min(5.0, effective_timeout))
-            async with httpx.AsyncClient(timeout=http_timeout) as client:
+            async with httpx.AsyncClient(
+                timeout=http_timeout, trust_env=False, follow_redirects=False
+            ) as client:
                 async with client.stream(
                     "POST",
                     f"{worker.base_url}/run",
@@ -353,7 +444,13 @@ class WorkerManager:
                     ctype = (resp.headers.get("content-type") or "").lower()
                     if "ndjson" in ctype:
                         final_output: dict[str, Any] = {}
+                        total_bytes = 0
                         async for raw_line in resp.aiter_lines():
+                            total_bytes += len(raw_line.encode("utf-8", errors="replace"))
+                            if total_bytes > _MAX_WORKER_RESPONSE_BYTES:
+                                raise RuntimeError(
+                                    f"Worker '{worker_id}' stream exceeded response size limit"
+                                )
                             line = raw_line.strip()
                             if not line:
                                 continue
@@ -381,8 +478,14 @@ class WorkerManager:
                                 final_output = ev["data"]
                         return final_output
 
-                    raw_bytes = await resp.aread()
-                    return json.loads(raw_bytes.decode("utf-8"))
+                    buf = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        buf.extend(chunk)
+                        if len(buf) > _MAX_WORKER_RESPONSE_BYTES:
+                            raise RuntimeError(
+                                f"Worker '{worker_id}' response exceeded size limit"
+                            )
+                    return json.loads(buf.decode("utf-8"))
 
         interrupted = False
         timed_out = False
@@ -428,17 +531,21 @@ class WorkerManager:
         if worker.process.poll() is not None:
             if self._workers.get(worker_id) is worker:
                 self._workers.pop(worker_id, None)
+                unregister_active_worker_port(worker.port)
             return
 
-        if cancel_ack:
+        if cancel_ack and not timed_out:
             deadline = time.monotonic() + grace_seconds
             headers = {"Authorization": f"Bearer {worker.token}"}
             try:
-                async with httpx.AsyncClient(timeout=0.5) as client:
+                async with httpx.AsyncClient(
+                    timeout=0.5, trust_env=False, follow_redirects=False
+                ) as client:
                     while time.monotonic() < deadline:
                         if worker.process.poll() is not None:
                             if self._workers.get(worker_id) is worker:
                                 self._workers.pop(worker_id, None)
+                                unregister_active_worker_port(worker.port)
                             return
                         try:
                             resp = await client.get(f"{worker.base_url}/health", headers=headers)
@@ -461,6 +568,7 @@ class WorkerManager:
             terminate_process_tree(worker.process)
             if self._workers.get(worker_id) is worker:
                 self._workers.pop(worker_id, None)
+                unregister_active_worker_port(worker.port)
 
     async def cancel_worker(
         self, worker_id: str, run_id: str | None = None, *, timeout: float = 2.0
@@ -470,7 +578,9 @@ class WorkerManager:
             return False
         headers = {"Authorization": f"Bearer {worker.token}"}
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(
+                timeout=timeout, trust_env=False, follow_redirects=False
+            ) as client:
                 resp = await client.post(
                     f"{worker.base_url}/cancel",
                     json={"run_id": run_id} if run_id else {},
@@ -484,6 +594,7 @@ class WorkerManager:
         worker = self._workers.pop(worker_id, None)
         if not worker:
             return
+        unregister_active_worker_port(worker.port)
         terminate_process_tree(worker.process)
 
     def stop_all(self) -> None:

@@ -60,10 +60,7 @@ class TestPromptTemplateNode:
             config,
             ctx,
         )
-        assert any(
-            ev.type.value == "progress" and "{context}" in str(ev.data)
-            for ev in events
-        )
+        assert any(ev.type.value == "progress" and "{context}" in str(ev.data) for ev in events)
 
 
 class TestLiteLLMNode:

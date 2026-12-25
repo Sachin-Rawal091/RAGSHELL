@@ -442,9 +442,7 @@ def get_agentic_rag_template() -> GraphDefinition:
             GraphNode(id="out", type="output", config={}, position={"x": 1710, "y": 150}),
         ],
         edges=[
-            GraphEdge(
-                source_node="q", source_port="query", target_node="qt", target_port="query"
-            ),
+            GraphEdge(source_node="q", source_port="query", target_node="qt", target_port="query"),
             GraphEdge(
                 source_node="qt", source_port="query", target_node="emb", target_port="query"
             ),

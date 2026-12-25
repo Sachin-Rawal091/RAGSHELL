@@ -85,14 +85,18 @@ class FileLoaderConfig(BaseModel):
     )
 
 
+_MAX_PDF_PAGES = 500
+_MAX_PDF_TEXT_CHARS = 20_000_000
+
+
 def _read_confined_documents(
     file_path: Path,
     *,
     authorized_roots: list[Path],
     max_file_bytes: int,
-) -> list[Document]:
+) -> tuple[list[Document], int]:
     """Open, handle-verify, pre-size-check, hash, and decode a document without TOCTOU."""
-    fh, final_path, _size = open_confined_file(
+    fh, final_path, verified_size = open_confined_file(
         file_path,
         authorized_roots=authorized_roots,
         max_file_bytes=max_file_bytes,
@@ -107,10 +111,19 @@ def _read_confined_documents(
 
             reader = PdfReader(fh)
             docs: list[Document] = []
+            total_pages = len(reader.pages)
+            if total_pages > _MAX_PDF_PAGES:
+                raise ValueError(f"PDF has {total_pages} pages; exceeds limit of {_MAX_PDF_PAGES}")
+            total_chars = 0
             for page_idx, page in enumerate(reader.pages):
                 text = page.extract_text() or ""
                 if not text.strip():
                     continue
+                total_chars += len(text)
+                if total_chars > _MAX_PDF_TEXT_CHARS:
+                    raise ValueError(
+                        f"Extracted PDF text exceeds limit of {_MAX_PDF_TEXT_CHARS} characters"
+                    )
                 doc_id = f"{asset_hash}_p{page_idx + 1}"
                 docs.append(
                     Document(
@@ -121,12 +134,12 @@ def _read_confined_documents(
                             "file_name": final_path.name,
                             "extension": ext,
                             "page": page_idx + 1,
-                            "total_pages": len(reader.pages),
+                            "total_pages": total_pages,
                             "asset_id": asset_hash,
                         },
                     )
                 )
-            return docs
+            return docs, verified_size
 
         raw_bytes = fh.read()
         try:
@@ -140,7 +153,7 @@ def _read_confined_documents(
         stripped = content.strip()
         del content
         if not stripped:
-            return []
+            return [], verified_size
         doc = Document(
             id=f"{asset_hash}_1",
             text=stripped,
@@ -151,7 +164,7 @@ def _read_confined_documents(
                 "asset_id": asset_hash,
             },
         )
-        return [doc]
+        return [doc], verified_size
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +190,8 @@ def _load_folder_sync(
 
     allowed_exts = {ext.lower() for ext in cfg.include_extensions}
     pattern = cfg.glob_pattern if cfg.glob_pattern else "*"
+    if ".." in pattern or pattern.startswith(("/", "\\")) or ":" in pattern:
+        raise ValueError(f"Unsafe glob_pattern: {pattern!r}")
 
     candidates: list[Path] = []
     if cfg.recursive:
@@ -195,13 +210,21 @@ def _load_folder_sync(
 
             for fname in sorted(filenames):
                 fpath = Path(dirpath) / fname
+                try:
+                    reject_reparse_or_symlink(fpath, check_ancestors_within=roots)
+                except PermissionError:
+                    continue
                 if not fpath.match(pattern):
                     continue
                 if not allowed_exts or fpath.suffix.lower() in allowed_exts:
                     candidates.append(fpath)
     else:
         for f in sorted(folder.glob(pattern)):
-            if not f.is_file():
+            try:
+                reject_reparse_or_symlink(f, check_ancestors_within=roots)
+                if not f.is_file():
+                    continue
+            except PermissionError:
                 continue
             if not allowed_exts or f.suffix.lower() in allowed_exts:
                 candidates.append(f)
@@ -219,19 +242,19 @@ def _load_folder_sync(
     cumulative_bytes = 0
     for f in candidates:
         try:
-            file_size = f.stat().st_size
-            if cumulative_bytes + file_size > cfg.max_total_bytes:
+            st_size = os.lstat(f).st_size
+            if cumulative_bytes + st_size > cfg.max_total_bytes:
                 emitted_warnings.append(
                     f"Folder {cfg.folder_path!r} reached max_total_bytes="
                     f"{cfg.max_total_bytes}; skipped remaining files starting at {f.name}."
                 )
                 break
-            loaded = _read_confined_documents(
+            loaded, verified_size = _read_confined_documents(
                 f,
                 authorized_roots=roots,
                 max_file_bytes=cfg.max_file_bytes,
             )
-            cumulative_bytes += file_size
+            cumulative_bytes += verified_size
             all_docs.extend(d.model_dump() for d in loaded)
         except Exception as exc:
             msg = f"{f.name}: {exc}"
@@ -281,7 +304,7 @@ FILE_LOADER_MANIFEST = NodeManifest(
 
 
 def _load_file_sync(cfg: FileLoaderConfig, roots: list[Path]) -> list[dict[str, Any]]:
-    docs = _read_confined_documents(
+    docs, _verified_size = _read_confined_documents(
         Path(cfg.file_path),
         authorized_roots=roots,
         max_file_bytes=cfg.max_file_bytes,

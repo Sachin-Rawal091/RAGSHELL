@@ -376,7 +376,7 @@ async def litellm_embedder_run(
         raise TimeoutError(
             f"litellm_embedder exceeded timeout ({cfg.timeout_seconds:.1f}s)"
         ) from exc
-    except Exception:
+    except Exception as exc:
         if callable(recorder):
             recorder(
                 extract_usage_record(
@@ -388,7 +388,10 @@ async def litellm_embedder_run(
                     is_embedding=True,
                 )
             )
-        raise
+        from engine.logging_config import scrub_log_text
+
+        extra = [str(resolved["api_key"])] if resolved.get("api_key") else ()
+        raise RuntimeError(scrub_log_text(str(exc), extra)) from None
 
     if callable(recorder):
         recorder(

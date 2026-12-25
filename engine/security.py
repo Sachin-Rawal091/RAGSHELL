@@ -36,12 +36,38 @@ _METADATA_V4_NET = ipaddress.ip_network("169.254.0.0/16")
 _METADATA_V6_EXACT = ipaddress.ip_address("fd00:ec2::254")
 _ZERO_V4_NET = ipaddress.ip_network("0.0.0.0/8")
 _CGNAT_V4_NET = ipaddress.ip_network("100.64.0.0/10")
+_TRANSLATED_V6_NETS = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+    ipaddress.ip_network("2002::/16"),
+    ipaddress.ip_network("2001::/32"),
+    ipaddress.ip_network("::/96"),
+)
+
+_ACTIVE_WORKER_PORTS: set[int] = set()
+
+
+def register_active_worker_port(port: int) -> None:
+    """Register a live wrapped-worker loopback port to block SSRF access."""
+    if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
+        _ACTIVE_WORKER_PORTS.add(port)
+
+
+def unregister_active_worker_port(port: int) -> None:
+    """Remove a stopped wrapped-worker loopback port from the SSRF blocklist."""
+    _ACTIVE_WORKER_PORTS.discard(port)
+
 
 _PRIVILEGED_CONFIG_KEYS = (
     "folder_path",
     "file_path",
+    "glob_pattern",
+    "recursive",
+    "include_extensions",
     "uri",
     "provider_profile",
+    "model",
+    "execution_mode",
     "api_base",
     "url",
     "method",
@@ -52,6 +78,13 @@ _PRIVILEGED_CONFIG_KEYS = (
     "allow_private_network",
     "code",
     "secret_refs",
+    "custom_instruction",
+    "expansion_terms",
+    "pattern",
+    "rule",
+    "chunk_size",
+    "chunk_overlap",
+    "separators",
 )
 
 
@@ -142,6 +175,7 @@ def normalize_ip(raw_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
 
 def get_blocked_engine_ports(extra_ports: set[int] | None = None) -> set[int]:
     ports = set(extra_ports or set())
+    ports.update(_ACTIVE_WORKER_PORTS)
     engine_port_env = os.environ.get("RAGSHELL_ENGINE_PORT", "").strip()
     if engine_port_env.isdigit():
         ports.add(int(engine_port_env))
@@ -157,6 +191,10 @@ def validate_resolved_ip(
 ) -> None:
     if ip_obj == _METADATA_V6_EXACT:
         raise PermissionError(f"Blocked access to metadata/link-local IP: {ip_obj}")
+    if isinstance(ip_obj, ipaddress.IPv6Address) and not ip_obj.is_loopback:
+        for net in _TRANSLATED_V6_NETS:
+            if ip_obj in net:
+                raise PermissionError(f"Blocked translated IPv6 address {ip_obj} in {net}")
     if isinstance(ip_obj, ipaddress.IPv4Address):
         if ip_obj in _METADATA_V4_NET or ip_obj in _ZERO_V4_NET:
             raise PermissionError(f"Blocked access to metadata/reserved IP: {ip_obj}")
@@ -178,6 +216,15 @@ def validate_resolved_ip(
         )
 
 
+def _idna_encode_host(hostname: str) -> str:
+    if is_ip_literal(hostname):
+        return hostname.strip("[]")
+    try:
+        return hostname.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise ValueError(f"Invalid hostname {hostname!r}: {exc}") from exc
+
+
 def validate_and_pin_url(
     url: str,
     *,
@@ -189,15 +236,20 @@ def validate_and_pin_url(
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise ValueError(f"Unsupported URL scheme {scheme!r}; only http and https are allowed")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URLs containing username/password userinfo are not allowed")
+    if "\\" in parsed.netloc:
+        raise ValueError("URLs containing backslashes in host/netloc are not allowed")
     hostname = parsed.hostname
     if not hostname:
         raise ValueError("URL must specify a valid hostname")
+    ascii_host = _idna_encode_host(hostname)
 
     port = parsed.port or (443 if scheme == "https" else 80)
     effective_blocked_ports = get_blocked_engine_ports(blocked_ports)
 
     try:
-        addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        addr_infos = socket.getaddrinfo(ascii_host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise ValueError(f"DNS resolution failed for {hostname!r}: {exc}") from exc
 
@@ -229,20 +281,20 @@ def validate_and_pin_url(
     default_port = 443 if scheme == "https" else 80
     pinned_url = build_pinned_url(scheme, pinned_ip, port, parsed)
     original_netloc = (
-        f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+        f"[{ascii_host}]" if ":" in ascii_host and not ascii_host.startswith("[") else ascii_host
     )
     if port != default_port:
         original_netloc = f"{original_netloc}:{port}"
 
     return PinnedTarget(
         scheme=scheme,
-        original_host=hostname,
+        original_host=ascii_host,
         original_netloc=original_netloc,
         port=port,
         pinned_ip=pinned_ip,
         pinned_url=pinned_url,
         validated_ips=validated_ips,
-        is_ip_literal=is_ip_literal(hostname),
+        is_ip_literal=is_ip_literal(ascii_host),
     )
 
 
@@ -257,9 +309,9 @@ async def open_pinned_stream(
     """Open a streaming HTTP request directly against pinned validated IPs."""
     parsed = urllib.parse.urlsplit(url.strip())
     target = validate_and_pin_url(url, allow_private_network=allow_private_network)
-    req_headers = dict(headers)
-    if not any(k.lower() == "host" for k in req_headers):
-        req_headers["Host"] = target.original_netloc
+    # Strip caller-supplied Host overrides to prevent virtual-host spoofing.
+    req_headers = {k: v for k, v in headers.items() if k.lower() != "host"}
+    req_headers["Host"] = target.original_netloc
     extensions = (
         {"sni_hostname": target.original_host}
         if target.scheme == "https" and not target.is_ip_literal
@@ -287,17 +339,33 @@ async def open_pinned_stream(
     raise last_exc
 
 
-def resolve_secret_headers(
+def extract_header_placeholder_refs(headers_json: str) -> list[str]:
+    """Return sorted ``${SECRET:...}`` / ``${ENV:...}`` placeholder names without values."""
+    try:
+        parsed = json.loads(headers_json or "{}")
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(parsed, dict):
+        return []
+    refs: set[str] = set()
+    for v in parsed.values():
+        for match in _PLACEHOLDER_RE.finditer(str(v)):
+            refs.add(f"${{{match.group(1)}:{match.group(2).strip()}}}")
+    return sorted(refs)
+
+
+def resolve_secret_headers_with_keys(
     headers_json: str,
     runtime_secrets: dict[str, str] | None,
-) -> tuple[dict[str, str], list[str]]:
-    """Parse *headers_json* and resolve ``${SECRET:...}`` / ``${ENV:...}`` strictly in RAM."""
+) -> tuple[dict[str, str], list[str], set[str]]:
+    """Resolve ``${SECRET:...}`` / ``${ENV:...}`` headers safely, returning keys used."""
     parsed = json.loads(headers_json or "{}")
     if not isinstance(parsed, dict):
         raise ValueError("headers_json must decode to a JSON object")
 
     secrets_map = runtime_secrets or {}
     secret_values: list[str] = []
+    secret_header_keys: set[str] = set()
     resolved: dict[str, str] = {}
 
     def _replace(match: re.Match[str]) -> str:
@@ -307,6 +375,11 @@ def resolve_secret_headers(
             if not val:
                 raise ValueError(f"Missing required secret reference '${{SECRET:{key}}}'")
         else:
+            if _is_sensitive_env_name(key):
+                raise PermissionError(
+                    f"Blocked sensitive/control-plane environment variable '${{ENV:{key}}}' "
+                    "in HTTP headers; use ${SECRET:...} for approved API keys."
+                )
             val = os.environ.get(key)
             if val is None:
                 raise ValueError(f"Missing required environment variable '${{ENV:{key}}}'")
@@ -315,8 +388,27 @@ def resolve_secret_headers(
 
     for k, v in parsed.items():
         key_str = str(k)
-        val_str = _PLACEHOLDER_RE.sub(_replace, str(v))
+        if "\r" in key_str or "\n" in key_str:
+            raise ValueError(f"Header name contains invalid CR/LF character: {key_str!r}")
+        raw_val = str(v)
+        had_placeholder = bool(_PLACEHOLDER_RE.search(raw_val))
+        val_str = _PLACEHOLDER_RE.sub(_replace, raw_val)
+        if "\r" in val_str or "\n" in val_str:
+            raise ValueError(f"Header {key_str!r} value contains invalid CR/LF character")
+        if had_placeholder:
+            secret_header_keys.add(key_str.lower())
         resolved[key_str] = val_str
+    return resolved, secret_values, secret_header_keys
+
+
+def resolve_secret_headers(
+    headers_json: str,
+    runtime_secrets: dict[str, str] | None,
+) -> tuple[dict[str, str], list[str]]:
+    """Parse *headers_json* and resolve ``${SECRET:...}`` / ``${ENV:...}`` strictly in RAM."""
+    resolved, secret_values, _keys = resolve_secret_headers_with_keys(
+        headers_json, runtime_secrets
+    )
     return resolved, secret_values
 
 
@@ -340,6 +432,17 @@ def _extract_graph_nodes(graph: Any) -> list[dict[str, Any]]:
     return list(nodes) if isinstance(nodes, list) else []
 
 
+def _extract_graph_edges(graph: Any) -> list[dict[str, Any]]:
+    if hasattr(graph, "model_dump"):
+        raw = graph.model_dump(mode="json")
+    elif isinstance(graph, dict):
+        raw = graph
+    else:
+        return []
+    edges = raw.get("edges")
+    return list(edges) if isinstance(edges, list) else []
+
+
 def compute_workflow_trust_hash(
     graph: Any,
     *,
@@ -347,8 +450,8 @@ def compute_workflow_trust_hash(
 ) -> str:
     """Compute a deterministic SHA-256 hash over security-relevant graph fields.
 
-    Non-security config edits (such as ``top_k``, ``temperature``, or UI node positions)
-    preserve the trust hash so legitimate tuning works smoothly.
+    Includes canonicalized nodes, security-relevant config keys, and edges.
+    Non-security UI metadata (such as node positions or display names) is excluded.
     """
     worker_hashes = worker_command_hashes or {}
     projected_nodes: list[dict[str, Any]] = []
@@ -372,8 +475,25 @@ def compute_workflow_trust_hash(
         projected_nodes.append(entry)
 
     projected_nodes.sort(key=lambda item: (item["id"], item["type"]))
+
+    projected_edges: list[dict[str, str]] = []
+    for edge in _extract_graph_edges(graph):
+        if not isinstance(edge, dict):
+            continue
+        projected_edges.append(
+            {
+                "source": str(edge.get("source_node") or edge.get("source") or ""),
+                "source_handle": str(edge.get("source_port") or edge.get("source_handle") or ""),
+                "target": str(edge.get("target_node") or edge.get("target") or ""),
+                "target_handle": str(edge.get("target_port") or edge.get("target_handle") or ""),
+            }
+        )
+    projected_edges.sort(
+        key=lambda e: (e["source"], e["source_handle"], e["target"], e["target_handle"])
+    )
+
     canonical = json.dumps(
-        {"nodes": projected_nodes},
+        {"nodes": projected_nodes, "edges": projected_edges},
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
@@ -668,6 +788,21 @@ _NEVER_PASSTHROUGH_EXACT = frozenset(
         "RAGSHELL_BOOT_NONCE",
         "RAGSHELL_ENGINE_PORT",
         "RAGSHELL_WORKER_TOKEN",
+        "RAGSHELL_WORKER_PORT",
+        "API_KEY",
+        "SECRET",
+        "SECRET_KEY",
+        "TOKEN",
+        "PASSWORD",
+        "DATABASE_URL",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "NODE_OPTIONS",
+        "PIP_INDEX_URL",
+        "PIP_EXTRA_INDEX_URL",
+        "PIP_CONFIG_FILE",
         "OPENAI_API_KEY",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
@@ -684,15 +819,47 @@ _NEVER_PASSTHROUGH_EXACT = frozenset(
         "AWS_SESSION_TOKEN",
     }
 )
-_SECRET_ENV_SUFFIXES = ("_API_KEY", "_SECRET", "_SECRET_KEY", "_TOKEN", "_PASSWORD")
+_SECRET_ENV_SUFFIXES = (
+    "_API_KEY",
+    "_SECRET",
+    "_SECRET_KEY",
+    "_TOKEN",
+    "_PASSWORD",
+    "_PRIVATE_KEY",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_DSN",
+    "_KEY",
+)
+_SENSITIVE_ENV_PREFIXES = ("RAGSHELL_", "LD_", "DYLD_")
 _LITELLM_CONFIGURED_NODES = frozenset({"litellm_llm", "litellm_embedder", "query_transform"})
+
+
+def _is_reserved_control_env_name(name: str, *, allow_proxy_env: bool = False) -> bool:
+    upper = name.upper()
+    if upper in (
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "CONDA_DEFAULT_ENV",
+        "UV_PROJECT_ENVIRONMENT",
+    ):
+        return True
+    if upper.startswith(_SENSITIVE_ENV_PREFIXES):
+        return True
+    if not allow_proxy_env and upper in _PROXY_ENV_KEYS:
+        return True
+    return False
 
 
 def _is_sensitive_env_name(name: str) -> bool:
     upper = name.upper()
-    if upper in _NEVER_PASSTHROUGH_EXACT:
+    if upper in _NEVER_PASSTHROUGH_EXACT or upper in _PROXY_ENV_KEYS:
+        return True
+    if upper.startswith(_SENSITIVE_ENV_PREFIXES):
         return True
     if upper.endswith(_SECRET_ENV_SUFFIXES):
+        return True
+    if upper.endswith("_URL") and any(k in upper for k in ("DB", "DATABASE", "REDIS", "MONGO")):
         return True
     return False
 
@@ -729,32 +896,15 @@ def build_sandboxed_child_env(
 
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    if extra_env:
+        for key, val in extra_env.items():
+            if _is_reserved_control_env_name(key, allow_proxy_env=allow_proxy_env):
+                continue
+            env[key] = val
+    # Trusted engine overrides ALWAYS win over extra_env.
     if allowlist_overrides:
         env.update(allowlist_overrides)
-    if extra_env:
-        env.update(extra_env)
     return env
-
-
-def _approved_provider_origins(store: Any) -> set[tuple[str, str, int]]:
-    from engine.providers import BUILTIN_PROFILE_DEFAULTS, PROVIDER_SPECS
-
-    origins: set[tuple[str, str, int]] = set()
-    for spec in PROVIDER_SPECS.values():
-        if spec.default_base_url:
-            ori = normalize_origin(spec.default_base_url)
-            if ori:
-                origins.add(ori)
-    for prof in BUILTIN_PROFILE_DEFAULTS.values():
-        ori = normalize_origin(prof.get("base_url"))
-        if ori:
-            origins.add(ori)
-    if store is not None and hasattr(store, "list_provider_profiles"):
-        for prof in store.list_provider_profiles():
-            ori = normalize_origin(prof.get("base_url"))
-            if ori:
-                origins.add(ori)
-    return origins
 
 
 def _is_default_lancedb_uri(raw_uri: str | None, *, default_lancedb_uri: str | Path) -> bool:
@@ -806,13 +956,24 @@ def find_graph_security_risks(
 
         elif ntype == "http_node":
             url_val = str(cfg.get("url") or "").strip()
-            if url_val or bool(cfg.get("allow_private_network", False)):
+            allow_priv = bool(cfg.get("allow_private_network", False))
+            follow_redir = bool(cfg.get("follow_redirects", False))
+            method_val = str(cfg.get("method") or "POST").upper()
+            header_refs = extract_header_placeholder_refs(str(cfg.get("headers_json") or "{}"))
+            if url_val or allow_priv or header_refs:
+                flags: list[str] = [method_val]
+                if allow_priv:
+                    flags.append("allow_private_network=true")
+                if follow_redir:
+                    flags.append("follow_redirects=true")
+                if header_refs:
+                    flags.append(f"headers={','.join(header_refs)}")
                 risks.append(
                     {
                         "node_id": nid,
                         "node_type": ntype,
                         "reason": "external_or_private_http",
-                        "target": url_val or "(http_node)",
+                        "target": f"{url_val or '(http_node)'} [{'; '.join(flags)}]",
                     }
                 )
 
@@ -833,7 +994,7 @@ def find_graph_security_risks(
                         }
                     )
 
-        elif ntype in ("lancedb_store", "vector_retriever"):
+        elif ntype in ("lancedb_store", "vector_retriever", "bm25_retriever"):
             raw_uri = str(cfg.get("uri") or "").strip()
             if raw_uri and not _is_default_lancedb_uri(
                 raw_uri, default_lancedb_uri=default_lancedb_uri
@@ -852,6 +1013,19 @@ def find_graph_security_risks(
                     )
 
         elif ntype in _LITELLM_CONFIGURED_NODES:
+            if (
+                ntype == "query_transform"
+                and saved_untrusted
+                and str(cfg.get("custom_instruction") or "").strip()
+            ):
+                risks.append(
+                    {
+                        "node_id": nid,
+                        "node_type": ntype,
+                        "reason": "custom_system_instruction",
+                        "target": "query_transform.custom_instruction",
+                    }
+                )
             # Skip static endpoint risk scan when query_transform is explicitly heuristic
             if (
                 ntype == "query_transform"
