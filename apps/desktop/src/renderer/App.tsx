@@ -29,11 +29,6 @@ const ComparisonPage = lazy(() =>
 const WorkflowsModal = lazy(() =>
   import("./components/WorkflowsModal").then((m) => ({ default: m.WorkflowsModal }))
 );
-const ProviderSettingsModal = lazy(() =>
-  import("./components/ProviderSettingsModal").then((m) => ({
-    default: m.ProviderSettingsModal,
-  }))
-);
 const WrapRepoModal = lazy(() =>
   import("./components/WrapRepoModal").then((m) => ({ default: m.WrapRepoModal }))
 );
@@ -267,9 +262,6 @@ export const App: React.FC = () => {
   >({});
   const [loadingModelsProfileId, setLoadingModelsProfileId] = useState<string | null>(null);
   const [envFile, setEnvFile] = useState<string | null>(null);
-  const [isProvidersOpen, setIsProvidersOpen] = useState(
-    () => !isInitialHome && initialSession?.openModal === "providers"
-  );
   const [isWrapRepoOpen, setIsWrapRepoOpen] = useState(
     () => !isInitialHome && initialSession?.openModal === "wrap_repo"
   );
@@ -1180,7 +1172,6 @@ export const App: React.FC = () => {
     setIsWorkflowsOpen(true);
   }, []);
   const handleCloseWorkflows = useCallback(() => setIsWorkflowsOpen(false), []);
-  const handleCloseProviders = useCallback(() => setIsProvidersOpen(false), []);
   const handleOpenSettingsPage = useCallback(
     (section: SettingsSectionId = "general") => {
       if (route.page !== "settings") {
@@ -1686,8 +1677,6 @@ export const App: React.FC = () => {
         : serializeCanvasGraph(ingestionGraphState.nodes, ingestionGraphState.edges);
     const openModal: OpenModalKind = isWorkflowsOpen
       ? "workflows"
-      : isProvidersOpen
-      ? "providers"
       : isWrapRepoOpen
       ? "wrap_repo"
       : null;
@@ -1726,7 +1715,6 @@ export const App: React.FC = () => {
     ingestionGraphState,
     initializedModes,
     isWorkflowsOpen,
-    isProvidersOpen,
     isWrapRepoOpen,
     workflowId,
     workflowName,
@@ -2052,21 +2040,6 @@ export const App: React.FC = () => {
             onDeletedWorkflow={handleDeletedWorkflow}
             activeTab={workflowsModalTab}
             onTabChange={setWorkflowsModalTab}
-          />
-        </Suspense>
-      )}
-
-      {isProvidersOpen && (
-        <Suspense fallback={null}>
-          <ProviderSettingsModal
-            isOpen={isProvidersOpen}
-            onClose={handleCloseProviders}
-            catalog={providerCatalog}
-            profiles={providerProfiles}
-            envFile={envFile}
-            onCatalogUpdated={loadProviders}
-            selectedProfileId={selectedProviderProfileId}
-            onSelectProfileId={setSelectedProviderProfileId}
           />
         </Suspense>
       )}

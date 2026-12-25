@@ -19,7 +19,6 @@ import {
   listComparisons,
   listWorkflows,
   previewComparison,
-  runComparisonSwap,
   startComparison,
 } from "../api";
 import type {
@@ -32,7 +31,6 @@ import type {
   ProviderCatalogEntry,
   ProviderModelsResponse,
   ProviderProfileRecord,
-  SwapPlanItem,
   WorkflowSummary,
   WorkflowTemplateSummary,
 } from "../types";
@@ -104,8 +102,6 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
   const [isLaunching, setIsLaunching] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
   const [authorizingJudge, setAuthorizingJudge] = useState(false);
-  const [runningSwapPlanId, setRunningSwapPlanId] = useState<string | null>(null);
-  const [swapError, setSwapError] = useState<string | null>(null);
 
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyItems, setHistoryItems] = useState<ComparisonListItem[]>([]);
@@ -339,7 +335,6 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
 
     setIsLaunching(true);
     setActionError(null);
-    setSwapError(null);
     try {
       // Prompt external Judge transfer grant upfront if required by endpoint inspection
       let effJudge = judgeConfig.enabled ? { ...judgeConfig } : null;
@@ -394,28 +389,6 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
       setComparison(updated);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Cancel failed.");
-    }
-  };
-
-  const handleRunSwap = async (plan: SwapPlanItem, caseId: string) => {
-    if (!comparison || !plan.operation) return;
-    setRunningSwapPlanId(plan.plan_id);
-    setSwapError(null);
-    try {
-      await runComparisonSwap(comparison.id, {
-        case_id: caseId,
-        operation: plan.operation,
-        client_request_id:
-          typeof crypto !== "undefined" && crypto.randomUUID
-            ? `swp_${crypto.randomUUID()}`
-            : `swp_${Date.now()}`,
-      });
-      const updated = await getComparison(comparison.id);
-      setComparison(updated);
-    } catch (err) {
-      setSwapError(err instanceof Error ? err.message : "Counterfactual swap failed.");
-    } finally {
-      setRunningSwapPlanId(null);
     }
   };
 
@@ -707,9 +680,6 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
               nameB={comparison?.name_b ?? preview?.name_b ?? "Workflow B"}
               selectedCaseIndex={selectedCaseIndex}
               onSelectCaseIndex={setSelectedCaseIndex}
-              runningSwapPlanId={runningSwapPlanId}
-              swapError={swapError}
-              onRunSwap={handleRunSwap}
             />
           )}
         </div>

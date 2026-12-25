@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import logging
 import os
-import stat
-import sys
 from pathlib import Path
+
+from engine.paths import is_reparse_or_symlink
 
 logger = logging.getLogger(__name__)
 
@@ -37,18 +37,6 @@ _ALLOWED_DOTENV_KEYS = frozenset(
 )
 
 
-def _is_reparse_or_symlink(path: Path) -> bool:
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    file_attrs = getattr(st, "st_file_attributes", 0)
-    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
-    return bool(sys.platform == "win32" and (file_attrs & reparse_flag))
-
-
 def find_project_env_file(start_dir: Path | str | None = None) -> Path | None:
     """Locate ``.env`` in explicit *start_dir* or the Ragshell repo root (never untrusted CWD)."""
     candidates: list[Path] = []
@@ -64,7 +52,7 @@ def find_project_env_file(start_dir: Path | str | None = None) -> Path | None:
             continue
         seen.add(directory)
         env_path = directory / ".env"
-        if _is_reparse_or_symlink(env_path):
+        if is_reparse_or_symlink(env_path):
             logger.warning("Skipping symlink/reparse .env file: %s", env_path)
             continue
         if env_path.is_file():
@@ -74,7 +62,7 @@ def find_project_env_file(start_dir: Path | str | None = None) -> Path | None:
 
 def parse_env_file(env_path: Path) -> dict[str, str]:
     """Parse ``KEY=VALUE`` pairs from a ``.env`` file cleanly (symlink- and size-guarded)."""
-    if _is_reparse_or_symlink(env_path):
+    if is_reparse_or_symlink(env_path):
         raise PermissionError(f"Refusing to load symlink/reparse .env file: {env_path}")
     st = os.lstat(env_path)
     if st.st_size > _MAX_ENV_FILE_BYTES:
@@ -131,7 +119,7 @@ def load_project_env(
     """
     global _LAST_ENV_FILE
     target = Path(env_path) if env_path is not None else find_project_env_file()
-    if target is None or _is_reparse_or_symlink(target) or not target.is_file():
+    if target is None or is_reparse_or_symlink(target) or not target.is_file():
         _LAST_ENV_FILE = None
         return None
 

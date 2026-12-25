@@ -32,7 +32,7 @@ function getScorecardRow(comparison: ComparisonDetail, dim: string, metricId: st
   return rows.find((r) => r.metric_id === metricId) ?? null;
 }
 
-export function buildExecutiveQualityRows(comparison: ComparisonDetail): Array<{
+function buildExecutiveQualityRows(comparison: ComparisonDetail): Array<{
   label: string;
   a: number;
   b: number;

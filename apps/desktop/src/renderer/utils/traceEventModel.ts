@@ -77,7 +77,7 @@ function parseTimestampMs(raw: string | undefined): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-function extractTokenText(data: unknown): string {
+export function extractTokenText(data: unknown): string | null {
   if (typeof data === "string") return data;
   if (data && typeof data === "object") {
     const obj = data as Record<string, unknown>;
@@ -85,7 +85,7 @@ function extractTokenText(data: unknown): string {
     if (typeof obj.text === "string") return obj.text;
     if (typeof obj.delta === "string") return obj.delta;
   }
-  return "";
+  return null;
 }
 
 function extractErrorMessage(data: unknown): string {

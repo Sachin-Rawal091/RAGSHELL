@@ -31,6 +31,9 @@ import {
   orderNodesForSnapshotFlow,
 } from "./graphConversion";
 import { extractSourcesFromNodeRuns } from "./ingestionSource";
+import { extractTokenText } from "./traceEventModel";
+
+export { extractTokenText };
 
 export const MAX_LIVE_EVENTS = 500;
 export const MAX_INGESTION_RUNS = 40;
@@ -422,19 +425,6 @@ export function mapNodeRunsToStates(nodeRuns: NodeRun[]): Record<string, NodeExe
     };
   }
   return nextStates;
-}
-
-export function extractTokenText(data: unknown): string | null {
-  if (typeof data === "string") {
-    return data;
-  }
-  if (data && typeof data === "object") {
-    const tokenVal = (data as { token?: unknown }).token;
-    if (typeof tokenVal === "string") {
-      return tokenVal;
-    }
-  }
-  return null;
 }
 
 export function extractRootErrorFromDetails(

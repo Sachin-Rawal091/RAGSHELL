@@ -112,7 +112,7 @@ export class EncryptedSecretStore {
     };
   }
 
-  isEncryptionAvailable(): boolean {
+  private isEncryptionAvailable(): boolean {
     return typeof this.cipher.isEncryptionAvailable === "function"
       ? this.cipher.isEncryptionAvailable()
       : false;
@@ -123,10 +123,6 @@ export class EncryptedSecretStore {
       return await this.cipher.isAsyncEncryptionAvailable();
     }
     return this.isEncryptionAvailable();
-  }
-
-  getStorageBackendStatus(): SecretStorageBackendStatus {
-    return this.formatBackendStatus(this.isEncryptionAvailable());
   }
 
   async getStorageBackendStatusAsync(): Promise<SecretStorageBackendStatus> {
@@ -266,15 +262,6 @@ export class EncryptedSecretStore {
     }
   }
 
-  private assertSafeBackendForWrite(options?: SetSecretOptions): void {
-    const status = this.getStorageBackendStatus();
-    if (status.isWeakFallback && !options?.allowWeakFallback) {
-      throw new Error(
-        `OS keychain backend '${status.backend}' provides weak plaintext-equivalent storage on Linux. Explicit user consent is required.`
-      );
-    }
-  }
-
   private removeOrRefreshBackupAfterDelete(map: Record<string, string>): void {
     const bakPath = `${this.filePath}.bak`;
     if (!this.fsOps.existsSync(bakPath)) {
@@ -292,24 +279,6 @@ export class EncryptedSecretStore {
     } catch {
       // best-effort backup scrubbing; primary store already updated atomically
     }
-  }
-
-  setSecret(secretRef: string, plainText: string, options?: SetSecretOptions): void {
-    const validRef = validateSecretRef(secretRef);
-    if (typeof plainText !== "string" || plainText.trim().length === 0) {
-      throw new Error("API key cannot be empty.");
-    }
-    if (!this.isEncryptionAvailable() || typeof this.cipher.encryptString !== "function") {
-      throw new Error(
-        "OS secure keychain encryption (Electron safeStorage) is unavailable on this machine. Use .env or shell environment variables instead."
-      );
-    }
-    this.assertSafeBackendForWrite(options);
-
-    const encrypted = this.cipher.encryptString(plainText.trim());
-    const map = this.readRawMap();
-    map[validRef] = encrypted.toString("base64");
-    this.writeRawMap(map);
   }
 
   async setSecretAsync(
@@ -355,26 +324,6 @@ export class EncryptedSecretStore {
     this.writeRawMap(map);
     this.removeOrRefreshBackupAfterDelete(map);
     return true;
-  }
-
-  loadAllSecrets(): Record<string, string> {
-    if (!this.isEncryptionAvailable() || typeof this.cipher.decryptString !== "function") {
-      return {};
-    }
-    const map = this.readRawMap();
-    const decrypted: Record<string, string> = {};
-    for (const [ref, b64] of Object.entries(map)) {
-      try {
-        validateSecretRef(ref);
-        const plain = this.cipher.decryptString(Buffer.from(b64, "base64"));
-        if (plain) {
-          decrypted[ref] = plain;
-        }
-      } catch {
-        // Ignore undecryptable per-key ciphertexts (e.g. rotated profile) without overwriting store
-      }
-    }
-    return decrypted;
   }
 
   async loadAllSecretsAsync(): Promise<Record<string, string>> {

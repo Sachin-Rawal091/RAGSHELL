@@ -1207,7 +1207,7 @@ app.whenReady().then(() => {
     if (!rawPayload || typeof rawPayload !== "object") {
       throw new Error("Invalid approve-worker payload.");
     }
-    const { workerId, installSdk } = rawPayload as { workerId?: unknown; installSdk?: unknown };
+    const { workerId } = rawPayload as { workerId?: unknown };
     const cleanId = typeof workerId === "string" ? workerId.trim() : "";
     if (!cleanId) {
       throw new Error("workerId is required.");

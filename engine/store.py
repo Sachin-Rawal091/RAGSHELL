@@ -774,14 +774,6 @@ class RunStore:
             )
             self._conn.commit()
 
-    def get_runs_by_compare_group(self, compare_group_id: str) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM run WHERE compare_group_id = ? ORDER BY rowid",
-                (compare_group_id,),
-            ).fetchall()
-            return [dict(r) for r in rows]
-
     def get_node_runs(self, run_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(

@@ -397,47 +397,6 @@
   border-color: color-mix(in srgb, var(--status-error) 34%, transparent);
 }
 
-.rs-workflow-pill {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  background-color: var(--rs-bg);
-  border: 1px solid var(--rs-border);
-  border-radius: 7px;
-  padding: 2px 6px 2px 10px;
-  min-width: 170px;
-  max-width: 260px;
-  height: 34px;
-  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
-}
-
-.rs-workflow-pill:hover {
-  border-color: var(--rs-border-strong);
-}
-
-.rs-workflow-pill:focus-within {
-  border-color: var(--accent-primary);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-primary) 22%, transparent);
-}
-
-.rs-workflow-pill-input {
-  flex: 1;
-  min-width: 0;
-  background: transparent;
-  border: none;
-  color: var(--rs-fg);
-  font-weight: 600;
-  font-size: 14px;
-  padding: 2px 0;
-  outline: none;
-  user-select: text;
-  text-overflow: ellipsis;
-}
-
-.rs-workflow-pill-input:focus-visible {
-  outline: none;
-}
-
 .rs-workflow-card {
   background-color: var(--rs-bg);
   border: 1px solid var(--rs-border);
@@ -827,7 +786,6 @@ textarea:focus-visible,
   .react-flow__edge-path,
   .rs-btn,
   .rs-input,
-  .rs-workflow-pill,
   .rs-workflow-card,
   .rs-chat-composer,
   .rs-cmp-trace-btn,
@@ -6500,26 +6458,6 @@ body {
   gap: 8px;
 }
 
-.rs-cmp-topo-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px;
-  border-radius: var(--radius-card);
-  background-color: color-mix(in srgb, var(--accent-primary) 10%, var(--bg-secondary));
-  border: 1px solid color-mix(in srgb, var(--accent-primary) 34%, transparent);
-  color: var(--text-primary);
-  font-size: 12.5px;
-}
-
-.rs-cmp-topo-banner-copy {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
 .rs-cmp-chart-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -6564,16 +6502,6 @@ body {
   font-size: 10.5px;
   color: var(--text-secondary);
   margin-top: 2px;
-}
-
-.rs-cmp-topo-list {
-  margin: 0;
-  padding-left: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 12.5px;
-  color: var(--text-primary);
 }
 
 /* Redesigned Comparison Dashboard — Matchup Hero, KPI Cards, Setup Bar, Flow Diff, Split Answers */

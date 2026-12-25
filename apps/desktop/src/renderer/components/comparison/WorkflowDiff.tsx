@@ -11,7 +11,7 @@ interface WorkflowDiffProps {
 
 type DiffFilter = "all" | "diffs" | "ambiguous" | "swappable";
 
-function prettyNodeName(id: string | null | undefined, type?: string | null): string {
+export function prettyNodeName(id: string | null | undefined, type?: string | null): string {
   const base = type || id || "node";
   return base
     .replace(/_/g, " ")

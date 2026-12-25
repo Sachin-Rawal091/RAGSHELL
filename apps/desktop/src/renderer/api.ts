@@ -1,10 +1,10 @@
+import type { RagshellApi } from "../main/preload";
 import { fetchWithTimeout } from "./utils/httpUtils";
 import {
   ComparisonDetail,
   ComparisonListItem,
   ComparisonPreviewResponse,
   ComparisonProtocol,
-  ComparisonSwapRecord,
   ComparisonTestCaseInput,
   GraphDefinition,
   JudgeConfigSpec,
@@ -21,7 +21,6 @@ import {
   SdkConsentDetails,
   SelectPathOptions,
   SubscribeRunEventsOptions,
-  SwapOperation,
   WorkerLogsResponse,
   WorkflowSummary,
   WorkflowTemplateDetail,
@@ -31,59 +30,12 @@ import {
 
 declare global {
   interface Window {
-    ragshellApi?: {
-      getEngineConfig: () => Promise<{ apiUrl: string; token: string }>;
-      selectPath?: (options: SelectPathOptions) => Promise<string | null>;
-      authorizeTypedPath?: (payload: {
-        targetPath: string;
-        mode: "directory" | "file";
-      }) => Promise<{ approved: boolean; pathCanon?: string }>;
-      isKeychainAvailable?: () => Promise<{
-        available: boolean;
-        backend?: string | null;
-        isWeakFallback?: boolean;
-        corruptedError?: string | null;
-      }>;
-      saveSecret?: (secretRef: string, value: string) => Promise<{ ok: boolean }>;
-      deleteSecret?: (secretRef: string) => Promise<{ ok: boolean }>;
-      confirmWorkflowTrust?: (payload: {
-        workflowId?: string | null;
-        trustHash: string;
-      }) => Promise<{ approved: boolean }>;
-      approveWorker?: (payload: { workerId: string; installSdk?: boolean }) => Promise<unknown>;
-      scaffoldWorker?: (payload: {
-        repo_path: string;
-        filename?: string;
-        node_id?: string;
-      }) => Promise<{ file_path: string; filename: string; created?: boolean }>;
-      reloadEnv?: () => Promise<{ env_file: string | null; profiles: unknown[] }>;
-      importEnvFile?: () => Promise<{
-        canceled?: boolean;
-        env_file: string | null;
-        profiles: unknown[];
-      }>;
-      confirmProviderOrigin?: (payload: {
-        profileId: string;
-        payload: Record<string, unknown>;
-      }) => Promise<{ approved: boolean; profile?: unknown }>;
-      confirmJudgeTransfer?: (payload: {
-        provider_profile: string;
-        model: string;
-        api_base?: string | null;
-        ttl_seconds?: number;
-      }) => Promise<{
-        approved: boolean;
-        grant_id?: string;
-        provider?: string;
-        model?: string;
-        resolved_origin?: string | null;
-        requires_external_consent?: boolean;
-      }>;
-    };
+    ragshellApi?: Pick<RagshellApi, "getEngineConfig"> &
+      Partial<Omit<RagshellApi, "getEngineConfig">>;
   }
 }
 
-export class ApiError extends Error {
+class ApiError extends Error {
   status: number;
   code?: string;
   payload?: Record<string, unknown>;
@@ -496,8 +448,6 @@ export async function getRunDetails(runId: string): Promise<RunDetailsResponse> 
   return request(`/runs/${encodeURIComponent(runId)}`);
 }
 
-export type { SubscribeRunEventsOptions };
-
 export async function subscribeToRunEvents(
   runId: string,
   onEvent: (event: RunEvent) => void,
@@ -617,20 +567,6 @@ export async function deleteComparison(comparisonId: string): Promise<{ status: 
   });
 }
 
-export async function runComparisonSwap(
-  comparisonId: string,
-  payload: {
-    case_id: string;
-    operation: SwapOperation;
-    client_request_id?: string | null;
-  },
-): Promise<ComparisonSwapRecord> {
-  return request(`/comparisons/${encodeURIComponent(comparisonId)}/swap`, {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
-}
-
 export async function authorizeExternalJudgeTransfer(payload: {
   provider_profile: string;
   model: string;
@@ -661,7 +597,7 @@ export async function scaffoldWorker(payload: {
   return window.ragshellApi.scaffoldWorker(payload);
 }
 
-export type RegisterWorkerResult =
+type RegisterWorkerResult =
   | { ok: true; worker: WrappedWorkerRecord }
   | { ok: false; consent: SdkConsentDetails };
 

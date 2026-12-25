@@ -40,7 +40,7 @@ export interface SerializedCanvasGraph {
   edges: SerializedCanvasEdge[];
 }
 
-export type OpenModalKind = "workflows" | "providers" | "wrap_repo" | null;
+export type OpenModalKind = "workflows" | "wrap_repo" | null;
 export type RunViewTab = "answer" | "sources" | "trace";
 export type LeftRailTab = "components" | "data";
 export type WorkflowsModalTab = "templates" | "saved";
@@ -466,9 +466,7 @@ export function parseStoredUiSession(rawJson: string | null): PersistedUiSession
       ? parsed.runViewTab
       : "answer";
   const openModal: OpenModalKind =
-    parsed.openModal === "workflows" ||
-    parsed.openModal === "providers" ||
-    parsed.openModal === "wrap_repo"
+    parsed.openModal === "workflows" || parsed.openModal === "wrap_repo"
       ? parsed.openModal
       : null;
   const workflowsModalTab: WorkflowsModalTab =

@@ -24,7 +24,7 @@ from engine.providers import (
 )
 from engine.registry import RunContext, lazy_import_attr
 from engine.security import validate_resource_id
-from nodes._litellm_helpers import execute_litellm_completion
+from nodes._litellm_helpers import execute_litellm_completion, load_litellm_module
 
 _TOKEN_RE = re.compile(r"\w+")
 
@@ -512,7 +512,7 @@ _REFUSAL_START_RE = re.compile(
 
 
 def _get_litellm() -> Any:
-    return lazy_import_attr(globals(), "litellm")
+    return load_litellm_module(globals())
 
 
 def __getattr__(name: str) -> Any:

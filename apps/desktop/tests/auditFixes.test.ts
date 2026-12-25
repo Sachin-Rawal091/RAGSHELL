@@ -59,7 +59,7 @@ describe("httpUtils request timeout guard (AUD-17)", () => {
 });
 
 describe("EncryptedSecretStore POSIX .bak permissions (AUD-15)", () => {
-  it("applies 0o600 chmod to backup file on POSIX platforms", () => {
+  it("applies 0o600 chmod to backup file on POSIX platforms", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ragshell-sec-bak-"));
     try {
       const storePath = path.join(dir, "secrets.enc.json");
@@ -81,7 +81,7 @@ describe("EncryptedSecretStore POSIX .bak permissions (AUD-15)", () => {
           },
         }
       );
-      store.setSecret("provider_key:test", "dummy-value-for-unit-test");
+      await store.setSecretAsync("provider_key:test", "dummy-value-for-unit-test");
       assert.ok(
         chmodCalls.some((c) => c.file === `${storePath}.bak` && c.mode === 0o600),
         `Expected chmodSync 0o600 on ${storePath}.bak, got ${JSON.stringify(chmodCalls)}`

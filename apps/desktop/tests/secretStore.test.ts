@@ -39,27 +39,27 @@ function makeMockCipher(available = true): SecretCipher {
   };
 }
 
-test("EncryptedSecretStore stores only ciphertext on disk, roundtrips keys, and deletes cleanly", () => {
+test("EncryptedSecretStore stores only ciphertext on disk, roundtrips keys, and deletes cleanly", async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ragshell-secrets-"));
   const filePath = path.join(tempDir, "provider-secrets.enc.json");
 
   try {
     const store = new EncryptedSecretStore(filePath, makeMockCipher(true));
-    store.setSecret("provider_key:gemini_cloud", "super-secret-gemini-value");
-    store.setSecret("provider_key:groq_cloud", "super-secret-groq-value");
+    await store.setSecretAsync("provider_key:gemini_cloud", "super-secret-gemini-value");
+    await store.setSecretAsync("provider_key:groq_cloud", "super-secret-groq-value");
 
     // Verify plaintext does not appear anywhere on disk
     const rawOnDisk = fs.readFileSync(filePath, "utf8");
     assert.equal(rawOnDisk.includes("super-secret-gemini-value"), false);
     assert.equal(rawOnDisk.includes("super-secret-groq-value"), false);
 
-    const loaded = store.loadAllSecrets();
+    const loaded = await store.loadAllSecretsAsync();
     assert.equal(loaded["provider_key:gemini_cloud"], "super-secret-gemini-value");
     assert.equal(loaded["provider_key:groq_cloud"], "super-secret-groq-value");
 
     assert.equal(store.deleteSecret("provider_key:groq_cloud"), true);
     assert.equal(store.deleteSecret("provider_key:groq_cloud"), false);
-    assert.deepEqual(store.loadAllSecrets(), {
+    assert.deepEqual(await store.loadAllSecretsAsync(), {
       "provider_key:gemini_cloud": "super-secret-gemini-value",
     });
   } finally {
@@ -67,14 +67,14 @@ test("EncryptedSecretStore stores only ciphertext on disk, roundtrips keys, and 
   }
 });
 
-test("EncryptedSecretStore refuses insecure plaintext fallback when keychain is unavailable", () => {
+test("EncryptedSecretStore refuses insecure plaintext fallback when keychain is unavailable", async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ragshell-nocipher-"));
   const filePath = path.join(tempDir, "provider-secrets.enc.json");
 
   try {
     const store = new EncryptedSecretStore(filePath, makeMockCipher(false));
-    assert.throws(
-      () => store.setSecret("provider_key:openai_cloud", "sk-test-1234"),
+    await assert.rejects(
+      () => store.setSecretAsync("provider_key:openai_cloud", "sk-test-1234"),
       /safeStorage/
     );
     assert.equal(fs.existsSync(filePath), false);
@@ -346,7 +346,7 @@ test("resolveSyncedConfigForProfileChange syncs live/catalog model name and dime
   );
 });
 
-test("EncryptedSecretStore writes atomically with .bak, fails closed on corruption, retries EPERM, and checks Linux backend", () => {
+test("EncryptedSecretStore writes atomically with .bak, fails closed on corruption, retries EPERM, and checks Linux backend", async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ragshell-atomic-secrets-"));
   const filePath = path.join(tempDir, "provider-secrets.enc.json");
 
@@ -366,12 +366,12 @@ test("EncryptedSecretStore writes atomically with .bak, fails closed on corrupti
     };
 
     const store = new EncryptedSecretStore(filePath, makeMockCipher(true), { fsOps: flakyFs });
-    store.setSecret("provider_key:first", "secret-1");
+    await store.setSecretAsync("provider_key:first", "secret-1");
     assert.ok(renameAttempts >= 2);
     assert.equal(fs.existsSync(filePath), true);
 
     // Second save creates .bak backup of previous valid store & cleans temp files
-    store.setSecret("provider_key:second", "secret-2");
+    await store.setSecretAsync("provider_key:second", "secret-2");
     assert.equal(fs.existsSync(`${filePath}.bak`), true);
     const leftoverTmp = fs.readdirSync(tempDir).filter((f) => f.includes(".tmp."));
     assert.deepEqual(leftoverTmp, []);
@@ -379,13 +379,16 @@ test("EncryptedSecretStore writes atomically with .bak, fails closed on corrupti
     // Corrupt store fails closed instead of treating store as empty and clobbering file
     const corruptPayload = "{broken-json-never-overwrite";
     fs.writeFileSync(filePath, corruptPayload, "utf8");
-    assert.throws(() => store.loadAllSecrets(), SecretStoreCorruptedError);
-    assert.throws(() => store.setSecret("provider_key:third", "secret-3"), SecretStoreCorruptedError);
+    await assert.rejects(() => store.loadAllSecretsAsync(), SecretStoreCorruptedError);
+    await assert.rejects(
+      () => store.setSecretAsync("provider_key:third", "secret-3"),
+      SecretStoreCorruptedError
+    );
     assert.equal(fs.readFileSync(filePath, "utf8"), corruptPayload);
 
     // Wrong schema also fails closed
     fs.writeFileSync(filePath, JSON.stringify({ version: 99, secrets: {} }), "utf8");
-    assert.throws(() => store.loadAllSecrets(), SecretStoreCorruptedError);
+    await assert.rejects(() => store.loadAllSecretsAsync(), SecretStoreCorruptedError);
 
     // Linux basic_text fallback surface detection
     const linuxCipher: SecretCipher = {
@@ -393,7 +396,7 @@ test("EncryptedSecretStore writes atomically with .bak, fails closed on corrupti
       getSelectedStorageBackend: () => "basic_text",
     };
     const linuxStore = new EncryptedSecretStore(filePath, linuxCipher, { platform: "linux" });
-    const status = linuxStore.getStorageBackendStatus();
+    const status = await linuxStore.getStorageBackendStatusAsync();
     assert.equal(status.available, true);
     assert.equal(status.backend, "basic_text");
     assert.equal(status.isWeakFallback, true);

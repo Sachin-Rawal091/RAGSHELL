@@ -33,17 +33,6 @@ CaseStatus = Literal[
     "interrupted",
 ]
 
-SwapStatus = Literal[
-    "queued",
-    "running",
-    "cancelling",
-    "finished",
-    "partial",
-    "failed",
-    "cancelled",
-    "interrupted",
-]
-
 SIDE_EFFECT_NODE_TYPES = frozenset(
     {"http_node", "code_node", "lancedb_store", "folder_loader", "file_loader"}
 )

@@ -32,7 +32,7 @@ folder name so it can be renamed.
 2. `agent/09_roadmap.md` and the spec for the current phase
 3. `agent/13_risks_and_open_questions.md`
 4. Other files in `agent/`
-5. Working files (`Memory.md`, `Progress.md`, `Changes.md`, `AgentLog.md`)
+5. Working files (`Memory.md`, `Changes.md`, `AgentLog.md`; historical `docs/archive/development-history/Progress.md`)
 
 If two files in `agent/` disagree, stop, record it in
 `agent/13_risks_and_open_questions.md` under open questions, and do not pick
@@ -149,7 +149,7 @@ ragshell/
 |- agent/            the project plan (see above)
 |- Changes.md        file-by-file log of changes, additions, and refactors
 |- Memory.md         persistent agent memory: patterns, gotchas, environment details
-|- Progress.md       phase and task completion tracker
+|- docs/archive/     archived audits and superseded development history (incl. Progress.md)
 `- AgentLog.md       append-only chronological work log
 ```
 
@@ -194,7 +194,7 @@ full detail.
 ## Workflow for every session
 
 1. Read this file (`AGENT.md`), then `Memory.md` for persistent context.
-2. Read `Progress.md` to see what is done, in progress or blocked.
+2. Check `docs/archive/development-history/Progress.md` only for historical Phases 0–4 context.
 3. **Read `agent/README.md`, then the files for the current phase** (see the
    Documents table).
 4. Read recent entries in `AgentLog.md` and review `Changes.md`.
@@ -206,7 +206,6 @@ full detail.
 7. Before ending the session:
    - Document all file modifications and additions in `Changes.md`.
    - Append one entry to `AgentLog.md`.
-   - Update `Progress.md` with any status changes.
    - Update `Memory.md` if you learned something non-obvious.
    - Append any bug and its fix to `agent/14_bug_solution_log.md`.
 
@@ -235,7 +234,7 @@ Open questions raised: ...
 |---|---|
 | `agent/README.md` | Index of the project plan. |
 | `Memory.md` | Persistent agent memory: patterns, gotchas, environment details. |
-| `Progress.md` | Phase and task completion tracker. |
+| `docs/archive/development-history/Progress.md` | Archived Phases 0–4 completion tracker (superseded). |
 | `Changes.md` | File-by-file log of changes, additions, and refactors per session. |
 | `AgentLog.md` | Append-only chronological work log, one entry per session. |
 
@@ -249,7 +248,6 @@ A task is done when all of the following are true:
 - [ ] Every behavior in the phase's "done when" has an automated test.
 - [ ] File modifications and additions are recorded in `Changes.md`.
 - [ ] A log entry has been appended to `AgentLog.md`.
-- [ ] `Progress.md` has been updated with the new status.
 - [ ] `Memory.md` has been updated if anything non-obvious was learned.
 - [ ] Any new assumption is a Proposed row in `agent/10_decision_log.md`.
 - [ ] Names in code match the names in `agent/` exactly.

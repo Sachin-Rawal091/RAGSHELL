@@ -12,7 +12,7 @@ import { serializeCanvasGraph } from "../src/renderer/utils/sessionUtils";
 import { redactClientText } from "../src/renderer/utils/traceEventModel";
 
 describe("Security remediation regressions", () => {
-  it("gates weak Linux secret storage backend behind explicit allowWeakFallback consent", () => {
+  it("gates weak Linux secret storage backend behind explicit allowWeakFallback consent", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rs-sec-"));
     const storePath = path.join(tmpDir, "secrets.enc.json");
     const store = new EncryptedSecretStore(
@@ -26,9 +26,9 @@ describe("Security remediation regressions", () => {
       { platform: "linux" }
     );
     try {
-      assert.throws(() => store.setSecret("k1", "val"), /weak/i);
-      store.setSecret("k1", "val", { allowWeakFallback: true });
-      store.setSecret("k2", "val2", { allowWeakFallback: true });
+      await assert.rejects(() => store.setSecretAsync("k1", "val"), /weak/i);
+      await store.setSecretAsync("k1", "val", { allowWeakFallback: true });
+      await store.setSecretAsync("k2", "val2", { allowWeakFallback: true });
       const bakPath = `${storePath}.bak`;
       assert.equal(fs.existsSync(bakPath), true);
       assert.equal(store.deleteSecret("k2"), true);

@@ -28,9 +28,6 @@ MAX_CACHE_ENTRIES = 500
 MAX_CACHE_BYTES = 24 * 1024 * 1024  # 24 MiB serialized JSON (~50-120 MiB Python heap)
 MAX_ENTRY_BYTES = 4 * 1024 * 1024  # Skip caching single outputs > 4 MiB without flushing LRU
 
-_SELF_TIMED_NODE_TYPES = frozenset(
-    {"litellm_llm", "litellm_embedder", "query_transform", "http_node", "code_node"}
-)
 _ASYNC_LLM_NODE_TYPES = frozenset({"litellm_llm", "litellm_embedder", "query_transform"})
 
 

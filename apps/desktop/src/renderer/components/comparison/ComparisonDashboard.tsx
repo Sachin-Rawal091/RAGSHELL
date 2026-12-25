@@ -11,7 +11,6 @@ import {
 import type {
   ComparisonDetail,
   ScorecardRow,
-  SwapPlanItem,
   TopologyDiff,
   WorkflowAlignmentPayload,
 } from "../../types";
@@ -29,7 +28,7 @@ import {
   TrialOrderLineChart,
 } from "./ComparisonCharts";
 import { ComparisonSummary } from "./ComparisonSummary";
-import { WorkflowDiff } from "./WorkflowDiff";
+import { WorkflowDiff, prettyNodeName } from "./WorkflowDiff";
 import { CaseResults } from "./CaseResults";
 import { DecisionSummary } from "./DecisionSummary";
 import { MatchupHero } from "./MatchupHero";
@@ -49,9 +48,6 @@ interface ComparisonDashboardProps {
   nameB: string;
   selectedCaseIndex: number;
   onSelectCaseIndex: (idx: number) => void;
-  runningSwapPlanId: string | null;
-  swapError: string | null;
-  onRunSwap: (plan: SwapPlanItem, caseId: string) => void;
 }
 
 const TAB_SUBTITLES: Record<CompareDashboardTab, string> = {
@@ -502,12 +498,7 @@ export const ComparisonDashboard: React.FC<ComparisonDashboardProps> = ({
                 <div className="rs-cmp-topo-chip-list">
                   {topology.added_nodes.length > 0 ? (
                     topology.added_nodes.map((n) => {
-                      const label = (n.node_type || n.node_id)
-                        .replace(/_/g, " ")
-                        .replace(/\b\w/g, (ch) => ch.toUpperCase())
-                        .replace(/\bLlm\b/g, "LLM")
-                        .replace(/\bBm25\b/g, "BM25")
-                        .replace(/\bLitellm\b/g, "LiteLLM");
+                      const label = prettyNodeName(n.node_id, n.node_type);
                       return (
                         <span
                           key={n.node_id}
@@ -546,12 +537,7 @@ export const ComparisonDashboard: React.FC<ComparisonDashboardProps> = ({
                 <div className="rs-cmp-topo-chip-list">
                   {topology.removed_nodes.length > 0 ? (
                     topology.removed_nodes.map((n) => {
-                      const label = (n.node_type || n.node_id)
-                        .replace(/_/g, " ")
-                        .replace(/\b\w/g, (ch) => ch.toUpperCase())
-                        .replace(/\bLlm\b/g, "LLM")
-                        .replace(/\bBm25\b/g, "BM25")
-                        .replace(/\bLitellm\b/g, "LiteLLM");
+                      const label = prettyNodeName(n.node_id, n.node_type);
                       return (
                         <span
                           key={n.node_id}

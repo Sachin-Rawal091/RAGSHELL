@@ -102,10 +102,11 @@ def resolve_lancedb_uri(raw_uri: str | None, *, default_lancedb_uri: str | Path)
     return cleaned
 
 
-def _is_reparse_or_symlink(path: Path) -> bool:
+def is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if *path* is a symlink or Windows reparse point (fails closed on OSError)."""
     try:
         st = os.lstat(path)
-    except OSError:
+    except FileNotFoundError:
         return False
     if stat.S_ISLNK(st.st_mode):
         return True
@@ -115,13 +116,13 @@ def _is_reparse_or_symlink(path: Path) -> bool:
 
 
 def _assert_tree_has_no_symlinks(root: Path) -> None:
-    if _is_reparse_or_symlink(root):
+    if is_reparse_or_symlink(root):
         raise PermissionError(f"Blocked symlink/reparse legacy path: {root}")
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dp = Path(dirpath)
         for name in (*dirnames, *filenames):
             entry = dp / name
-            if _is_reparse_or_symlink(entry):
+            if is_reparse_or_symlink(entry):
                 raise PermissionError(f"Blocked symlink/reparse entry in legacy data: {entry}")
 
 
@@ -129,7 +130,7 @@ def _collect_relative_file_sizes(root: Path) -> dict[str, int]:
     _assert_tree_has_no_symlinks(root)
     files: dict[str, int] = {}
     for p in sorted(root.rglob("*")):
-        if _is_reparse_or_symlink(p):
+        if is_reparse_or_symlink(p):
             raise PermissionError(f"Blocked symlink/reparse entry in legacy data: {p}")
         if p.is_file():
             files[str(p.relative_to(root).as_posix())] = os.lstat(p).st_size
@@ -235,7 +236,7 @@ def migrate_legacy_data_if_needed(
     try:
         # 1. SQLite read-only online backup + integrity check + security state reset
         if src_db is not None and src_db.exists():
-            if _is_reparse_or_symlink(src_db):
+            if is_reparse_or_symlink(src_db):
                 raise PermissionError(f"Blocked symlink/reparse legacy database: {src_db}")
             if target_db.exists():
                 result["db_skipped"] = "destination_exists"
@@ -271,7 +272,7 @@ def migrate_legacy_data_if_needed(
             target_lance.is_dir() and not any(target_lance.iterdir())
         )
         if src_lance is not None and src_lance.exists():
-            if _is_reparse_or_symlink(src_lance):
+            if is_reparse_or_symlink(src_lance):
                 raise PermissionError(f"Blocked symlink/reparse legacy LanceDB: {src_lance}")
             if not target_lance_empty:
                 result["lancedb_skipped"] = "destination_non_empty"

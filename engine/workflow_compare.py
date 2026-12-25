@@ -104,7 +104,7 @@ class ComparisonProtocol(BaseModel):
 
     cache_mode: CacheMode = "cold"
     execution_order: ExecutionOrder = "alternating"
-    repetitions: int = Field(default=1, ge=1, le=5)
+    repetitions: int = Field(default=1, ge=1, le=MAX_REPETITIONS)
     warmup_trials: int = Field(default=0, ge=0, le=1)
     concurrency: Literal["sequential"] = "sequential"
     snapshot_policy: SnapshotPolicy = "warn_and_qualify"

@@ -13,13 +13,12 @@ import re
 import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
 from engine.comparison_scoring import score_deterministic_side
 
-EVALUATOR_PROTOCOL_VERSION = "eval-proto-v1.0"
 ANSWER_EVAL_VERSION = "det-v1.0"
 OPS_EVAL_VERSION = "ops-v1.0"
 
@@ -452,14 +451,6 @@ def build_shared_eval_context(
         query_tokens=q_toks,
         normalized_text_cache=cache,
     )
-
-
-class BaseEvaluator(Protocol):
-    evaluator_id: str
-    version: str
-    dimension: str
-
-    def evaluate(self, ctx: CaseEvalContext) -> list[MetricResult]: ...
 
 
 class AnswerQualityEvaluator:

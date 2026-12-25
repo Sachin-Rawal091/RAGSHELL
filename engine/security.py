@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from engine.paths import DEFAULT_LANCEDB_SENTINEL
+from engine.paths import DEFAULT_LANCEDB_SENTINEL, is_reparse_or_symlink
 
 TRUSTED = "trusted"
 UNTRUSTED = "untrusted"
@@ -401,17 +401,6 @@ def resolve_secret_headers_with_keys(
     return resolved, secret_values, secret_header_keys
 
 
-def resolve_secret_headers(
-    headers_json: str,
-    runtime_secrets: dict[str, str] | None,
-) -> tuple[dict[str, str], list[str]]:
-    """Parse *headers_json* and resolve ``${SECRET:...}`` / ``${ENV:...}`` strictly in RAM."""
-    resolved, secret_values, _keys = resolve_secret_headers_with_keys(
-        headers_json, runtime_secrets
-    )
-    return resolved, secret_values
-
-
 def redact_secrets(text: str, secrets_list: list[str] | set[str]) -> str:
     """Replace exact runtime secret substrings in *text* with ``[REDACTED]``."""
     masked = text
@@ -421,26 +410,15 @@ def redact_secrets(text: str, secrets_list: list[str] | set[str]) -> str:
     return masked
 
 
-def _extract_graph_nodes(graph: Any) -> list[dict[str, Any]]:
+def _extract_graph_section(graph: Any, key: str) -> list[dict[str, Any]]:
     if hasattr(graph, "model_dump"):
         raw = graph.model_dump(mode="json")
     elif isinstance(graph, dict):
         raw = graph
     else:
         return []
-    nodes = raw.get("nodes")
-    return list(nodes) if isinstance(nodes, list) else []
-
-
-def _extract_graph_edges(graph: Any) -> list[dict[str, Any]]:
-    if hasattr(graph, "model_dump"):
-        raw = graph.model_dump(mode="json")
-    elif isinstance(graph, dict):
-        raw = graph
-    else:
-        return []
-    edges = raw.get("edges")
-    return list(edges) if isinstance(edges, list) else []
+    items = raw.get(key)
+    return list(items) if isinstance(items, list) else []
 
 
 def compute_workflow_trust_hash(
@@ -455,7 +433,7 @@ def compute_workflow_trust_hash(
     """
     worker_hashes = worker_command_hashes or {}
     projected_nodes: list[dict[str, Any]] = []
-    for node in _extract_graph_nodes(graph):
+    for node in _extract_graph_section(graph, "nodes"):
         if not isinstance(node, dict):
             continue
         nid = str(node.get("id") or "")
@@ -477,7 +455,7 @@ def compute_workflow_trust_hash(
     projected_nodes.sort(key=lambda item: (item["id"], item["type"]))
 
     projected_edges: list[dict[str, str]] = []
-    for edge in _extract_graph_edges(graph):
+    for edge in _extract_graph_section(graph, "edges"):
         if not isinstance(edge, dict):
             continue
         projected_edges.append(
@@ -554,25 +532,13 @@ def collect_authorized_roots(
     return roots
 
 
-def _is_lstat_reparse_or_symlink(path: Path) -> bool:
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    file_attrs = getattr(st, "st_file_attributes", 0)
-    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
-    return bool(sys.platform == "win32" and (file_attrs & reparse_flag))
-
-
 def reject_reparse_or_symlink(
     path: Path,
     *,
     check_ancestors_within: list[Path] | None = None,
 ) -> None:
     """Reject symlinks and Windows NTFS junctions/reparse points on target & traversed nodes."""
-    if _is_lstat_reparse_or_symlink(path):
+    if is_reparse_or_symlink(path):
         raise PermissionError(f"Blocked symlink or reparse point: {path}")
 
     if not check_ancestors_within:
@@ -591,7 +557,7 @@ def reject_reparse_or_symlink(
                 break
         except OSError:
             pass
-        if _is_lstat_reparse_or_symlink(parent):
+        if is_reparse_or_symlink(parent):
             raise PermissionError(f"Blocked symlink or reparse point in path ancestor: {parent}")
 
 
@@ -937,7 +903,7 @@ def find_graph_security_risks(
     auth_roots = collect_authorized_roots(store, include_workspace_data=True)
     workspace_root = get_workspace_data_root().parent
 
-    for node in _extract_graph_nodes(graph):
+    for node in _extract_graph_section(graph, "nodes"):
         if not isinstance(node, dict):
             continue
         nid = str(node.get("id") or "")

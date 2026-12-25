@@ -144,7 +144,7 @@ test("saveStoredUiSession and loadStoredUiSession roundtrip active workflow, pag
     ingestionCanvas: { nodes: [], edges: [] },
     leftRailTab: "data",
     runViewTab: "trace",
-    openModal: "providers",
+    openModal: "wrap_repo",
     workflowsModalTab: "saved",
     selectedProviderProfileId: "gemini_cloud",
     chatTurns: [
@@ -165,7 +165,7 @@ test("saveStoredUiSession and loadStoredUiSession roundtrip active workflow, pag
   assert.equal(restored.viewMode, "run");
   assert.equal(restored.leftRailTab, "data");
   assert.equal(restored.runViewTab, "trace");
-  assert.equal(restored.openModal, "providers");
+  assert.equal(restored.openModal, "wrap_repo");
   assert.equal(restored.workflowsModalTab, "saved");
   assert.equal(restored.selectedProviderProfileId, "gemini_cloud");
   assert.equal(restored.selectedNodeId, "llm");

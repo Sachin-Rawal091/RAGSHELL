@@ -578,13 +578,13 @@ def check_graph_index_compatibility(
     embedders = [
         n
         for n in graph.nodes
-        if n.type == "litellm_embedder" and not bool(n.config.get("__bypass__", False))
+        if n.type == "litellm_embedder" and not bool(n.config.get(BYPASS_CONFIG_KEY, False))
     ]
     retrievers = [
         n
         for n in graph.nodes
         if n.type in ("vector_retriever", "lancedb_store")
-        and not bool(n.config.get("__bypass__", False))
+        and not bool(n.config.get(BYPASS_CONFIG_KEY, False))
     ]
 
     for ret in retrievers:

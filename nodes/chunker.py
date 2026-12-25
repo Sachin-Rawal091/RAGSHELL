@@ -46,10 +46,6 @@ DEFAULT_SEPARATORS: tuple[str, ...] = (
     "",
 )
 
-VALID_KEEP_SEPARATOR = ("end", "start", "none")
-VALID_OVERLAP_MODE = ("piece", "word_tail", "char_tail")
-VALID_LENGTH_UNIT = ("characters", "tokens")
-
 
 def _get_regex() -> Any:
     return lazy_import_attr(globals(), "regex")

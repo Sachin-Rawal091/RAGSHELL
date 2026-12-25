@@ -78,7 +78,7 @@ export interface NumberFieldProps {
   onChange: (nextValue: number | null | undefined) => void;
 }
 
-export const NumberField: React.FC<NumberFieldProps> = ({
+const NumberField: React.FC<NumberFieldProps> = ({
   id,
   value,
   defaultValue,
@@ -165,7 +165,7 @@ export interface StringArrayFieldProps {
   onChange: (nextValues: string[]) => void;
 }
 
-export const StringArrayField: React.FC<StringArrayFieldProps> = ({
+const StringArrayField: React.FC<StringArrayFieldProps> = ({
   id,
   value,
   placeholder,
@@ -219,7 +219,7 @@ export interface SeparatorsListFieldProps {
   onChange: (nextValues: string[]) => void;
 }
 
-export const SeparatorsListField: React.FC<SeparatorsListFieldProps> = ({
+const SeparatorsListField: React.FC<SeparatorsListFieldProps> = ({
   id,
   value,
   compact = false,
@@ -348,7 +348,7 @@ export interface JsonValueFieldProps {
   onChange: (nextVal: unknown) => void;
 }
 
-export const JsonValueField: React.FC<JsonValueFieldProps> = ({
+const JsonValueField: React.FC<JsonValueFieldProps> = ({
   id,
   value,
   compact = false,

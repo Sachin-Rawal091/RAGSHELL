@@ -987,10 +987,6 @@ def create_app(
 
     # -- Main-Only Path Authorization (Batch 1b) -------------------------------
 
-    @app.get("/paths/authorized", dependencies=[Depends(verify_token)])
-    async def list_authorized_paths() -> list[dict[str, Any]]:
-        return app.state.store.list_authorized_paths()
-
     @app.post(
         "/internal/paths/authorize",
         dependencies=[Depends(verify_token), Depends(verify_main_secret)],

@@ -25,7 +25,6 @@ from nodes.retriever import VectorRetrieverConfig
 from nodes.vector_store import LanceDBStoreConfig
 
 SCHEMAS_DIR = Path(__file__).parent.parent / "schemas"
-SCHEMAS_DIR.mkdir(exist_ok=True)
 
 models = {
     "node_manifest.json": NodeManifest,
