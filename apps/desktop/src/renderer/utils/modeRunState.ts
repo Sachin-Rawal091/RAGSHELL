@@ -407,6 +407,14 @@ export function mapNodeRunsToStates(nodeRuns: NodeRun[]): Record<string, NodeExe
     const isSkipped =
       Boolean(nr.outputs && typeof nr.outputs === "object" && "__skipped__" in nr.outputs) ||
       (typeof nr.cache_key === "string" && nr.cache_key.startsWith("skipped:"));
+    const prev = nextStates[nr.node_id];
+    if (
+      isSkipped &&
+      prev &&
+      (prev.status === "success" || prev.status === "cached" || prev.status === "error")
+    ) {
+      continue;
+    }
     nextStates[nr.node_id] = {
       status: nr.error ? "error" : isSkipped ? "skipped" : nr.cache_hit ? "cached" : "success",
       durationMs: nr.duration_ms,
@@ -535,13 +543,20 @@ function applySingleWsEventToModeState(
     } else if (event.type === "finished") {
       const skipped = Boolean(event.data?.skipped);
       const cached = Boolean(event.data?.cache_hit);
-      nextNodeStates = {
-        ...state.nodeRunStates,
-        [nid]: {
-          status: skipped ? "skipped" : cached ? "cached" : "success",
-          durationMs: event.data?.duration_ms,
-        },
-      };
+      const prev = state.nodeRunStates[nid];
+      if (
+        !skipped ||
+        !prev ||
+        (prev.status !== "success" && prev.status !== "cached" && prev.status !== "error")
+      ) {
+        nextNodeStates = {
+          ...state.nodeRunStates,
+          [nid]: {
+            status: skipped ? "skipped" : cached ? "cached" : "success",
+            durationMs: event.data?.duration_ms,
+          },
+        };
+      }
     } else if (event.type === "error") {
       nextNodeStates = {
         ...state.nodeRunStates,

@@ -274,6 +274,10 @@ export function buildTraceModel(
       const isSkipped = Boolean(dataObj?.skipped);
       const isCached = Boolean(dataObj?.cache_hit);
       if (isSkipped) {
+        // Never downgrade a node that already ran successfully in an earlier loop iteration.
+        if (row.status === "success" || row.status === "cached") {
+          continue;
+        }
         row.status = "skipped";
       } else if (isCached) {
         row.status = "cached";

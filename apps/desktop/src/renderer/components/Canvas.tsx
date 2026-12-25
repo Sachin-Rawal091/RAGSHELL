@@ -1,8 +1,9 @@
-import React, { useCallback, useContext, useMemo, useRef, useState } from "react";
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   ReactFlow,
   Background,
   Controls,
+  ControlButton,
   Node,
   Edge,
   Connection,
@@ -16,9 +17,12 @@ import {
   applyEdgeChanges,
   BackgroundVariant,
 } from "@xyflow/react";
+import { LayoutGrid } from "lucide-react";
 import "@xyflow/react/dist/style.css";
 import { CustomNode } from "./CustomNode";
+import { DeletableEdge } from "./DeletableEdge";
 import { NodeManifest } from "../types";
+import { autoLayoutNodes } from "../utils/layoutUtils";
 import {
   ActiveConnectionInfo,
   DEFAULT_EDGE_STROKE_WIDTH,
@@ -52,6 +56,26 @@ export function useConnectionPreview(): ConnectionPreviewContextValue {
   return useContext(ConnectionPreviewContext);
 }
 
+export interface EdgeInteractionContextValue {
+  hoveredEdgeId: string | null;
+  cancelHoverClear: () => void;
+  scheduleHoverClear: () => void;
+}
+
+const DEFAULT_EDGE_INTERACTION_CONTEXT: EdgeInteractionContextValue = {
+  hoveredEdgeId: null,
+  cancelHoverClear: () => {},
+  scheduleHoverClear: () => {},
+};
+
+export const EdgeInteractionContext = React.createContext<EdgeInteractionContextValue>(
+  DEFAULT_EDGE_INTERACTION_CONTEXT
+);
+
+export function useEdgeInteraction(): EdgeInteractionContextValue {
+  return useContext(EdgeInteractionContext);
+}
+
 interface CanvasProps {
   nodes: Node[];
   edges: Edge[];
@@ -76,9 +100,50 @@ export const Canvas: React.FC<CanvasProps> = React.memo(({
   canvasBackground = "dots",
 }) => {
   const nodeTypes = useMemo(() => ({ customNode: CustomNode }), []);
+  const edgeTypes = useMemo(() => ({ default: DeletableEdge }), []);
   const rfInstanceRef = useRef<ReactFlowInstance | null>(null);
   const [activeConnection, setActiveConnection] =
     useState<ActiveConnectionInfo | null>(null);
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
+  const hoverClearTimerRef = useRef<number | null>(null);
+
+  const cancelHoverClear = useCallback(() => {
+    if (hoverClearTimerRef.current !== null) {
+      window.clearTimeout(hoverClearTimerRef.current);
+      hoverClearTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleHoverClear = useCallback(() => {
+    cancelHoverClear();
+    hoverClearTimerRef.current = window.setTimeout(() => {
+      setHoveredEdgeId(null);
+      hoverClearTimerRef.current = null;
+    }, 160);
+  }, [cancelHoverClear]);
+
+  useEffect(() => cancelHoverClear, [cancelHoverClear]);
+
+  const handleEdgeMouseEnter = useCallback(
+    (_event: React.MouseEvent, edge: Edge) => {
+      cancelHoverClear();
+      setHoveredEdgeId(edge.id);
+    },
+    [cancelHoverClear]
+  );
+
+  const handleEdgeMouseLeave = useCallback(() => {
+    scheduleHoverClear();
+  }, [scheduleHoverClear]);
+
+  const edgeInteractionValue = useMemo<EdgeInteractionContextValue>(
+    () => ({
+      hoveredEdgeId,
+      cancelHoverClear,
+      scheduleHoverClear,
+    }),
+    [hoveredEdgeId, cancelHoverClear, scheduleHoverClear]
+  );
 
   // Only propagate node array into ConnectionPreviewContext while actively wiring ports
   const wiringNodes = activeConnection ? nodes : EMPTY_NODES;
@@ -230,6 +295,16 @@ export const Canvas: React.FC<CanvasProps> = React.memo(({
     onNodeSelect(null);
   }, [onNodeSelect]);
 
+  const handleAutoLayout = useCallback(() => {
+    const currentNodes = nodesRef.current;
+    if (currentNodes.length === 0) return;
+    const arranged = autoLayoutNodes(currentNodes, edgesRef.current);
+    onNodesChange(arranged);
+    window.requestAnimationFrame(() => {
+      rfInstanceRef.current?.fitView({ padding: 0.16, duration: 250 });
+    });
+  }, [onNodesChange]);
+
   const onDragOver = useCallback((event: React.DragEvent) => {
     event.preventDefault();
     event.dataTransfer.dropEffect = "move";
@@ -274,49 +349,63 @@ export const Canvas: React.FC<CanvasProps> = React.memo(({
       onDrop={onDrop}
     >
       <ConnectionPreviewContext.Provider value={previewContextValue}>
-        <ReactFlow
-          onInit={(instance) => {
-            rfInstanceRef.current = instance;
-          }}
-          nodes={nodes}
-          edges={styledEdges}
-          onNodesChange={handleNodesChange}
-          onEdgesChange={handleEdgesChange}
-          onNodesDelete={onNodesDelete}
-          onConnect={onConnect}
-          onConnectStart={handleConnectStart}
-          onConnectEnd={handleConnectEnd}
-          onClickConnectStart={handleConnectStart}
-          onClickConnectEnd={handleConnectEnd}
-          onReconnect={onReconnect}
-          nodeTypes={nodeTypes}
-          isValidConnection={isValidConnection}
-          connectionLineType={ConnectionLineType.Bezier}
-          connectionLineStyle={connectionLineStyle}
-          connectionRadius={28}
-          connectOnClick={true}
-          edgesFocusable={true}
-          edgesReconnectable={true}
-          onNodeClick={handleNodeClick}
-          onPaneClick={handlePaneClick}
-          deleteKeyCode={["Backspace", "Delete"]}
-          fitView
-        >
-          {canvasBackground !== "plain" && (
-            <Background
-              variant={
-                canvasBackground === "grid"
-                  ? BackgroundVariant.Lines
-                  : BackgroundVariant.Dots
-              }
-              gap={canvasBackground === "grid" ? 28 : 20}
-              size={canvasBackground === "grid" ? 1 : 1.5}
-              color="var(--border-subtle)"
-              style={{ opacity: "var(--canvas-pattern-opacity, 1)" } as React.CSSProperties}
-            />
-          )}
-          <Controls />
-        </ReactFlow>
+        <EdgeInteractionContext.Provider value={edgeInteractionValue}>
+          <ReactFlow
+            onInit={(instance) => {
+              rfInstanceRef.current = instance;
+            }}
+            nodes={nodes}
+            edges={styledEdges}
+            onNodesChange={handleNodesChange}
+            onEdgesChange={handleEdgesChange}
+            onNodesDelete={onNodesDelete}
+            onConnect={onConnect}
+            onConnectStart={handleConnectStart}
+            onConnectEnd={handleConnectEnd}
+            onClickConnectStart={handleConnectStart}
+            onClickConnectEnd={handleConnectEnd}
+            onReconnect={onReconnect}
+            onEdgeMouseEnter={handleEdgeMouseEnter}
+            onEdgeMouseLeave={handleEdgeMouseLeave}
+            nodeTypes={nodeTypes}
+            edgeTypes={edgeTypes}
+            isValidConnection={isValidConnection}
+            connectionLineType={ConnectionLineType.Bezier}
+            connectionLineStyle={connectionLineStyle}
+            connectionRadius={28}
+            connectOnClick={true}
+            edgesFocusable={true}
+            edgesReconnectable={true}
+            onNodeClick={handleNodeClick}
+            onPaneClick={handlePaneClick}
+            deleteKeyCode={["Backspace", "Delete"]}
+            fitView
+          >
+            {canvasBackground !== "plain" && (
+              <Background
+                variant={
+                  canvasBackground === "grid"
+                    ? BackgroundVariant.Lines
+                    : BackgroundVariant.Dots
+                }
+                gap={canvasBackground === "grid" ? 28 : 20}
+                size={canvasBackground === "grid" ? 1 : 1.5}
+                color="var(--border-subtle)"
+                style={{ opacity: "var(--canvas-pattern-opacity, 1)" } as React.CSSProperties}
+              />
+            )}
+            <Controls>
+              <ControlButton
+                onClick={handleAutoLayout}
+                title="Auto-arrange nodes"
+                aria-label="Auto-arrange nodes"
+                disabled={nodes.length === 0}
+              >
+                <LayoutGrid size={14} aria-hidden="true" />
+              </ControlButton>
+            </Controls>
+          </ReactFlow>
+        </EdgeInteractionContext.Provider>
       </ConnectionPreviewContext.Provider>
 
       <div
@@ -332,7 +421,7 @@ export const Canvas: React.FC<CanvasProps> = React.memo(({
                 ? "output -> select matching input"
                 : "input -> select matching output"
             })`
-          : "Drag or click ports to wire nodes • Click line + Delete/Backspace to remove"}
+          : "Drag or click ports to wire nodes • Hover/click a line to cut it or press Delete"}
       </div>
     </div>
   );

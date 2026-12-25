@@ -11,6 +11,7 @@ import {
   createInitialModeRunStates,
   getExecutionStatus,
   isModeBusy,
+  mapNodeRunsToStates,
   routeRunUpdate,
 } from "../src/renderer/utils/modeRunState";
 
@@ -394,4 +395,39 @@ test("launch_accepted with recordChatTurn: false keeps chatTurns and draftQuery 
   assert.equal(states.query.latestRunId, "canvas-run-2");
   assert.equal(states.query.events.length, 3);
   assert.equal(states.query.streamingAnswer, "canvas stream");
+});
+
+test("mapNodeRunsToStates and live ws_event do not downgrade executed nodes to skipped on loop exit", () => {
+  const mapped = mapNodeRunsToStates([
+    { id: "nr1", run_id: "r1", node_id: "qt", iteration: 1, duration_ms: 1055, outputs: { query: "q1" } },
+    { id: "nr2", run_id: "r1", node_id: "qt", iteration: 2, duration_ms: 1315, outputs: { query: "q2" } },
+    { id: "nr3", run_id: "r1", node_id: "qt", iteration: 3, duration_ms: 0, cache_key: "skipped:qt:3", outputs: { __skipped__: true } },
+    { id: "nr4", run_id: "r1", node_id: "never", iteration: 1, duration_ms: 0, cache_key: "skipped:never:1", outputs: { __skipped__: true } },
+  ]);
+  assert.equal(mapped.qt.status, "success");
+  assert.equal(mapped.qt.durationMs, 1315);
+  assert.equal(mapped.never.status, "skipped");
+
+  let states = createInitialModeRunStates();
+  states = routeRunUpdate(states, "query", { type: "request_launch", runId: "r-loop", kind: "primary", startedAt: 1 });
+  states = routeRunUpdate(states, "query", {
+    type: "launch_accepted",
+    runId: "r-loop",
+    snapshot: makeSnapshot("r-loop", "query", "test"),
+    submittedQuery: "test",
+    nodeCount: 2,
+    startedAt: 2,
+  });
+  states = routeRunUpdate(states, "query", {
+    type: "ws_event",
+    runId: "r-loop",
+    event: { seq: 1, type: "finished", node_id: "qt", data: { duration_ms: 900, iteration: 1 }, timestamp: "t1" },
+  });
+  states = routeRunUpdate(states, "query", {
+    type: "ws_event",
+    runId: "r-loop",
+    event: { seq: 2, type: "finished", node_id: "qt", data: { skipped: true, duration_ms: 0, iteration: 2 }, timestamp: "t2" },
+  });
+  assert.equal(states.query.nodeRunStates.qt.status, "success");
+  assert.equal(states.query.nodeRunStates.qt.durationMs, 900);
 });

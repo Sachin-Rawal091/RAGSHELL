@@ -1,8 +1,8 @@
 {
   "properties": {
     "technique": {
-      "default": "hyde",
-      "description": "Transform technique: hyde (hypothetical passage), rewrite (search-optimized query), expand (append domain synonyms), or step_back (broader conceptual query)",
+      "default": "rewrite",
+      "description": "Transform technique: rewrite (search-optimized query, safest default), expand (append domain synonyms), step_back (broader conceptual query), or hyde (hypothetical passage)",
       "enum": [
         "hyde",
         "rewrite",

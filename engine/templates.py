@@ -387,23 +387,29 @@ def get_ingestion_template() -> GraphDefinition:
 
 
 def get_agentic_rag_template() -> GraphDefinition:
-    """Self-correcting Agentic RAG loop with bounded query rewrite & re-embedding."""
+    """Self-correcting Agentic RAG loop transforming every query before retrieval and on retry."""
     return GraphDefinition(
         id="template_agentic_rag",
         name="Agentic RAG (Retry Loop)",
         nodes=[
             GraphNode(id="q", type="query_input", config={}, position={"x": 40, "y": 150}),
             GraphNode(
+                id="qt",
+                type="query_transform",
+                config={"technique": "rewrite", "execution_mode": "auto"},
+                position={"x": 270, "y": 150},
+            ),
+            GraphNode(
                 id="emb",
                 type="litellm_embedder",
                 config={"model": "ollama/nomic-embed-text", "dimension": 768},
-                position={"x": 270, "y": 150},
+                position={"x": 510, "y": 150},
             ),
             GraphNode(
                 id="ret",
                 type="vector_retriever",
                 config={"uri": ".ragshell/lancedb", "table_name": "knowledge", "top_k": 5},
-                position={"x": 510, "y": 150},
+                position={"x": 750, "y": 150},
             ),
             GraphNode(
                 id="loop",
@@ -413,13 +419,7 @@ def get_agentic_rag_template() -> GraphDefinition:
                     "min_context_count": 2,
                     "max_distance_threshold": 0.6,
                 },
-                position={"x": 760, "y": 150},
-            ),
-            GraphNode(
-                id="qt",
-                type="query_transform",
-                config={"technique": "rewrite", "execution_mode": "auto"},
-                position={"x": 510, "y": 360},
+                position={"x": 990, "y": 150},
             ),
             GraphNode(
                 id="prompt",
@@ -427,26 +427,29 @@ def get_agentic_rag_template() -> GraphDefinition:
                 config={
                     "system_prompt": (
                         "Answer the question strictly using the provided context. "
-                        "If insufficient, say so."
+                        "If insufficient, say so.\n{context}"
                     ),
                     "user_template": "{query}",
                 },
-                position={"x": 1030, "y": 150},
+                position={"x": 1230, "y": 150},
             ),
             GraphNode(
                 id="llm",
                 type="litellm_llm",
                 config={"model": "ollama/llama3.1:8b", "temperature": 0.2, "streaming": True},
-                position={"x": 1270, "y": 150},
+                position={"x": 1470, "y": 150},
             ),
-            GraphNode(id="out", type="output", config={}, position={"x": 1510, "y": 150}),
+            GraphNode(id="out", type="output", config={}, position={"x": 1710, "y": 150}),
         ],
         edges=[
             GraphEdge(
-                source_node="q", source_port="query", target_node="emb", target_port="query"
+                source_node="q", source_port="query", target_node="qt", target_port="query"
             ),
             GraphEdge(
-                source_node="q", source_port="query", target_node="loop", target_port="query"
+                source_node="qt", source_port="query", target_node="emb", target_port="query"
+            ),
+            GraphEdge(
+                source_node="qt", source_port="query", target_node="loop", target_port="query"
             ),
             GraphEdge(
                 source_node="emb",
@@ -464,18 +467,6 @@ def get_agentic_rag_template() -> GraphDefinition:
                 source_node="loop",
                 source_port="retry_query",
                 target_node="qt",
-                target_port="query",
-            ),
-            GraphEdge(
-                source_node="qt",
-                source_port="query",
-                target_node="emb",
-                target_port="query",
-            ),
-            GraphEdge(
-                source_node="qt",
-                source_port="query",
-                target_node="loop",
                 target_port="query",
             ),
             GraphEdge(

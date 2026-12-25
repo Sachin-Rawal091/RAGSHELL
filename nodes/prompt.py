@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from engine.contracts import PortType
+from engine.events import RunEvent, RunEventType
 from engine.manifest import NodeCategory, NodeManifest, PortDef
 from engine.registry import RunContext
 
@@ -60,6 +61,20 @@ async def prompt_template_run(
             passages.append(str(item))
 
     context_str = "\n\n".join(passages)
+    has_context_placeholder = (
+        "{context}" in cfg.system_prompt or "{context}" in cfg.user_template
+    )
+    if context_str and not has_context_placeholder:
+        ctx.emit(
+            RunEvent(
+                type=RunEventType.PROGRESS,
+                node_id=ctx.node_id,
+                data=(
+                    "Warning: prompt_template received context chunks, but neither "
+                    "system_prompt nor user_template contains '{context}'."
+                ),
+            )
+        )
     system_content = cfg.system_prompt.replace("{context}", context_str)
     user_content = cfg.user_template.replace("{query}", query)
 

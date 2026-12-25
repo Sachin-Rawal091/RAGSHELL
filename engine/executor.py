@@ -298,8 +298,10 @@ async def _execute_control_flow_graph(
 
         loop_bodies[gnode.id] = body
         for es in edges:
-            if es.edge.source_node in body and (
-                es.edge.target_node in body or es.edge.target_node == gnode.id
+            is_retry_out = es.edge.source_node == gnode.id and es.edge.source_port == "retry_query"
+            if is_retry_out or (
+                es.edge.source_node in body
+                and (es.edge.target_node in body or es.edge.target_node == gnode.id)
             ):
                 es.is_feedback = True
 

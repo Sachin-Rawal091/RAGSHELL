@@ -485,3 +485,132 @@ class TestRouterAndLoopExecution:
         pass1_rows = {r["node_id"]: r for r in store.get_node_runs("r-pass1")}
         assert json.loads(pass1_rows["qt"]["outputs"]).get(CONTROL_SKIPPED_KEY) is True
         store.close()
+
+    def test_pre_retrieval_query_transform_runs_on_pass1_and_retries_without_skip(self):
+        """Pre-retrieval qt (q -> qt -> emb -> ret -> loop --retry--> qt) runs on every query."""
+        reg = _branch_test_registry()
+        graph = GraphDefinition(
+            id="g-always-qt",
+            nodes=[
+                GraphNode(id="q", type="query_input"),
+                GraphNode(id="qt", type="mock_qt"),
+                GraphNode(id="emb", type="mock_emb"),
+                GraphNode(id="ret", type="mock_ret"),
+                GraphNode(
+                    id="loop",
+                    type="loop_node",
+                    config={"max_iterations": 3, "min_context_count": 2},
+                ),
+                GraphNode(id="prompt", type="stub_prompt"),
+                GraphNode(id="llm", type="stub_llm"),
+                GraphNode(id="out", type="output"),
+            ],
+            edges=[
+                GraphEdge(
+                    source_node="q", source_port="query", target_node="qt", target_port="query"
+                ),
+                GraphEdge(
+                    source_node="qt", source_port="query", target_node="emb", target_port="query"
+                ),
+                GraphEdge(
+                    source_node="qt", source_port="query", target_node="loop", target_port="query"
+                ),
+                GraphEdge(
+                    source_node="emb",
+                    source_port="embeddings",
+                    target_node="ret",
+                    target_port="embeddings",
+                ),
+                GraphEdge(
+                    source_node="ret",
+                    source_port="context",
+                    target_node="loop",
+                    target_port="context",
+                ),
+                GraphEdge(
+                    source_node="loop",
+                    source_port="retry_query",
+                    target_node="qt",
+                    target_port="query",
+                ),
+                GraphEdge(
+                    source_node="loop",
+                    source_port="final_context",
+                    target_node="prompt",
+                    target_port="context",
+                ),
+                GraphEdge(
+                    source_node="q", source_port="query", target_node="prompt", target_port="query"
+                ),
+                GraphEdge(
+                    source_node="prompt",
+                    source_port="messages",
+                    target_node="llm",
+                    target_port="messages",
+                ),
+                GraphEdge(
+                    source_node="llm",
+                    source_port="answer",
+                    target_node="out",
+                    target_port="answer",
+                ),
+            ],
+        )
+        validate_graph(graph, reg)
+
+        store = RunStore(":memory:")
+        events: list[RunEvent] = []
+        # Even though mock_qt makes pass-1 retrieval succeed immediately (loop -> done on iter 1),
+        # qt MUST execute on pass 1 and MUST NOT emit any skipped record or event.
+        Executor(graph, reg, store).compile_and_run(
+            {"query": "user question"}, run_id="r-always-qt-done", emit=events.append
+        )
+        qt_rows = [r for r in store.get_node_runs("r-always-qt-done") if r["node_id"] == "qt"]
+        assert len(qt_rows) == 1
+        assert json.loads(qt_rows[0]["outputs"]) == {"query": "expanded:user question"}
+        assert not any(
+            ev.node_id == "qt" and isinstance(ev.data, dict) and ev.data.get("skipped")
+            for ev in events
+        )
+        emb_rows = [r for r in store.get_node_runs("r-always-qt-done") if r["node_id"] == "emb"]
+        assert json.loads(emb_rows[0]["inputs"]) == {"query": "expanded:user question"}
+
+        # Retry path: force always_empty so loop retries; qt runs on every iteration, never skipped
+        retry_graph = graph.model_copy(deep=True)
+        for n in retry_graph.nodes:
+            if n.id == "ret":
+                n.config = {"always_empty": True}
+            elif n.id == "loop":
+                n.config = {"max_iterations": 2, "min_context_count": 2}
+        retry_events: list[RunEvent] = []
+        Executor(retry_graph, reg, store).compile_and_run(
+            {"query": "hard query"}, run_id="r-always-qt-retry", emit=retry_events.append
+        )
+        qt_retry_rows = [
+            r for r in store.get_node_runs("r-always-qt-retry") if r["node_id"] == "qt"
+        ]
+        assert [r["iteration"] for r in qt_retry_rows] == [1, 2]
+        assert all(not json.loads(r["outputs"]).get(CONTROL_SKIPPED_KEY) for r in qt_retry_rows)
+        assert not any(
+            ev.node_id == "qt" and isinstance(ev.data, dict) and ev.data.get("skipped")
+            for ev in retry_events
+        )
+        store.close()
+
+    def test_agentic_rag_template_runs_query_transform_on_every_query(self):
+        tpl = ALL_TEMPLATES["agentic_rag"]["graph"]
+        qt_incoming = [
+            (e.source_node, e.source_port)
+            for e in tpl.edges
+            if e.target_node == "qt" and e.target_port == "query"
+        ]
+        emb_incoming = [
+            (e.source_node, e.source_port)
+            for e in tpl.edges
+            if e.target_node == "emb" and e.target_port == "query"
+        ]
+        assert ("q", "query") in qt_incoming
+        assert ("loop", "retry_query") in qt_incoming
+        assert emb_incoming == [("qt", "query")]
+        prompt_node = next(n for n in tpl.nodes if n.id == "prompt")
+        assert "{context}" in prompt_node.config.get("system_prompt", "")

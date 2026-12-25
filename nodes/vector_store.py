@@ -412,6 +412,8 @@ def validate_index_fingerprint(
     *,
     query_dim: int,
     ctx: RunContext,
+    operation: Literal["query", "ingest"] = "query",
+    check_chunker: bool = True,
 ) -> None:
     """Validate dimension, model, prefix_scheme (blocking), and chunker_hash (advisory)."""
     if not index_record:
@@ -442,13 +444,20 @@ def validate_index_fingerprint(
         prefix_scheme=q_prefix,
     )
 
+    action_msg = (
+        f"Delete index '{table_name}' and re-ingest all documents."
+        if operation == "ingest"
+        else "Please re-index your documents or match the query embedder."
+    )
+    subject = "incoming embeddings use" if operation == "ingest" else "query uses"
+
     # 1. Dimension mismatch
     if idx_dim and q_dim and idx_dim != q_dim:
         raise FingerprintMismatchError(
             f"Embedding dimension mismatch on index '{table_name}': "
             f"index was created with dimension {idx_dim} ({idx_model}), "
-            f"but query uses dimension {q_dim} ({q_model}). "
-            f"Please re-index your documents or match the query embedder.",
+            f"but {subject} dimension {q_dim} ({q_model}). "
+            f"{action_msg}",
             expected=expected_fp,
             actual=actual_fp,
         )
@@ -458,8 +467,8 @@ def validate_index_fingerprint(
         raise FingerprintMismatchError(
             f"Embedding model mismatch on index '{table_name}': "
             f"index was created with model '{idx_model}' (dim {idx_dim}), "
-            f"but query uses '{q_model}' (dim {q_dim}). "
-            f"Please re-index your documents or match the query embedder.",
+            f"but {subject} '{q_model}' (dim {q_dim}). "
+            f"{action_msg}",
             expected=expected_fp,
             actual=actual_fp,
         )
@@ -469,14 +478,14 @@ def validate_index_fingerprint(
         raise FingerprintMismatchError(
             f"Embedding prefix scheme mismatch on index '{table_name}': "
             f"index was created with prefix_scheme='{idx_prefix or 'none'}' ({idx_model}), "
-            f"but query uses prefix_scheme='{q_prefix or 'none'}' ({q_model}). "
+            f"but {subject} prefix_scheme='{q_prefix or 'none'}' ({q_model}). "
             f"Delete index '{table_name}' and re-ingest all documents.",
             expected=expected_fp,
             actual=actual_fp,
         )
 
     # 4. Chunker hash advisory (e.g. token-v1 / recursive-v1 vs v2 upgrade)
-    if idx_chunker and q_chunker and idx_chunker != q_chunker:
+    if check_chunker and idx_chunker and q_chunker and idx_chunker != q_chunker:
         ctx.emit(
             RunEvent(
                 type=RunEventType.PROGRESS,
@@ -556,35 +565,28 @@ async def lancedb_store_run(
 
         fp = embeddings_data.get("fingerprint") or {}
         incoming_prefix_scheme = fp.get("prefix_scheme") or ""
+        incoming_dim = int(fp.get("dimension") or (len(vectors[0]) if vectors else 0))
 
-        # Block partial re-ingest across prefix schemes (including orphan tables with no record).
+        # Block ingest across mismatched dimension, model, or prefix_scheme
+        # (including orphan LanceDB tables with no SQLite index_record).
         table_exists = await asyncio.to_thread(store._table_exists)
         existing_record = ctx.store.get_index_record(cfg.table_name) if ctx.store else None
         if table_exists:
-            old_scheme = (existing_record or {}).get("prefix_scheme") or ""
-            if old_scheme != incoming_prefix_scheme:
-                raise FingerprintMismatchError(
-                    f"Cannot ingest into existing index '{cfg.table_name}': "
-                    f"existing table uses prefix_scheme='{old_scheme or 'none'}' "
-                    f"but incoming embeddings use prefix_scheme="
-                    f"'{incoming_prefix_scheme or 'none'}'. "
-                    f"Delete index '{cfg.table_name}' and re-ingest all documents to avoid "
-                    "mixing prefixed and unprefixed vectors.",
-                    expected=EmbeddingFingerprint(
-                        modality=Modality.TEXT,
-                        embedder_model=(existing_record or {}).get("embedder_model") or "unknown",
-                        dimension=int((existing_record or {}).get("dimension") or 0),
-                        chunker_hash=(existing_record or {}).get("chunker_hash") or "",
-                        prefix_scheme=old_scheme,
-                    ),
-                    actual=EmbeddingFingerprint(
-                        modality=Modality.TEXT,
-                        embedder_model=fp.get("embedder_model") or "unknown",
-                        dimension=int(fp.get("dimension") or (len(vectors[0]) if vectors else 0)),
-                        chunker_hash=fp.get("chunker_hash") or "",
-                        prefix_scheme=incoming_prefix_scheme,
-                    ),
-                )
+            effective_record = existing_record or {
+                "embedder_model": "",
+                "dimension": 0,
+                "chunker_hash": "",
+                "prefix_scheme": "",
+            }
+            validate_index_fingerprint(
+                cfg.table_name,
+                effective_record,
+                fp,
+                query_dim=incoming_dim,
+                ctx=ctx,
+                operation="ingest",
+                check_chunker=False,
+            )
 
         await store.upsert(rows)
 

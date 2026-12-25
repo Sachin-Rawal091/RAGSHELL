@@ -51,6 +51,14 @@
       "minimum": 1,
       "title": "Max Files",
       "type": "integer"
+    },
+    "max_total_bytes": {
+      "default": 209715200,
+      "description": "Cumulative byte budget across loaded files in a folder (default 200 MiB)",
+      "maximum": 2147483648,
+      "minimum": 1024,
+      "title": "Max Total Bytes",
+      "type": "integer"
     }
   },
   "title": "FolderLoaderConfig",

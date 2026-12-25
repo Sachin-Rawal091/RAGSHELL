@@ -18,6 +18,17 @@
       "minimum": 1,
       "title": "Top K",
       "type": "integer"
+    },
+    "metric": {
+      "default": "cosine",
+      "description": "Distance metric for query mode",
+      "enum": [
+        "cosine",
+        "l2",
+        "dot"
+      ],
+      "title": "Metric",
+      "type": "string"
     }
   },
   "title": "LanceDBStoreConfig",

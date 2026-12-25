@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import type { Connection, Edge, Node } from "@xyflow/react";
 import { PORT_COLORS, type NodeManifest } from "../src/renderer/types";
 import {
@@ -468,4 +470,23 @@ test("decorateEdgesWithPortColors adds control-flow route labels and retry dash 
   assert.equal(decorated[0].style?.stroke, "#f59e0b");
   assert.equal(decorated[0].style?.strokeDasharray, "6 4");
   assert.equal(decorated[1].label, "done");
+});
+
+test("Canvas registers DeletableEdge with cut/delete control and zero hardcoded hex colors", () => {
+  const desktopRoot = path.resolve(__dirname, "../../../..");
+  const canvasSrc = fs.readFileSync(
+    path.join(desktopRoot, "src/renderer/components/Canvas.tsx"),
+    "utf8"
+  );
+  const edgeSrc = fs.readFileSync(
+    path.join(desktopRoot, "src/renderer/components/DeletableEdge.tsx"),
+    "utf8"
+  );
+
+  assert.match(canvasSrc, /edgeTypes=\{edgeTypes\}/);
+  assert.match(canvasSrc, /default:\s*DeletableEdge/);
+  assert.match(canvasSrc, /onEdgeMouseEnter=\{handleEdgeMouseEnter\}/);
+  assert.match(edgeSrc, /deleteElements\(\{\s*edges:\s*\[\{\s*id\s*\}\]\s*\}\)/);
+  assert.match(edgeSrc, /aria-label="Delete connection"/);
+  assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(edgeSrc), false);
 });

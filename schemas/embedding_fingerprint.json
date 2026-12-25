@@ -11,7 +11,7 @@
       "type": "string"
     }
   },
-  "description": "Compares (modality, embedder_model, dimension, chunker_hash).\n\nA mismatch between ingestion-time and query-time fingerprints\nblocks the run with a re-index action.",
+  "description": "Compares (modality, embedder_model, dimension, chunker_hash, prefix_scheme).\n\nA mismatch between ingestion-time and query-time fingerprints\nblocks the run with a re-index action.",
   "properties": {
     "modality": {
       "$ref": "#/$defs/Modality"
@@ -26,6 +26,11 @@
     },
     "chunker_hash": {
       "title": "Chunker Hash",
+      "type": "string"
+    },
+    "prefix_scheme": {
+      "default": "",
+      "title": "Prefix Scheme",
       "type": "string"
     }
   },

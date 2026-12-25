@@ -66,6 +66,21 @@ class TestStage1QueryTransformAndLoop:
         )
         assert res["query"] == multi
 
+    @pytest.mark.asyncio
+    async def test_expand_preserves_multi_paragraph_query(self) -> None:
+        ctx = RunContext(run_id="r-mp-exp", node_id="qt", emit=lambda _ev: None)
+        multi = "Paragraph one about billing rules.\n\nParagraph two about refunds."
+        res = await query_transform_run(
+            {"query": multi},
+            {
+                "technique": "expand",
+                "execution_mode": "heuristic",
+                "expansion_terms": ["policy", "credit"],
+            },
+            ctx,
+        )
+        assert res["query"] == f"{multi} policy credit"
+
     @pytest.mark.parametrize(
         ("orig", "transformed", "expected_ok"),
         [
@@ -492,6 +507,72 @@ class TestStage3NomicPrefixesAndGuard:
                 await lancedb_store_run(
                     ingest_payload, {"uri": uri, "table_name": "pref_tbl"}, ctx
                 )
+
+    @pytest.mark.asyncio
+    async def test_ingest_blocks_mixing_models_with_same_prefix_and_dim(
+        self, tmp_path: Path
+    ) -> None:
+        uri = str(tmp_path / "lancedb")
+        with RunStore(":memory:", default_lancedb_uri=uri) as db:
+            ctx = RunContext(
+                run_id="r-mix",
+                node_id="st",
+                emit=lambda _ev: None,
+                store=db,
+                default_lancedb_uri=uri,
+            )
+            first_ingest = {
+                "chunks": [{"asset_id": "a1", "text": "doc one", "metadata": {"chunk_id": "c1"}}],
+                "embeddings": {
+                    "vectors": [[1.0, 0.0]],
+                    "fingerprint": {
+                        "modality": "text",
+                        "embedder_model": "openai/text-embedding-3-small",
+                        "dimension": 2,
+                        "chunker_hash": "h1",
+                        "prefix_scheme": "",
+                    },
+                },
+            }
+            await lancedb_store_run(first_ingest, {"uri": uri, "table_name": "mix_tbl"}, ctx)
+
+            second_model_same_dim_and_prefix = {
+                "chunks": [{"asset_id": "a2", "text": "doc two", "metadata": {"chunk_id": "c2"}}],
+                "embeddings": {
+                    "vectors": [[0.0, 1.0]],
+                    "fingerprint": {
+                        "modality": "text",
+                        "embedder_model": "gemini/gemini-embedding-001",
+                        "dimension": 2,
+                        "chunker_hash": "h1",
+                        "prefix_scheme": "",
+                    },
+                },
+            }
+            with pytest.raises(FingerprintMismatchError, match="model mismatch"):
+                await lancedb_store_run(
+                    second_model_same_dim_and_prefix,
+                    {"uri": uri, "table_name": "mix_tbl"},
+                    ctx,
+                )
+
+            different_dim = {
+                "chunks": [
+                    {"asset_id": "a3", "text": "doc three", "metadata": {"chunk_id": "c3"}}
+                ],
+                "embeddings": {
+                    "vectors": [[0.0, 1.0, 0.5]],
+                    "fingerprint": {
+                        "modality": "text",
+                        "embedder_model": "openai/text-embedding-3-small",
+                        "dimension": 3,
+                        "chunker_hash": "h1",
+                        "prefix_scheme": "",
+                    },
+                },
+            }
+            with pytest.raises(FingerprintMismatchError, match="dimension mismatch"):
+                await lancedb_store_run(different_dim, {"uri": uri, "table_name": "mix_tbl"}, ctx)
 
     @pytest.mark.asyncio
     async def test_ingest_refuses_orphan_table_with_no_index_record(self, tmp_path: Path) -> None:

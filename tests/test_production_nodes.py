@@ -47,6 +47,24 @@ class TestPromptTemplateNode:
         assert messages[1]["role"] == "user"
         assert "Question: What is LanceDB?" in messages[1]["content"]
 
+    @pytest.mark.asyncio
+    async def test_prompt_template_warns_when_context_placeholder_missing(self):
+        events: list[RunEvent] = []
+        ctx = RunContext("r1", "p1", events.append)
+        config = PromptTemplateConfig(
+            system_prompt="Answer strictly using the provided context.",
+            user_template="{query}",
+        ).model_dump()
+        await prompt_template_run(
+            {"query": "Q?", "context": [{"text": "Relevant fact."}]},
+            config,
+            ctx,
+        )
+        assert any(
+            ev.type.value == "progress" and "{context}" in str(ev.data)
+            for ev in events
+        )
+
 
 class TestLiteLLMNode:
     @pytest.mark.asyncio

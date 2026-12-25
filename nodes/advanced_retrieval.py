@@ -651,6 +651,7 @@ def validate_transformed_query(
     *,
     technique: QueryTransformTechnique | str,
     max_length: int = 4000,
+    max_paragraphs: int = 1,
 ) -> str:
     """Validate structure, bounded length, and refusals using technique-aware rules."""
     result = str(transformed or "").strip()
@@ -668,7 +669,7 @@ def validate_transformed_query(
     tech = str(technique).strip().lower()
     if tech in ("rewrite", "expand", "step_back"):
         non_empty_paragraphs = [p for p in re.split(r"\n\s*\n", result) if p.strip()]
-        if len(non_empty_paragraphs) > 1:
+        if len(non_empty_paragraphs) > max(1, max_paragraphs):
             raise ValueError(
                 f"Single-query technique {tech!r} must return one concise paragraph or line, "
                 "not multi-paragraph prose."
@@ -1067,10 +1068,14 @@ async def query_transform_run(
         # (preserves legitimate multi-paragraph user inputs).
         if transformed == stripped_orig:
             return {"query": stripped_orig}
+        # Heuristic expand only appends configured terms to the original query;
+        # allow the original query's existing paragraph count without adding new ones.
+        orig_paragraphs = len([p for p in re.split(r"\n\s*\n", stripped_orig) if p.strip()])
         validated = validate_transformed_query(
             transformed,
             technique=cfg.technique,
             max_length=cfg.max_output_chars,
+            max_paragraphs=max(1, orig_paragraphs),
         )
         return {"query": validated}
 

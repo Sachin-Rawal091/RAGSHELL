@@ -20,6 +20,18 @@
       "minimum": 0.0,
       "title": "B",
       "type": "number"
+    },
+    "uri": {
+      "default": "",
+      "description": "Optional LanceDB URI for full-table FTS mode (blank uses default URI)",
+      "title": "Uri",
+      "type": "string"
+    },
+    "table_name": {
+      "default": "",
+      "description": "Optional LanceDB table name for full-table native FTS BM25 search (takes precedence over wired candidates)",
+      "title": "Table Name",
+      "type": "string"
     }
   },
   "title": "BM25RetrieverConfig",

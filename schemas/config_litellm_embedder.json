@@ -61,6 +61,17 @@
       "default": null,
       "description": "Optional user-supplied maximum input tokens per chunk (used strictly as a user limit override; never treated as discovered metadata or used to select a tokenizer)",
       "title": "Max Input Tokens Override"
+    },
+    "nomic_prefix_role": {
+      "default": "auto",
+      "description": "Prefix role for nomic-embed-* models: 'auto' uses 'search_query: ' for query inputs and 'search_document: ' for chunks; override to benchmark HyDE passages.",
+      "enum": [
+        "auto",
+        "query",
+        "document"
+      ],
+      "title": "Nomic Prefix Role",
+      "type": "string"
     }
   },
   "title": "LiteLLMEmbedderConfig",

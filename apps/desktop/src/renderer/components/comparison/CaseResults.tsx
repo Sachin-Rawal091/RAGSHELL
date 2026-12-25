@@ -10,6 +10,7 @@ import {
 import type { ComparisonCaseRecord, ComparisonDetail, ComparisonTrialRecord } from "../../types";
 import { formatCostUsd, formatDurationMs } from "../../utils/comparisonUtils";
 import { Badge, Button } from "../ui/primitives";
+import { MarkdownText } from "../MarkdownText";
 import { ComponentTrace } from "./ComponentTrace";
 
 interface CaseResultsProps {
@@ -166,9 +167,9 @@ export const CaseResults: React.FC<CaseResultsProps> = ({
           </div>
         )}
 
-        <div className="rs-cmp-answer-box">
+        <div className="rs-cmp-answer-box rs-cmp-answer-box-md">
           {answerText ? (
-            answerText
+            <MarkdownText content={answerText} />
           ) : (
             <span style={{ color: "var(--text-secondary)", fontStyle: "italic" }}>
               {trial?.error

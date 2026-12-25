@@ -97,3 +97,20 @@ test("characterization: RunView preserves required contracts, pinned launch erro
     "launchStatusNote alert must remain pinned outside the scroll container"
   );
 });
+
+test("regression: RunView Rerun actions always bypass node cache", () => {
+  const desktopRoot = path.resolve(__dirname, "../../../..");
+  const src = fs.readFileSync(
+    path.join(desktopRoot, "src/renderer/components/RunView.tsx"),
+    "utf8"
+  );
+  assert.match(
+    src,
+    /onSendQuery\(trimmed,\s*\{\s*bypassCache:\s*true,\s*replaceRunId:\s*turn\.runId\s*\}\)/
+  );
+  assert.doesNotMatch(src, /triggerActiveQuery\(false\)/);
+  assert.match(
+    src,
+    /graphMode === "ingestion"\s*\?\s*onRunIngestion\?\.\(true\)\s*:\s*triggerActiveQuery\(true\)/
+  );
+});

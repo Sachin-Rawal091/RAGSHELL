@@ -626,7 +626,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
       if (editingTurnRunIdRef.current === turn.runId) {
         setEditingTurnRunId(null);
       }
-      onSendQuery(trimmed, { replaceRunId: turn.runId });
+      onSendQuery(trimmed, { bypassCache: true, replaceRunId: turn.runId });
     },
     [onSendQuery]
   );
@@ -943,8 +943,8 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
                       type="button"
                       onClick={() =>
                         graphMode === "ingestion"
-                          ? onRunIngestion?.(false)
-                          : triggerActiveQuery(false)
+                          ? onRunIngestion?.(true)
+                          : triggerActiveQuery(true)
                       }
                       className="rs-theme-btn rs-theme-btn-primary rs-theme-btn-sm"
                     >
@@ -1431,8 +1431,8 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
                     <button
                       type="button"
                       className="rs-theme-btn rs-theme-btn-ghost rs-theme-btn-sm"
-                      onClick={() => triggerActiveQuery(false)}
-                      title={`Rerun "${activeQueryForRerun}"`}
+                      onClick={() => triggerActiveQuery(true)}
+                      title={`Rerun "${activeQueryForRerun}" without cached outputs`}
                     >
                       <RotateCcw size={11} aria-hidden="true" />
                       <span>Rerun</span>

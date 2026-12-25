@@ -139,6 +139,22 @@ test("buildTraceModel hydrates from NodeRun records and formats durations cleanl
   assert.equal(formatTraceDuration(undefined), "—");
 });
 
+test("buildTraceModel does not downgrade a completed loop node to skipped on late loop-exit skip", () => {
+  const events: RunEvent[] = [
+    { seq: 1, type: "started", node_id: "qt", timestamp: "2026-12-24T04:00:00.000Z" },
+    { seq: 2, type: "finished", node_id: "qt", timestamp: "2026-12-24T04:00:01.000Z", data: { duration_ms: 1055, iteration: 1 } },
+    { seq: 3, type: "started", node_id: "qt", timestamp: "2026-12-24T04:00:02.000Z", data: { iteration: 2 } },
+    { seq: 4, type: "finished", node_id: "qt", timestamp: "2026-12-24T04:00:03.300Z", data: { duration_ms: 1315, iteration: 2 } },
+    { seq: 5, type: "finished", node_id: "qt", timestamp: "2026-12-24T04:00:04.000Z", data: { skipped: true, duration_ms: 0, iteration: 3 } },
+  ];
+
+  const model = buildTraceModel(events, { expectedNodeIds: ["qt"] });
+  const qtRow = model.rows.find((r) => r.nodeId === "qt");
+  assert.equal(qtRow?.status, "success");
+  assert.equal(qtRow?.durationMs, 1315);
+  assert.equal(model.skippedCount, 0);
+});
+
 test("Trace component uses CSS variables exclusively with zero hardcoded hex values", () => {
   const desktopRoot = path.resolve(__dirname, "../../../..");
   const tracePath = path.join(desktopRoot, "src/renderer/components/Trace.tsx");

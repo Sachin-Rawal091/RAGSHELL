@@ -18,6 +18,17 @@
       "minimum": 1,
       "title": "Top K",
       "type": "integer"
+    },
+    "metric": {
+      "default": "cosine",
+      "description": "Vector distance metric",
+      "enum": [
+        "cosine",
+        "l2",
+        "dot"
+      ],
+      "title": "Metric",
+      "type": "string"
     }
   },
   "title": "VectorRetrieverConfig",
