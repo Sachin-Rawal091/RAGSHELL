@@ -8,7 +8,7 @@ import {
   Info,
   Scale,
 } from "lucide-react";
-import type { ComparisonDetail } from "../../types";
+import type { ComparisonDetail, QualityVerdictDetail } from "../../types";
 import { formatDurationMs } from "../../utils/comparisonUtils";
 import {
   humanizeEvaluationMode,
@@ -25,6 +25,81 @@ interface MatchupHeroProps {
   compact?: boolean;
 }
 
+function summarizeVerdictCard(
+  v: QualityVerdictDetail | undefined,
+  nameA: string,
+  nameB: string
+): { value: string; tone: "success" | "info" | "warning" | "neutral"; detail: string } {
+  if (!v) {
+    return { value: "—", tone: "neutral", detail: "Waiting for completed run." };
+  }
+  if (v.status === "not_configured") {
+    return {
+      value: "Not configured",
+      tone: "neutral",
+      detail: "Add an AI Judge for semantic scoring.",
+    };
+  }
+  if (v.status === "failed") {
+    return {
+      value: "Unavailable",
+      tone: "warning",
+      detail: v.reason || "Judge failed during evaluation.",
+    };
+  }
+  if (v.status === "partial") {
+    return { value: "Partial", tone: "warning", detail: v.reason };
+  }
+  if (v.status === "blocked") {
+    return { value: "Blocked", tone: "warning", detail: v.reason };
+  }
+  if (v.winner === "b") {
+    return {
+      value: `B · ${nameB}`,
+      tone: "success",
+      detail: v.reason,
+    };
+  }
+  if (v.winner === "a") {
+    return {
+      value: `A · ${nameA}`,
+      tone: "info",
+      detail: v.reason,
+    };
+  }
+  if (v.winner === "tie") {
+    return {
+      value: "Tie",
+      tone: "neutral",
+      detail: v.reason.replace(/^(?:Deterministic|LLM Judge):\s*/i, ""),
+    };
+  }
+  return {
+    value: "Inconclusive",
+    tone: "neutral",
+    detail: v.reason.replace(/^(?:Deterministic|LLM Judge):\s*/i, ""),
+  };
+}
+
+function formatRecBasisLabel(basis: string): string {
+  if (basis === "quality_judge") return "LLM Judge quality";
+  if (basis === "quality_deterministic") return "Deterministic quality";
+  if (basis === "reliability") return "Reliability tie-break";
+  if (basis === "latency") return "Speed tie-break";
+  if (basis === "cost") return "Cost tie-break";
+  if (basis === "blocked") return "Blocked";
+  return "Even across metrics";
+}
+
+function extractTieBreakReason(reason: string | undefined): string {
+  if (!reason) return "No material difference across quality, reliability, speed, or cost.";
+  const idx = reason.indexOf("Operational tie-break:");
+  if (idx >= 0) {
+    return reason.slice(idx + "Operational tie-break:".length).trim();
+  }
+  return reason;
+}
+
 export const MatchupHero: React.FC<MatchupHeroProps> = ({
   comparison,
   nameA,
@@ -37,6 +112,10 @@ export const MatchupHero: React.FC<MatchupHeroProps> = ({
   const s = comparison?.summary;
   const aq = s?.answer_quality;
   const op = s?.operational_metrics;
+  const detV = s?.verdicts?.deterministic;
+  const judgeV = s?.verdicts?.llm_judge;
+  const rec = s?.recommendation;
+  const hasDualVerdicts = Boolean(detV || judgeV || rec);
 
   const winnerSide = s?.winner ?? "inconclusive";
   const deltaPts = aq?.median_score_delta_b_minus_a;
@@ -50,7 +129,7 @@ export const MatchupHero: React.FC<MatchupHeroProps> = ({
       ? `${nameA} Wins${deltaLabel ? ` (${deltaLabel})` : ""}`
       : "No Clear Winner Yet";
 
-  const takeaway = (() => {
+  const legacyTakeaway = (() => {
     if (!comparison) {
       return "Previewing graph differences before running benchmark tests.";
     }
@@ -62,7 +141,6 @@ export const MatchupHero: React.FC<MatchupHeroProps> = ({
     }
     const winSum = aq.case_wins.a + aq.case_wins.b + aq.case_wins.inconclusive;
     const denom = Math.max(comparison.cases.length, winSum);
-    const wins = winnerSide === "b" ? aq.case_wins.b : winnerSide === "a" ? aq.case_wins.a : 0;
     const latDiff =
       op.median_wall_ms_a != null && op.median_wall_ms_b != null
         ? Math.round(op.median_wall_ms_b - op.median_wall_ms_a)
@@ -76,12 +154,12 @@ export const MatchupHero: React.FC<MatchupHeroProps> = ({
     if (winnerSide === "inconclusive") {
       return `Results across ${denom} test case${denom === 1 ? "" : "s"} were within the tie threshold (${aq.threshold_used} pts) ${latNote}.`;
     }
+    const wins = winnerSide === "b" ? aq.case_wins.b : aq.case_wins.a;
     const winName = winnerSide === "b" ? "Workflow B" : "Workflow A";
     return `${winName} won ${wins} of ${denom} test case${denom === 1 ? "" : "s"} (${deltaLabel ?? "ahead"}) ${latNote}.`;
   })();
 
-  const datasetLabel =
-    comparison?.dataset_name || "Local test suite";
+  const datasetLabel = comparison?.dataset_name || "Local test suite";
 
   if (compact) {
     return (
@@ -111,10 +189,38 @@ export const MatchupHero: React.FC<MatchupHeroProps> = ({
     );
   }
 
+  const detCard = summarizeVerdictCard(detV, nameA, nameB);
+  const judgeCard = summarizeVerdictCard(judgeV, nameA, nameB);
+  const recCard = (() => {
+    if (!rec) return null;
+    if (rec.side === "a") {
+      return {
+        value: `Prefer A · ${nameA}`,
+        tone: "info" as const,
+        tag: formatRecBasisLabel(rec.basis),
+        detail: extractTieBreakReason(rec.reason),
+      };
+    }
+    if (rec.side === "b") {
+      return {
+        value: `Prefer B · ${nameB}`,
+        tone: "success" as const,
+        tag: formatRecBasisLabel(rec.basis),
+        detail: extractTieBreakReason(rec.reason),
+      };
+    }
+    return {
+      value: rec.basis === "blocked" ? "Blocked" : "Tie",
+      tone: rec.basis === "blocked" ? ("warning" as const) : ("neutral" as const),
+      tag: formatRecBasisLabel(rec.basis),
+      detail: extractTieBreakReason(rec.reason),
+    };
+  })();
+
   return (
     <section className="rs-cmp-hero" aria-label="Workflow comparison matchup summary">
+      {/* Band 1: Clean A vs B Matchup */}
       <div className="rs-cmp-hero-grid">
-        {/* Workflow A */}
         <div className="rs-cmp-hero-side">
           <span className="rs-cmp-side-square rs-cmp-side-square-a" aria-hidden="true">
             A
@@ -130,7 +236,6 @@ export const MatchupHero: React.FC<MatchupHeroProps> = ({
           </div>
         </div>
 
-        {/* Verdict Center */}
         <div className="rs-cmp-hero-center">
           <div className="rs-cmp-hero-verdict-row">
             <span className="rs-cmp-vs-pill">VS</span>
@@ -147,10 +252,11 @@ export const MatchupHero: React.FC<MatchupHeroProps> = ({
               {winnerHeadline}
             </span>
           </div>
-          <p className="rs-cmp-hero-takeaway">{takeaway}</p>
+          {!hasDualVerdicts && (
+            <p className="rs-cmp-hero-takeaway">{legacyTakeaway}</p>
+          )}
         </div>
 
-        {/* Workflow B */}
         <div className="rs-cmp-hero-side rs-cmp-hero-side-right">
           <div className="rs-cmp-hero-side-copy" style={{ textAlign: "right" }}>
             <span className="rs-cmp-hero-role">Candidate</span>
@@ -167,6 +273,46 @@ export const MatchupHero: React.FC<MatchupHeroProps> = ({
         </div>
       </div>
 
+      {/* Band 2: Structured 3-column Verdict Strip (Deterministic · LLM Judge · Recommendation) */}
+      {hasDualVerdicts && (
+        <div className="rs-cmp-verdict-strip">
+          <div className="rs-cmp-verdict-cell">
+            <div className="rs-cmp-verdict-cell-head">
+              <span className="rs-cmp-verdict-cell-label">Deterministic</span>
+              <span className={`rs-theme-badge rs-theme-badge-${detCard.tone}`}>
+                {detCard.value}
+              </span>
+            </div>
+            <p className="rs-cmp-verdict-cell-desc">{detCard.detail}</p>
+          </div>
+
+          <div className="rs-cmp-verdict-cell">
+            <div className="rs-cmp-verdict-cell-head">
+              <span className="rs-cmp-verdict-cell-label">LLM Judge</span>
+              <span className={`rs-theme-badge rs-theme-badge-${judgeCard.tone}`}>
+                {judgeCard.value}
+              </span>
+            </div>
+            <p className="rs-cmp-verdict-cell-desc">{judgeCard.detail}</p>
+          </div>
+
+          {recCard && (
+            <div className="rs-cmp-verdict-cell">
+              <div className="rs-cmp-verdict-cell-head">
+                <span className="rs-cmp-verdict-cell-label">
+                  Recommendation · {recCard.tag}
+                </span>
+                <span className={`rs-theme-badge rs-theme-badge-${recCard.tone}`}>
+                  {recCard.value}
+                </span>
+              </div>
+              <p className="rs-cmp-verdict-cell-desc">{recCard.detail}</p>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Band 3: Clean Metadata Footer */}
       {comparison && (
         <div className="rs-cmp-hero-footer">
           <div className="rs-cmp-meta-strip">
@@ -192,20 +338,22 @@ export const MatchupHero: React.FC<MatchupHeroProps> = ({
               )}
               {humanizeSnapshotState(comparison.corpus_snapshot_state)}
             </span>
-            <span
-              className={`rs-theme-badge ${
-                aq?.evaluation_mode === "semantic_judge"
-                  ? "rs-theme-badge-info"
-                  : "rs-theme-badge-warning"
-              }`}
-            >
-              {aq?.evaluation_mode === "semantic_judge" ? (
-                <Scale size={11} aria-hidden="true" />
-              ) : (
-                <Info size={11} aria-hidden="true" />
-              )}
-              {humanizeEvaluationMode(aq?.evaluation_mode)}
-            </span>
+            {!hasDualVerdicts && (
+              <span
+                className={`rs-theme-badge ${
+                  aq?.evaluation_mode === "semantic_judge"
+                    ? "rs-theme-badge-info"
+                    : "rs-theme-badge-warning"
+                }`}
+              >
+                {aq?.evaluation_mode === "semantic_judge" ? (
+                  <Scale size={11} aria-hidden="true" />
+                ) : (
+                  <Info size={11} aria-hidden="true" />
+                )}
+                {humanizeEvaluationMode(aq?.evaluation_mode)}
+              </span>
+            )}
           </div>
           {onExportJson && (
             <button

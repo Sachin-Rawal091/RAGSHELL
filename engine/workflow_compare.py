@@ -33,6 +33,7 @@ from engine.comparison_recovery import (
     reconcile_child_run_outcome,
 )
 from engine.comparison_scoring import (
+    SCORING_VERSION,
     evaluate_case_with_judge,
     extract_answer_and_chunks,
     score_deterministic_side,
@@ -805,6 +806,9 @@ def _aggregate_side_operational(trials: list[dict[str, Any]]) -> dict[str, Any]:
         return {
             "succeeded": False,
             "partial_success": False,
+            "trial_count": 0,
+            "succeeded_trial_count": 0,
+            "failed_trial_count": 0,
             "median_wall_ms": None,
             "cache_hits": 0,
             "actual_cost_usd": None,
@@ -815,19 +819,24 @@ def _aggregate_side_operational(trials: list[dict[str, Any]]) -> dict[str, Any]:
         }
 
     wins = [t for t in trials if t["outcome"] == "finished"]
-    walls = [float(t["wall_ms"]) for t in trials if t.get("wall_ms") is not None]
+    walls = [float(t["wall_ms"]) for t in wins if t.get("wall_ms") is not None]
     hits = sum(int((t.get("telemetry") or {}).get("cache_hits") or 0) for t in trials)
     costs: list[float] = []
     hist_costs: list[float] = []
     est_uncached_costs: list[float] = []
     missing_cost = False
+    saw_no_provider_calls = False
     missing_hist_cost = False
     missing_est_uncached = False
     failing_nodes: list[str] = []
     for t in trials:
         tel = t.get("telemetry") or {}
         comp = tel.get("cost_completeness")
-        if comp in ("complete", "no_provider_calls") and tel.get("actual_cost_usd") is not None:
+        if comp == "no_provider_calls":
+            saw_no_provider_calls = True
+            if tel.get("actual_cost_usd") is not None:
+                costs.append(float(tel["actual_cost_usd"]))
+        elif comp == "complete" and tel.get("actual_cost_usd") is not None:
             costs.append(float(tel["actual_cost_usd"]))
         elif comp in ("partial", "unavailable"):
             if tel.get("actual_cost_usd") is not None:
@@ -846,17 +855,29 @@ def _aggregate_side_operational(trials: list[dict[str, Any]]) -> dict[str, Any]:
             if nr.get("error") and nr.get("node_id") and nr["node_id"] not in failing_nodes:
                 failing_nodes.append(str(nr["node_id"]))
 
+    if not missing_cost and costs:
+        actual_cost: float | None = round(sum(costs), 10)
+        cost_comp = "complete"
+    elif not missing_cost and saw_no_provider_calls:
+        actual_cost = 0.0
+        cost_comp = "complete"
+    elif missing_cost and costs:
+        actual_cost = None
+        cost_comp = "partial"
+    else:
+        actual_cost = None
+        cost_comp = "unavailable"
+
     return {
         "succeeded": len(wins) == len(trials) and len(trials) > 0,
         "partial_success": 0 < len(wins) < len(trials),
+        "trial_count": len(trials),
+        "succeeded_trial_count": len(wins),
+        "failed_trial_count": len(trials) - len(wins),
         "median_wall_ms": round(statistics.median(walls), 2) if walls else None,
         "cache_hits": hits,
-        "actual_cost_usd": round(sum(costs), 10)
-        if not missing_cost and costs
-        else (0.0 if not missing_cost else None),
-        "cost_completeness": "partial"
-        if (missing_cost and costs)
-        else ("unavailable" if missing_cost else "complete"),
+        "actual_cost_usd": actual_cost,
+        "cost_completeness": cost_comp,
         "cached_original_cost_usd": (
             round(sum(hist_costs), 10)
             if hits > 0 and not missing_hist_cost and hist_costs
@@ -888,19 +909,38 @@ def aggregate_side_deterministic(
             run_status="failed",
         ), rep
 
-    # Prefer last finished trial (or last trial overall retaining upstream chunks) for Judge
+    # Score finished trials only so transient failures never pull a case median to 0
     finished_trials = [t for t in trials if t.get("outcome") == "finished"]
-    rep = finished_trials[-1] if finished_trials else trials[-1]
+    if not finished_trials:
+        rep = trials[-1]
+        has_ref = bool((expected_answer or "").strip())
+        return {
+            "scoring_version": SCORING_VERSION,
+            "run_status": str(rep.get("outcome") or "failed"),
+            "answer_present": False,
+            "is_refusal": False,
+            "has_reference": has_ref,
+            "excluded_no_finished_trials": True,
+            "query_term_overlap": None,
+            "answer_context_lexical_overlap": None,
+            "answer_context_note": "No finished trials — excluded from paired quality comparison.",
+            "reference_match": None,
+            "evidence_coverage_estimate": None,
+            "completeness_notice": "No finished trials — excluded from paired quality comparison.",
+            "deterministic_indicator_composite": None,
+            "retrieved_chunk_count": 0,
+        }, rep
 
+    rep = finished_trials[-1]
     per_trial = [
         score_deterministic_side(
             query=query,
             expected_answer=expected_answer,
             answer=str(t.get("answer") or ""),
             chunks=list(t.get("chunks") or []),
-            run_status=str(t.get("outcome") or "failed"),
+            run_status=str(t.get("outcome") or "finished"),
         )
-        for t in trials
+        for t in finished_trials
     ]
     if len(per_trial) == 1:
         return per_trial[0], rep
@@ -1075,35 +1115,38 @@ def _build_unblended_scorecard_and_stats(
                 )
                 row["warnings"] = ["canary_substring_check_not_comprehensive_redteam"]
 
-    # Statistical summaries (bootstrap 95% CI, distributions, percentiles, trial order)
-    comp_a = [
-        float((c.get("deterministic_a") or {}).get("deterministic_indicator_composite") or 0.0)
-        for c in case_summaries
-    ]
-    comp_b = [
-        float((c.get("deterministic_b") or {}).get("deterministic_indicator_composite") or 0.0)
-        for c in case_summaries
-    ]
-    wall_a = [
-        float((c.get("operational_a") or {}).get("median_wall_ms"))
-        for c in case_summaries
-        if (c.get("operational_a") or {}).get("median_wall_ms") is not None
-    ]
-    wall_b = [
-        float((c.get("operational_b") or {}).get("median_wall_ms"))
-        for c in case_summaries
-        if (c.get("operational_b") or {}).get("median_wall_ms") is not None
-    ]
-    cost_a = [
-        float((c.get("operational_a") or {}).get("actual_cost_usd"))
-        for c in case_summaries
-        if (c.get("operational_a") or {}).get("actual_cost_usd") is not None
-    ]
-    cost_b = [
-        float((c.get("operational_b") or {}).get("actual_cost_usd"))
-        for c in case_summaries
-        if (c.get("operational_b") or {}).get("actual_cost_usd") is not None
-    ]
+    # Statistical summaries (paired, excluding cases with zero finished trials on either side)
+    comp_a: list[float] = []
+    comp_b: list[float] = []
+    wall_a: list[float] = []
+    wall_b: list[float] = []
+    cost_a: list[float] = []
+    cost_b: list[float] = []
+    for c in case_summaries:
+        da = c.get("deterministic_a") or {}
+        db = c.get("deterministic_b") or {}
+        ca = da.get("deterministic_indicator_composite")
+        cb = db.get("deterministic_indicator_composite")
+        if (
+            not da.get("excluded_no_finished_trials")
+            and not db.get("excluded_no_finished_trials")
+            and ca is not None
+            and cb is not None
+        ):
+            comp_a.append(float(ca))
+            comp_b.append(float(cb))
+
+        wa = (c.get("operational_a") or {}).get("median_wall_ms")
+        wb = (c.get("operational_b") or {}).get("median_wall_ms")
+        if wa is not None and wb is not None:
+            wall_a.append(float(wa))
+            wall_b.append(float(wb))
+
+        c_a = (c.get("operational_a") or {}).get("actual_cost_usd")
+        c_b = (c.get("operational_b") or {}).get("actual_cost_usd")
+        if c_a is not None and c_b is not None:
+            cost_a.append(float(c_a))
+            cost_b.append(float(c_b))
 
     # Collect paired CIs across headline metrics
     ci_list: list[dict[str, Any]] = [
@@ -1131,7 +1174,7 @@ def _build_unblended_scorecard_and_stats(
             or 0.0
         )
         for t in measured_trials
-        if t.get("side") == "a"
+        if t.get("side") == "a" and t.get("status") == "finished"
     ]
     all_walls_b = [
         float(
@@ -1140,7 +1183,7 @@ def _build_unblended_scorecard_and_stats(
             or 0.0
         )
         for t in measured_trials
-        if t.get("side") == "b"
+        if t.get("side") == "b" and t.get("status") == "finished"
     ]
 
     stats = {

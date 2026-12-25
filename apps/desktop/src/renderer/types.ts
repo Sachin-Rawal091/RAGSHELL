@@ -670,13 +670,14 @@ export interface DeterministicIndicators {
   answer_present: boolean;
   is_refusal: boolean;
   has_reference: boolean;
-  query_term_overlap: number;
+  excluded_no_finished_trials?: boolean;
+  query_term_overlap: number | null;
   answer_context_lexical_overlap: number | null;
   answer_context_note: string;
   reference_match: number | null;
   evidence_coverage_estimate: number | null;
   completeness_notice: string;
-  deterministic_indicator_composite: number;
+  deterministic_indicator_composite: number | null;
   retrieved_chunk_count: number;
 }
 
@@ -790,15 +791,63 @@ export interface ComparisonSwapRecord {
   error?: string | null;
 }
 
+export interface QualityVerdictDetail {
+  status: "decided" | "tie" | "blocked" | "inconclusive" | "not_configured" | "partial" | "failed";
+  winner: "a" | "b" | "tie" | "inconclusive" | null;
+  confidence: "high" | "moderate" | "low" | "inconclusive";
+  threshold_used: number;
+  median_delta_b_minus_a: number | null;
+  delta_iqr: number;
+  ci?: {
+    ci_low: number | null;
+    ci_high: number | null;
+    crosses_zero: boolean | null;
+    n?: number;
+  } | null;
+  case_wins: { a: number; b: number; tie: number };
+  reason: string;
+}
+
+export interface RecommendationDetail {
+  side: "a" | "b" | "tie" | "inconclusive";
+  basis:
+    | "quality_judge"
+    | "quality_deterministic"
+    | "reliability"
+    | "latency"
+    | "cost"
+    | "blocked"
+    | "tie";
+  confidence: "high" | "moderate" | "low" | "inconclusive";
+  reason: string;
+}
+
+export interface CaseVerdictDetail {
+  winner_deterministic: "a" | "b" | "tie" | "inconclusive";
+  winner_judge: "a" | "b" | "tie" | null;
+  delta_deterministic: number | null;
+  delta_judge: number | null;
+  threshold_deterministic: number;
+  threshold_judge: number;
+}
+
 export interface ComparisonVerdictSummary {
+  verdict_version?: string;
   winner: "a" | "b" | "inconclusive";
   confidence: "high" | "moderate" | "low" | "inconclusive";
+  verdicts?: {
+    deterministic: QualityVerdictDetail;
+    llm_judge: QualityVerdictDetail;
+  };
+  recommendation?: RecommendationDetail;
+  case_verdicts?: Record<string, CaseVerdictDetail>;
   answer_quality: {
     scoring_version: string;
     evaluation_mode: string;
     threshold_used: number;
     median_score_delta_b_minus_a: number;
     score_delta_iqr: number;
+    excluded_cases?: number;
     case_wins: { a: number; b: number; inconclusive: number };
     mean_query_overlap_a?: number | null;
     mean_query_overlap_b?: number | null;
@@ -815,10 +864,22 @@ export interface ComparisonVerdictSummary {
     success_rate_a: number;
     success_rate_b: number;
     partial_failure_rate: number;
+    total_trials_a?: number | null;
+    total_trials_b?: number | null;
+    failed_trials_a?: number | null;
+    failed_trials_b?: number | null;
+    trial_failure_rate_a?: number | null;
+    trial_failure_rate_b?: number | null;
     median_wall_ms_a?: number | null;
     median_wall_ms_b?: number | null;
     wall_ms_iqr_a?: number;
     wall_ms_iqr_b?: number;
+    latency_ci?: {
+      ci_low: number | null;
+      ci_high: number | null;
+      crosses_zero: boolean | null;
+      n?: number;
+    } | null;
     actual_cost_usd_a?: number | null;
     cost_completeness_a?: string;
     actual_cost_usd_b?: number | null;

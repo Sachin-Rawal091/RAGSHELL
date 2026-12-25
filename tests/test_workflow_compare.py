@@ -7,6 +7,7 @@ import asyncio
 import json
 import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import lancedb
@@ -1858,3 +1859,305 @@ class TestAuditCompletenessChecks:
         assert op["judge_cost_completeness"] == "complete"
         assert op["cached_original_cost_usd_b"] == pytest.approx(0.0008)
         assert op["estimated_uncached_cost_usd_b"] == pytest.approx(0.0008)
+
+
+class TestDualVerdictsAndRecommendationV2:
+    """Tests for verdict-v2.0 dual verdicts, CI gates, finished-only aggregation, and cost."""
+
+    @staticmethod
+    def _case(
+        cid: str,
+        det_a: float | None,
+        det_b: float | None,
+        *,
+        wall_a: float | None = 500.0,
+        wall_b: float | None = 500.0,
+        trial_count: int = 5,
+        failed_a: int = 0,
+        failed_b: int = 0,
+        cost_a: float | None = 0.001,
+        cost_b: float | None = 0.001,
+        cost_comp_a: str = "complete",
+        cost_comp_b: str = "complete",
+        has_ref: bool = False,
+        judge: dict[str, Any] | None = None,
+        excluded_a: bool = False,
+        excluded_b: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "case_id": cid,
+            "status": "partial" if (failed_a or failed_b) else "finished",
+            "deterministic_a": {
+                "has_reference": has_ref,
+                "excluded_no_finished_trials": excluded_a,
+                "deterministic_indicator_composite": None if excluded_a else det_a,
+                "query_term_overlap": None if excluded_a else det_a,
+                "answer_context_lexical_overlap": None if excluded_a else det_a,
+                "reference_match": det_a if (has_ref and not excluded_a) else None,
+            },
+            "deterministic_b": {
+                "has_reference": has_ref,
+                "excluded_no_finished_trials": excluded_b,
+                "deterministic_indicator_composite": None if excluded_b else det_b,
+                "query_term_overlap": None if excluded_b else det_b,
+                "answer_context_lexical_overlap": None if excluded_b else det_b,
+                "reference_match": det_b if (has_ref and not excluded_b) else None,
+            },
+            "judge": judge or {"judge_status": "not_configured"},
+            "operational_a": {
+                "succeeded": failed_a == 0,
+                "partial_success": 0 < failed_a < trial_count,
+                "trial_count": trial_count,
+                "succeeded_trial_count": trial_count - failed_a,
+                "failed_trial_count": failed_a,
+                "median_wall_ms": wall_a,
+                "actual_cost_usd": cost_a,
+                "cost_completeness": cost_comp_a,
+                "cache_hits": 0,
+            },
+            "operational_b": {
+                "succeeded": failed_b == 0,
+                "partial_success": 0 < failed_b < trial_count,
+                "trial_count": trial_count,
+                "succeeded_trial_count": trial_count - failed_b,
+                "failed_trial_count": failed_b,
+                "median_wall_ms": wall_b,
+                "actual_cost_usd": cost_b,
+                "cost_completeness": cost_comp_b,
+                "cache_hits": 0,
+            },
+        }
+
+    def test_operational_and_deterministic_use_finished_trials_and_distinguish_zero_cost(self):
+        from engine.workflow_compare import (
+            _aggregate_side_operational,
+            aggregate_side_deterministic,
+        )
+
+        # Fast failed trial (50ms error) must NOT pull median latency or quality score down
+        trials = [
+            {
+                "outcome": "failed",
+                "wall_ms": 50.0,
+                "answer": "",
+                "chunks": [],
+                "telemetry": {"actual_cost_usd": 0.0, "cost_completeness": "unavailable"},
+            },
+            {
+                "outcome": "finished",
+                "wall_ms": 500.0,
+                "answer": "Paris is the capital of France.",
+                "chunks": [{"text": "Paris is the capital of France."}],
+                "telemetry": {"actual_cost_usd": 0.002, "cost_completeness": "complete"},
+            },
+            {
+                "outcome": "finished",
+                "wall_ms": 520.0,
+                "answer": "Paris is the capital city of France.",
+                "chunks": [{"text": "Paris is the capital of France."}],
+                "telemetry": {"actual_cost_usd": 0.002, "cost_completeness": "complete"},
+            },
+        ]
+        op = _aggregate_side_operational(trials)
+        assert op["trial_count"] == 3
+        assert op["succeeded_trial_count"] == 2
+        assert op["failed_trial_count"] == 1
+        assert op["median_wall_ms"] == 510.0
+
+        det, _rep = aggregate_side_deterministic(
+            query="What is the capital of France?",
+            expected_answer="Paris",
+            trials=trials,
+        )
+        assert det["deterministic_indicator_composite"] is not None
+        assert det["deterministic_indicator_composite"] > 50.0
+
+        # Real $0 vs missing cost: no_provider_calls stays 0.0/complete; empty stays None
+        op_zero = _aggregate_side_operational(
+            [
+                {
+                    "outcome": "finished",
+                    "wall_ms": 100.0,
+                    "telemetry": {"cost_completeness": "no_provider_calls"},
+                }
+            ]
+        )
+        assert op_zero["actual_cost_usd"] == 0.0
+        assert op_zero["cost_completeness"] == "complete"
+
+        op_missing = _aggregate_side_operational(
+            [{"outcome": "finished", "wall_ms": 100.0, "telemetry": {}}]
+        )
+        assert op_missing["actual_cost_usd"] is None
+        assert op_missing["cost_completeness"] == "unavailable"
+
+    def test_cmp_7c73bc5f00d6_shape_ends_as_tie_on_quality_and_recommendation(self):
+        cases = [
+            self._case("c0", 58.65, 53.93, wall_a=2589.38, wall_b=2174.69),
+            self._case("c1", 50.73, 54.63, wall_a=2629.40, wall_b=2864.02, failed_a=1),
+            self._case("c2", 52.30, 56.69, wall_a=2090.01, wall_b=2135.86),
+            self._case("c3", 47.93, 56.48, wall_a=2343.32, wall_b=2054.60),
+        ]
+        v = synthesize_comparison_verdict(
+            case_results=cases,
+            corpus_snapshot_consistent=True,
+            snapshot_policy="warn_and_qualify",
+            cache_mode="cold",
+            repetitions=5,
+        )
+        assert v["verdict_version"] == "verdict-v2.0"
+        assert v["winner"] == "inconclusive"
+        assert v["verdicts"]["deterministic"]["winner"] == "tie"
+        assert v["verdicts"]["llm_judge"]["status"] == "not_configured"
+        assert v["operational_metrics"]["median_wall_ms_a"] == pytest.approx(2466.35)
+        assert v["operational_metrics"]["median_wall_ms_b"] == pytest.approx(2155.28)
+        assert v["operational_metrics"]["latency_ci"]["crosses_zero"] is True
+        assert v["recommendation"]["side"] == "tie"
+        assert v["recommendation"]["basis"] == "tie"
+        assert set(v["case_verdicts"].keys()) == {"c0", "c1", "c2", "c3"}
+
+    def test_real_zero_cost_tie_and_latency_or_reliability_tie_breaks(self):
+        # Real $0 vs $0 stays a tie (never triggers 0 >= 0)
+        zero_cases = [
+            self._case(f"z{i}", 60.0, 60.0, wall_a=200.0, wall_b=200.0, cost_a=0.0, cost_b=0.0)
+            for i in range(4)
+        ]
+        vz = synthesize_comparison_verdict(
+            case_results=zero_cases,
+            corpus_snapshot_consistent=True,
+            snapshot_policy="warn_and_qualify",
+            cache_mode="cold",
+            repetitions=1,
+        )
+        assert vz["winner"] == "inconclusive"
+        assert vz["recommendation"]["side"] == "tie"
+        assert vz["operational_metrics"]["actual_cost_usd_a"] == 0.0
+        assert vz["operational_metrics"]["cost_completeness_a"] == "complete"
+
+        # >= 2 failed-trial gap recommends B on reliability while winner stays inconclusive
+        rel_cases = [
+            self._case("r0", 60.0, 60.0, failed_a=1, failed_b=0),
+            self._case("r1", 60.0, 60.0, failed_a=1, failed_b=0),
+            self._case("r2", 60.0, 60.0),
+            self._case("r3", 60.0, 60.0),
+        ]
+        vr = synthesize_comparison_verdict(
+            case_results=rel_cases,
+            corpus_snapshot_consistent=True,
+            snapshot_policy="warn_and_qualify",
+            cache_mode="cold",
+            repetitions=5,
+        )
+        assert vr["winner"] == "inconclusive"
+        assert vr["recommendation"]["side"] == "b"
+        assert vr["recommendation"]["basis"] == "reliability"
+
+        # Consistent latency speedup across all 4 cases recommends B on latency
+        lat_cases = [
+            self._case(f"l{i}", 60.0, 60.0, wall_a=1000.0 + i * 20, wall_b=700.0 + i * 15)
+            for i in range(4)
+        ]
+        vl = synthesize_comparison_verdict(
+            case_results=lat_cases,
+            corpus_snapshot_consistent=True,
+            snapshot_policy="warn_and_qualify",
+            cache_mode="cold",
+            repetitions=1,
+        )
+        assert vl["winner"] == "inconclusive"
+        assert vl["recommendation"]["side"] == "b"
+        assert vl["recommendation"]["basis"] == "latency"
+
+    def test_flaky_calls_on_every_case_do_not_block_run_and_n1_stays_inconclusive(self):
+        # Every case has 1/5 failed trials on both sides (16/20 finished each) -> NOT both_failed!
+        flaky = [
+            self._case(f"f{i}", 40.0, 70.0, failed_a=1, failed_b=1) for i in range(5)
+        ]
+        vf = synthesize_comparison_verdict(
+            case_results=flaky,
+            corpus_snapshot_consistent=True,
+            snapshot_policy="warn_and_qualify",
+            cache_mode="cold",
+            repetitions=5,
+        )
+        assert vf["verdicts"]["deterministic"]["status"] == "decided"
+        assert vf["winner"] == "b"
+
+        # Single case (n=1) must NEVER skip CI gate
+        single = [self._case("only", 40.0, 90.0)]
+        vs = synthesize_comparison_verdict(
+            case_results=single,
+            corpus_snapshot_consistent=True,
+            snapshot_policy="warn_and_qualify",
+            cache_mode="cold",
+            repetitions=1,
+        )
+        assert vs["verdicts"]["deterministic"]["winner"] == "inconclusive"
+        assert vs["winner"] == "inconclusive"
+
+    def test_judge_vote_score_agreement_and_excluded_cases_skipped_in_scorecard(self):
+        from engine.workflow_compare import _build_unblended_scorecard_and_stats
+
+        cases = [
+            self._case(
+                "j0",
+                50.0,
+                50.0,
+                judge={
+                    "judge_status": "succeeded",
+                    "score_a": {"overall": 70},
+                    "score_b": {"overall": 74},
+                    "winner": "a",  # Contradicts +4.0 score -> tie!
+                },
+            ),
+            self._case(
+                "j1",
+                50.0,
+                50.0,
+                judge={
+                    "judge_status": "succeeded",
+                    "score_a": {"overall": 70},
+                    "score_b": {"overall": 72.5},
+                    "winner": "b",  # Below 3.0 threshold -> tie!
+                },
+            ),
+            self._case(
+                "j2",
+                50.0,
+                50.0,
+                judge={
+                    "judge_status": "succeeded",
+                    "score_a": {"overall": 70},
+                    "score_b": {"overall": 74.0},
+                    "winner": "b",  # >= 3.0 AND agrees -> win b!
+                },
+            ),
+            self._case("j3", None, 80.0, wall_a=None, wall_b=400.0, excluded_a=True),
+        ]
+        v = synthesize_comparison_verdict(
+            case_results=cases,
+            corpus_snapshot_consistent=True,
+            snapshot_policy="warn_and_qualify",
+            cache_mode="cold",
+            repetitions=1,
+        )
+        assert v["answer_quality"]["excluded_cases"] == 1
+        assert v["case_verdicts"]["j0"]["winner_judge"] == "tie"
+        assert v["case_verdicts"]["j1"]["winner_judge"] == "tie"
+        assert v["case_verdicts"]["j2"]["winner_judge"] == "b"
+        assert v["case_verdicts"]["j3"]["winner_deterministic"] == "inconclusive"
+
+        # Excluded case must not enter scorecard bootstrap CI as 0.0
+        _sc, stats = _build_unblended_scorecard_and_stats(
+            case_summaries=cases,
+            all_trials=[],
+            equivalence_margin=None,
+        )
+        comp_ci = next(
+            ci for ci in stats["confidence_intervals"] if ci["metric_id"] == "answer.composite"
+        )
+        assert comp_ci["n"] == 3
+        lat_ci = next(
+            ci for ci in stats["confidence_intervals"] if ci["metric_id"] == "ops.wall_ms"
+        )
+        assert lat_ci["n"] == 3

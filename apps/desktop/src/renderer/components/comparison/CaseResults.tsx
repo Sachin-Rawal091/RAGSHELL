@@ -54,26 +54,48 @@ export const CaseResults: React.FC<CaseResultsProps> = ({
 
   if (!activeCase) return null;
 
-  const caseWinner = (() => {
-    if (activeCase.judge?.judge_status === "succeeded" && activeCase.judge.winner) {
-      return activeCase.judge.winner;
-    }
-    if (activeCase.deterministic_a && activeCase.deterministic_b) {
-      const d =
-        activeCase.deterministic_b.deterministic_indicator_composite -
-        activeCase.deterministic_a.deterministic_indicator_composite;
-      if (d > 0.5) return "b";
-      if (d < -0.5) return "a";
-    }
+  const storedCaseVerdict = comparison.summary?.case_verdicts?.[activeCase.id];
+  const detAComp = activeCase.deterministic_a?.deterministic_indicator_composite;
+  const detBComp = activeCase.deterministic_b?.deterministic_indicator_composite;
+  const isExcludedCase = Boolean(
+    activeCase.deterministic_a?.excluded_no_finished_trials ||
+      activeCase.deterministic_b?.excluded_no_finished_trials ||
+      detAComp == null ||
+      detBComp == null
+  );
+
+  const detCaseWinner: "a" | "b" | "tie" | "inconclusive" = (() => {
+    if (storedCaseVerdict) return storedCaseVerdict.winner_deterministic;
+    if (isExcludedCase || detAComp == null || detBComp == null) return "inconclusive";
+    const thresh =
+      activeCase.deterministic_a?.has_reference || activeCase.deterministic_b?.has_reference
+        ? 10.0
+        : 15.0;
+    const d = detBComp - detAComp;
+    if (d >= thresh) return "b";
+    if (d <= -thresh) return "a";
     return "tie";
   })();
 
+  const judgeCaseWinner: "a" | "b" | "tie" | null = (() => {
+    if (storedCaseVerdict) return storedCaseVerdict.winner_judge;
+    if (activeCase.judge?.judge_status === "succeeded" && activeCase.judge.winner) {
+      const sa = activeCase.judge.score_a?.overall ?? 0;
+      const sb = activeCase.judge.score_b?.overall ?? 0;
+      const jd = sb - sa;
+      if (jd >= 3.0 && activeCase.judge.winner === "b") return "b";
+      if (jd <= -3.0 && activeCase.judge.winner === "a") return "a";
+      return "tie";
+    }
+    return null;
+  })();
+
+  const caseWinner: "a" | "b" | "tie" | "inconclusive" =
+    judgeCaseWinner ?? detCaseWinner;
+
   const caseDelta =
-    activeCase.deterministic_a && activeCase.deterministic_b
-      ? +(
-          activeCase.deterministic_b.deterministic_indicator_composite -
-          activeCase.deterministic_a.deterministic_indicator_composite
-        ).toFixed(1)
+    !isExcludedCase && detAComp != null && detBComp != null
+      ? +(detBComp - detAComp).toFixed(1)
       : null;
 
   const renderSidePanel = (
@@ -262,7 +284,36 @@ export const CaseResults: React.FC<CaseResultsProps> = ({
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-          {caseDelta != null && (
+          {isExcludedCase ? (
+            <span className="rs-theme-badge rs-theme-badge-warning">
+              n/a (no finished trials)
+            </span>
+          ) : judgeCaseWinner && detCaseWinner !== judgeCaseWinner ? (
+            <>
+              <span
+                className={`rs-theme-badge ${
+                  detCaseWinner === "b"
+                    ? "rs-theme-badge-success"
+                    : detCaseWinner === "a"
+                    ? "rs-theme-badge-info"
+                    : "rs-theme-badge-neutral"
+                }`}
+              >
+                Det: {detCaseWinner === "tie" ? "Tie" : detCaseWinner.toUpperCase()}
+              </span>
+              <span
+                className={`rs-theme-badge ${
+                  judgeCaseWinner === "b"
+                    ? "rs-theme-badge-success"
+                    : judgeCaseWinner === "a"
+                    ? "rs-theme-badge-info"
+                    : "rs-theme-badge-neutral"
+                }`}
+              >
+                Judge: {judgeCaseWinner === "tie" ? "Tie" : judgeCaseWinner.toUpperCase()}
+              </span>
+            </>
+          ) : caseDelta != null ? (
             <span
               className={`rs-theme-badge ${
                 caseWinner === "b"
@@ -278,6 +329,8 @@ export const CaseResults: React.FC<CaseResultsProps> = ({
                 ? `A won (+${Math.abs(caseDelta)} pts)`
                 : "Tie"}
             </span>
+          ) : (
+            <span className="rs-theme-badge rs-theme-badge-neutral">n/a</span>
           )}
           {trialNumbers.length > 1 && (
             <div className="rs-segmented" role="group" aria-label="Trial selector">

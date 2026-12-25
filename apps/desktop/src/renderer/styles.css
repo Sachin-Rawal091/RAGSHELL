@@ -6749,6 +6749,55 @@ body {
   line-height: 1.45;
 }
 
+.rs-cmp-verdict-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+@media (max-width: 900px) {
+  .rs-cmp-verdict-strip {
+    grid-template-columns: 1fr;
+  }
+}
+
+.rs-cmp-verdict-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background-color: color-mix(in srgb, var(--bg-primary) 72%, transparent);
+  min-width: 0;
+}
+
+.rs-cmp-verdict-cell-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rs-cmp-verdict-cell-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.rs-cmp-verdict-cell-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
 .rs-cmp-hero-footer {
   display: flex;
   align-items: center;

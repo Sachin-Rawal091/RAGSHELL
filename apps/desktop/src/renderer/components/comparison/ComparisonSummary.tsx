@@ -81,8 +81,14 @@ export const ComparisonSummary: React.FC<ComparisonSummaryProps> = ({ comparison
   const latB = op.median_wall_ms_b ?? 0;
   const latDiff = Math.round(latB - latA);
 
-  const succA = Math.round(op.success_rate_a * 100);
-  const succB = Math.round(op.success_rate_b * 100);
+  const succA =
+    op.total_trials_a != null && op.total_trials_a > 0
+      ? Math.round(((op.total_trials_a - (op.failed_trials_a ?? 0)) / op.total_trials_a) * 100)
+      : Math.round(op.success_rate_a * 100);
+  const succB =
+    op.total_trials_b != null && op.total_trials_b > 0
+      ? Math.round(((op.total_trials_b - (op.failed_trials_b ?? 0)) / op.total_trials_b) * 100)
+      : Math.round(op.success_rate_b * 100);
   const succDiff = succB - succA;
 
   const costA = op.actual_cost_usd_a;
@@ -133,7 +139,13 @@ export const ComparisonSummary: React.FC<ComparisonSummaryProps> = ({ comparison
             </strong>
           </div>
           <span
-            className="rs-theme-badge rs-theme-badge-success rs-cmp-nowrap-badge"
+            className={`rs-theme-badge rs-cmp-nowrap-badge ${
+              s.winner === "b"
+                ? "rs-theme-badge-success"
+                : s.winner === "a"
+                ? "rs-theme-badge-info"
+                : "rs-theme-badge-neutral"
+            }`}
             title={`Workflow A wins: ${aq.case_wins.a}, Workflow B wins: ${aq.case_wins.b}, Ties/Inconclusive: ${aq.case_wins.inconclusive}`}
           >
             {aq.case_wins.b}W B · {aq.case_wins.a}W A · {aq.case_wins.inconclusive} tie
@@ -202,7 +214,11 @@ export const ComparisonSummary: React.FC<ComparisonSummaryProps> = ({ comparison
 
         {/* 4. Success Rate */}
         <article className="rs-cmp-kpi-card">
-          <span className="rs-cmp-kpi-label">Success Rate</span>
+          <span className="rs-cmp-kpi-label">
+            {op.total_trials_a != null && op.total_trials_b != null
+              ? "Trial Success"
+              : "Success Rate (per case)"}
+          </span>
           <div className="rs-cmp-kpi-value-row">
             <strong className="rs-cmp-kpi-value">{succB}%</strong>
             <span className="rs-cmp-kpi-vs">vs {succA}%</span>
@@ -221,7 +237,11 @@ export const ComparisonSummary: React.FC<ComparisonSummaryProps> = ({ comparison
               <Minus size={13} aria-hidden="true" />
             )}
             <span>
-              {succDiff === 0 ? "Same reliability" : `${succDiff > 0 ? "+" : ""}${succDiff} pp`}
+              {op.total_trials_a != null && op.total_trials_b != null
+                ? `${op.total_trials_b - (op.failed_trials_b ?? 0)}/${op.total_trials_b} vs ${op.total_trials_a - (op.failed_trials_a ?? 0)}/${op.total_trials_a}`
+                : succDiff === 0
+                ? "Same reliability"
+                : `${succDiff > 0 ? "+" : ""}${succDiff} pp`}
             </span>
           </span>
         </article>

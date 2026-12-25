@@ -69,18 +69,45 @@ export function deriveDecisionNarrative(comparison: ComparisonDetail): DecisionN
 
   const aq = s.answer_quality;
   const op = s.operational_metrics;
+  const detV = s.verdicts?.deterministic;
+  const judgeV = s.verdicts?.llm_judge;
+  const rec = s.recommendation;
   const winnerName =
     s.winner === "a" ? comparison.name_a : s.winner === "b" ? comparison.name_b : "Inconclusive";
   const absDelta = Math.abs(aq.median_score_delta_b_minus_a).toFixed(1);
 
   let headline = "";
   if (s.winner === "inconclusive") {
-    headline = `Inconclusive overall (${aq.case_wins.b} B wins · ${aq.case_wins.a} A wins · ${aq.case_wins.inconclusive} ties/inconclusive; median delta ${absDelta} pts < ${aq.threshold_used} pt threshold or disqualified by constraints).`;
+    if (rec?.reason) {
+      headline = rec.reason;
+    } else if (detV?.reason) {
+      headline = detV.reason;
+    } else {
+      headline = `Inconclusive overall (${aq.case_wins.b} B wins · ${aq.case_wins.a} A wins · ${aq.case_wins.inconclusive} ties/inconclusive; median delta ${absDelta} pts < ${aq.threshold_used} pt threshold or disqualified by constraints).`;
+    }
   } else {
     headline = `${winnerName} led by +${absDelta} pts (${aq.case_wins.a} A · ${aq.case_wins.b} B · ${aq.case_wins.inconclusive} Inc) with ${s.confidence} confidence.`;
   }
 
   const winningReasons: string[] = [];
+  if (detV) {
+    winningReasons.push(`Deterministic quality verdict: ${detV.reason}`);
+  }
+  if (judgeV && judgeV.status !== "not_configured") {
+    winningReasons.push(`LLM Judge quality verdict: ${judgeV.reason}`);
+  }
+  if (
+    detV &&
+    judgeV &&
+    (detV.winner === "a" || detV.winner === "b") &&
+    (judgeV.winner === "a" || judgeV.winner === "b")
+  ) {
+    winningReasons.push(
+      detV.winner === judgeV.winner
+        ? `Deterministic and LLM Judge agree on Side ${detV.winner.toUpperCase()}.`
+        : `Disagreement: Deterministic picked Side ${detV.winner.toUpperCase()}, LLM Judge picked Side ${judgeV.winner.toUpperCase()}.`
+    );
+  }
   if (aq.mean_judge_overall_a != null && aq.mean_judge_overall_b != null) {
     winningReasons.push(
       `Blind semantic judge mean: ${comparison.name_a} ${aq.mean_judge_overall_a} vs ${comparison.name_b} ${aq.mean_judge_overall_b}.`
@@ -96,8 +123,12 @@ export function deriveDecisionNarrative(comparison: ComparisonDetail): DecisionN
       `Expected reference match mean: A ${aq.mean_reference_match_a}% vs B ${aq.mean_reference_match_b}%.`
     );
   }
+  const trialRelNote =
+    op.total_trials_a != null && op.total_trials_b != null
+      ? `Trials finished: A ${op.total_trials_a - (op.failed_trials_a ?? 0)}/${op.total_trials_a} vs B ${op.total_trials_b - (op.failed_trials_b ?? 0)}/${op.total_trials_b}`
+      : `Execution reliability (per-case): A ${Math.round(op.success_rate_a * 100)}% vs B ${Math.round(op.success_rate_b * 100)}%`;
   winningReasons.push(
-    `Execution reliability: A ${Math.round(op.success_rate_a * 100)}% vs B ${Math.round(op.success_rate_b * 100)}% | Median wall: A ${formatDurationMs(op.median_wall_ms_a)} vs B ${formatDurationMs(op.median_wall_ms_b)}.`
+    `${trialRelNote} | Median wall (finished): A ${formatDurationMs(op.median_wall_ms_a)} vs B ${formatDurationMs(op.median_wall_ms_b)}.`
   );
 
   // Exclude ambiguous alignments from automated attribution summary

@@ -16,12 +16,22 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+from engine.comparison_stats import compute_paired_bootstrap_ci
 from engine.comparison_telemetry import UsageRecord, aggregate_usage_records
 from engine.contracts import extract_chunk_score
 
 SCORING_VERSION = "det-v1.0"
+VERDICT_VERSION = "verdict-v2.0"
 JUDGE_PROMPT_VERSION = "rag-judge-v1"
 JUDGE_SCHEMA_VERSION = "judge-out-v1"
+
+JUDGE_THRESHOLD = 3.0
+DET_THRESHOLD_WITH_REF = 10.0
+DET_THRESHOLD_NO_REF = 15.0
+LATENCY_MIN_DIFF_MS = 100.0
+LATENCY_MIN_PCT = 0.10
+COST_MIN_PCT = 0.10
+RELIABILITY_MIN_FAIL_GAP = 2
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:'[a-z0-9]+)?")
 
@@ -607,6 +617,155 @@ def _iqr(vals: list[float]) -> float:
     return round(max(0.0, qs[2] - qs[0]), 4)
 
 
+def _ci_supports_median_direction(ci: dict[str, Any] | None, median_delta: float) -> bool:
+    """Return True iff bootstrap CI excludes zero AND agrees in sign with median_delta."""
+    if not ci or ci.get("status") != "ok" or ci.get("crosses_zero") is not False:
+        return False
+    ci_lo = ci.get("ci_low")
+    ci_hi = ci.get("ci_high")
+    if ci_lo is None or ci_hi is None:
+        return False
+    if median_delta > 0:
+        return float(ci_lo) > 0.0
+    if median_delta < 0:
+        return float(ci_hi) < 0.0
+    return False
+
+
+def _decide_quality_verdict(
+    *,
+    label: str,
+    vals_a: list[float],
+    vals_b: list[float],
+    wins_a: int,
+    wins_b: int,
+    ties: int,
+    threshold: float,
+    snapshot_blocked: bool,
+    both_failed: bool,
+    corpus_snapshot_consistent: bool,
+    all_sides_healthy: bool,
+    is_authoritative: bool,
+    partial_rate: float,
+    metric_id: str,
+) -> dict[str, Any]:
+    """Compute a strictly quality-only verdict gated by margin, majority wins, and paired CI."""
+    n = min(len(vals_a), len(vals_b))
+    deltas = [float(vals_b[i]) - float(vals_a[i]) for i in range(n)]
+    median_delta = round(statistics.median(deltas), 2) if deltas else 0.0
+    ci = compute_paired_bootstrap_ci(vals_a, vals_b, metric_id=metric_id) if n >= 2 else None
+
+    if snapshot_blocked:
+        return {
+            "status": "blocked",
+            "winner": "inconclusive",
+            "confidence": "inconclusive",
+            "threshold_used": threshold,
+            "median_delta_b_minus_a": median_delta,
+            "delta_iqr": _iqr(deltas),
+            "ci": ci,
+            "case_wins": {"a": wins_a, "b": wins_b, "tie": ties},
+            "reason": "Blocked by corpus snapshot drift under strict snapshot policy.",
+        }
+    if both_failed or n == 0:
+        return {
+            "status": "blocked",
+            "winner": "inconclusive",
+            "confidence": "inconclusive",
+            "threshold_used": threshold,
+            "median_delta_b_minus_a": median_delta,
+            "delta_iqr": _iqr(deltas),
+            "ci": ci,
+            "case_wins": {"a": wins_a, "b": wins_b, "tie": ties},
+            "reason": "No eligible paired cases with finished trials on both sides.",
+        }
+    if n < 2:
+        return {
+            "status": "inconclusive",
+            "winner": "inconclusive",
+            "confidence": "inconclusive",
+            "threshold_used": threshold,
+            "median_delta_b_minus_a": median_delta,
+            "delta_iqr": _iqr(deltas),
+            "ci": None,
+            "case_wins": {"a": wins_a, "b": wins_b, "tie": ties},
+            "reason": f"{label}: need at least 2 paired cases for a confidence interval.",
+        }
+
+    ci_ok = _ci_supports_median_direction(ci, median_delta)
+    if median_delta >= threshold and wins_b > wins_a and ci_ok:
+        verdict_winner = "b"
+        reason = (
+            f"{label}: B led by +{median_delta:.1f} pts (>= {threshold:.1f} pt threshold), "
+            f"won {wins_b} vs {wins_a} cases, and 95% CI excluded zero."
+        )
+    elif median_delta <= -threshold and wins_a > wins_b and ci_ok:
+        verdict_winner = "a"
+        reason = (
+            f"{label}: A led by {abs(median_delta):.1f} pts (>= {threshold:.1f} pt threshold), "
+            f"won {wins_a} vs {wins_b} cases, and 95% CI excluded zero."
+        )
+    else:
+        verdict_winner = "tie"
+        if abs(median_delta) < threshold:
+            reason = (
+                f"{label}: median delta ({median_delta:+.1f} pts) is below "
+                f"the {threshold:.1f} pt threshold."
+            )
+        elif ci and ci.get("crosses_zero") is True:
+            reason = (
+                f"{label}: 95% CI [{ci['ci_low']:.1f}, {ci['ci_high']:.1f}] crosses zero "
+                f"(median {median_delta:+.1f} pts across {n} cases)."
+            )
+        elif ci and not ci_ok:
+            reason = (
+                f"{label}: mean-based 95% CI [{ci['ci_low']:.1f}, {ci['ci_high']:.1f}] "
+                f"does not agree in direction with median ({median_delta:+.1f} pts)."
+            )
+        else:
+            reason = f"{label}: no majority case win ({wins_a} A vs {wins_b} B, {ties} tie)."
+        return {
+            "status": "tie",
+            "winner": "tie",
+            "confidence": "inconclusive",
+            "threshold_used": threshold,
+            "median_delta_b_minus_a": median_delta,
+            "delta_iqr": _iqr(deltas),
+            "ci": ci,
+            "case_wins": {"a": wins_a, "b": wins_b, "tie": ties},
+            "reason": reason,
+        }
+
+    win_consistency = max(wins_a, wins_b) / n
+    if n < 5:
+        confidence: Literal["high", "moderate", "low", "inconclusive"] = "low"
+    elif (
+        all_sides_healthy
+        and corpus_snapshot_consistent
+        and is_authoritative
+        and win_consistency >= 0.75
+    ):
+        confidence = "high"
+    elif corpus_snapshot_consistent and partial_rate == 0.0 and (
+        is_authoritative or win_consistency >= (2.0 / 3.0)
+    ):
+        confidence = "moderate"
+    else:
+        confidence = "low"
+
+    return {
+        "status": "decided",
+        "winner": verdict_winner,
+        "confidence": confidence,
+        "threshold_used": threshold,
+        "median_delta_b_minus_a": median_delta,
+        "delta_iqr": _iqr(deltas),
+        "ci": ci,
+        "case_wins": {"a": wins_a, "b": wins_b, "tie": ties},
+        "reason": reason,
+    }
+
+
 def synthesize_comparison_verdict(
     *,
     case_results: list[dict[str, Any]],
@@ -617,15 +776,23 @@ def synthesize_comparison_verdict(
 ) -> dict[str, Any]:
     """Synthesize strict Dimension A (quality) & Dimension B (operational) summaries."""
     n_cases = len(case_results)
-    judge_deltas: list[float] = []
-    det_deltas: list[float] = []
+    det_a_vals: list[float] = []
+    det_b_vals: list[float] = []
+    judge_a_vals: list[float] = []
+    judge_b_vals: list[float] = []
+    excluded_cases = 0
+
+    det_a_wins = 0
+    det_b_wins = 0
+    det_ties = 0
+    judge_a_wins = 0
+    judge_b_wins = 0
+    judge_ties = 0
+
     ref_case_count = 0
     judge_used_any = False
     judge_failed_any = False
-
-    a_wins = 0
-    b_wins = 0
-    ties_or_inc = 0
+    judge_succeeded_cases = 0
 
     wall_a_vals: list[float] = []
     wall_b_vals: list[float] = []
@@ -633,6 +800,8 @@ def synthesize_comparison_verdict(
     cost_b_known: list[float] = []
     cost_a_missing = False
     cost_b_missing = False
+    saw_cost_a_data = False
+    saw_cost_b_data = False
     cached_hist_a_known: list[float] = []
     cached_hist_b_known: list[float] = []
     cached_hist_a_missing = False
@@ -647,6 +816,13 @@ def synthesize_comparison_verdict(
     judge_req_sum = 0
     succ_a = 0
     succ_b = 0
+    has_trial_counts = False
+    total_trials_a = 0
+    total_trials_b = 0
+    succeeded_trials_a = 0
+    succeeded_trials_b = 0
+    failed_trials_a = 0
+    failed_trials_b = 0
     partial_cases = 0
     total_cache_hits_a = 0
     total_cache_hits_b = 0
@@ -657,8 +833,7 @@ def synthesize_comparison_verdict(
     ctx_b_list: list[float] = []
     ref_a_list: list[float] = []
     ref_b_list: list[float] = []
-    judge_score_a_list: list[float] = []
-    judge_score_b_list: list[float] = []
+    case_verdicts: dict[str, dict[str, Any]] = {}
 
     for c in case_results:
         status_c = str(c.get("status") or "")
@@ -667,7 +842,8 @@ def synthesize_comparison_verdict(
 
         det_a = c.get("deterministic_a") or {}
         det_b = c.get("deterministic_b") or {}
-        if det_a.get("has_reference") or det_b.get("has_reference"):
+        case_has_ref = bool(det_a.get("has_reference") or det_b.get("has_reference"))
+        if case_has_ref:
             ref_case_count += 1
 
         if det_a.get("query_term_overlap") is not None:
@@ -683,37 +859,70 @@ def synthesize_comparison_verdict(
         if det_b.get("reference_match") is not None:
             ref_b_list.append(float(det_b["reference_match"]))
 
-        da_comp = float(det_a.get("deterministic_indicator_composite") or 0.0)
-        db_comp = float(det_b.get("deterministic_indicator_composite") or 0.0)
-        det_delta = db_comp - da_comp
-        det_deltas.append(det_delta)
+        da_raw = det_a.get("deterministic_indicator_composite")
+        db_raw = det_b.get("deterministic_indicator_composite")
+        case_excluded = bool(
+            det_a.get("excluded_no_finished_trials")
+            or det_b.get("excluded_no_finished_trials")
+            or da_raw is None
+            or db_raw is None
+        )
+        case_det_thresh = DET_THRESHOLD_WITH_REF if case_has_ref else DET_THRESHOLD_NO_REF
+        det_case_winner = "inconclusive"
+        det_delta: float | None = None
+        if case_excluded:
+            excluded_cases += 1
+        else:
+            da_comp = float(da_raw)
+            db_comp = float(db_raw)
+            det_delta = round(db_comp - da_comp, 2)
+            det_a_vals.append(da_comp)
+            det_b_vals.append(db_comp)
+            if det_delta >= case_det_thresh:
+                det_b_wins += 1
+                det_case_winner = "b"
+            elif det_delta <= -case_det_thresh:
+                det_a_wins += 1
+                det_case_winner = "a"
+            else:
+                det_ties += 1
+                det_case_winner = "tie"
 
         j = c.get("judge") or {}
         j_status = str(j.get("judge_status") or "not_configured")
-        if j_status == "succeeded":
+        judge_case_winner: str | None = None
+        j_delta: float | None = None
+        if j_status == "succeeded" and not case_excluded:
             judge_used_any = True
+            judge_succeeded_cases += 1
             sa = float((j.get("score_a") or {}).get("overall") or 0.0)
             sb = float((j.get("score_b") or {}).get("overall") or 0.0)
-            judge_score_a_list.append(sa)
-            judge_score_b_list.append(sb)
-            j_delta = sb - sa
-            judge_deltas.append(j_delta)
-            if j_delta >= 5.0 and j.get("winner") == "b":
-                b_wins += 1
-            elif j_delta <= -5.0 and j.get("winner") == "a":
-                a_wins += 1
+            judge_a_vals.append(sa)
+            judge_b_vals.append(sb)
+            j_delta = round(sb - sa, 2)
+            # Require both >= 3.0 pt margin AND vote/score direction agreement
+            if j_delta >= JUDGE_THRESHOLD and j.get("winner") == "b":
+                judge_b_wins += 1
+                judge_case_winner = "b"
+            elif j_delta <= -JUDGE_THRESHOLD and j.get("winner") == "a":
+                judge_a_wins += 1
+                judge_case_winner = "a"
             else:
-                ties_or_inc += 1
-        else:
-            if j_status == "failed":
-                judge_failed_any = True
-            thresh = 10.0 if (det_a.get("has_reference") or det_b.get("has_reference")) else 15.0
-            if det_delta >= thresh:
-                b_wins += 1
-            elif det_delta <= -thresh:
-                a_wins += 1
-            else:
-                ties_or_inc += 1
+                judge_ties += 1
+                judge_case_winner = "tie"
+        elif j_status == "failed":
+            judge_failed_any = True
+
+        cid = str(c.get("case_id") or c.get("id") or "")
+        if cid:
+            case_verdicts[cid] = {
+                "winner_deterministic": det_case_winner,
+                "winner_judge": judge_case_winner,
+                "delta_deterministic": det_delta,
+                "delta_judge": j_delta,
+                "threshold_deterministic": case_det_thresh,
+                "threshold_judge": JUDGE_THRESHOLD,
+            }
 
         op_a = c.get("operational_a") or {}
         op_b = c.get("operational_b") or {}
@@ -721,30 +930,53 @@ def synthesize_comparison_verdict(
             succ_a += 1
         if op_b.get("succeeded"):
             succ_b += 1
-        if op_a.get("median_wall_ms") is not None:
-            wall_a_vals.append(float(op_a["median_wall_ms"]))
-        if op_b.get("median_wall_ms") is not None:
-            wall_b_vals.append(float(op_b["median_wall_ms"]))
+
+        if op_a.get("trial_count") is not None or op_b.get("trial_count") is not None:
+            has_trial_counts = True
+            ta = int(op_a.get("trial_count") or 0)
+            tb = int(op_b.get("trial_count") or 0)
+            sa_t = int(op_a.get("succeeded_trial_count") or 0)
+            sb_t = int(op_b.get("succeeded_trial_count") or 0)
+            fa_raw = op_a.get("failed_trial_count")
+            fb_raw = op_b.get("failed_trial_count")
+            fa_t = int(fa_raw if fa_raw is not None else max(0, ta - sa_t))
+            fb_t = int(fb_raw if fb_raw is not None else max(0, tb - sb_t))
+            total_trials_a += ta
+            total_trials_b += tb
+            succeeded_trials_a += sa_t
+            succeeded_trials_b += sb_t
+            failed_trials_a += fa_t
+            failed_trials_b += fb_t
+
+        # Keep latency pairs strictly aligned: add a case to BOTH lists or NEITHER
+        wa = op_a.get("median_wall_ms")
+        wb = op_b.get("median_wall_ms")
+        if wa is not None and wb is not None:
+            wall_a_vals.append(float(wa))
+            wall_b_vals.append(float(wb))
+
         total_cache_hits_a += int(op_a.get("cache_hits") or 0)
         total_cache_hits_b += int(op_b.get("cache_hits") or 0)
-        if op_a.get("actual_cost_usd") is not None and op_a.get("cost_completeness") in (
-            "complete",
-            "no_provider_calls",
-        ):
+
+        comp_a = op_a.get("cost_completeness")
+        if op_a.get("actual_cost_usd") is not None and comp_a in ("complete", "no_provider_calls"):
             cost_a_known.append(float(op_a["actual_cost_usd"]))
-        elif op_a.get("cost_completeness") in ("partial", "unavailable"):
+            saw_cost_a_data = True
+        elif comp_a in ("partial", "unavailable"):
             if op_a.get("actual_cost_usd") is not None:
                 cost_a_known.append(float(op_a["actual_cost_usd"]))
             cost_a_missing = True
-        if op_b.get("actual_cost_usd") is not None and op_b.get("cost_completeness") in (
-            "complete",
-            "no_provider_calls",
-        ):
+            saw_cost_a_data = True
+
+        comp_b = op_b.get("cost_completeness")
+        if op_b.get("actual_cost_usd") is not None and comp_b in ("complete", "no_provider_calls"):
             cost_b_known.append(float(op_b["actual_cost_usd"]))
-        elif op_b.get("cost_completeness") in ("partial", "unavailable"):
+            saw_cost_b_data = True
+        elif comp_b in ("partial", "unavailable"):
             if op_b.get("actual_cost_usd") is not None:
                 cost_b_known.append(float(op_b["actual_cost_usd"]))
             cost_b_missing = True
+            saw_cost_b_data = True
 
         if int(op_a.get("cache_hits") or 0) > 0:
             if op_a.get("cached_original_cost_usd") is not None:
@@ -780,74 +1012,269 @@ def synthesize_comparison_verdict(
             elif int(j_usage.get("request_count") or 0) > 0:
                 judge_cost_missing = True
 
-    eval_mode = (
-        "semantic_judge"
-        if judge_used_any and len(judge_deltas) == n_cases
-        else (
-            "deterministic_indicators_only"
-            if not judge_failed_any
-            else "judge_fallback_to_indicators"
-        )
-    )
-    active_deltas = (
-        judge_deltas if (eval_mode == "semantic_judge" and judge_deltas) else det_deltas
-    )
-    median_delta = statistics.median(active_deltas) if active_deltas else 0.0
-    delta_iqr = _iqr(active_deltas)
-
-    threshold = (
-        5.0
-        if eval_mode == "semantic_judge"
-        else (10.0 if ref_case_count >= max(1, (n_cases + 1) // 2) else 15.0)
-    )
+    eligible_cases = n_cases - excluded_cases
+    majority_refs = ref_case_count >= max(1, (n_cases + 1) // 2)
+    det_threshold = DET_THRESHOLD_WITH_REF if majority_refs else DET_THRESHOLD_NO_REF
     snapshot_blocked = (
         not corpus_snapshot_consistent
     ) and snapshot_policy == "strict_require_consistent"
-    both_failed = n_cases > 0 and succ_a == 0 and succ_b == 0
-    dispersion_swamps = repetitions >= 3 and delta_iqr >= abs(median_delta)
 
-    if snapshot_blocked or both_failed or n_cases == 0 or dispersion_swamps:
-        winner = "inconclusive"
-    elif median_delta >= threshold and b_wins > a_wins:
-        winner = "b"
-    elif median_delta <= -threshold and a_wins > b_wins:
-        winner = "a"
+    # Use trial counts (when available) so flaky calls don't wrongly block whole runs
+    if has_trial_counts:
+        both_failed = (total_trials_a + total_trials_b > 0) and (
+            succeeded_trials_a == 0 and succeeded_trials_b == 0
+        )
+        all_sides_healthy = (failed_trials_a == 0 and failed_trials_b == 0)
     else:
-        winner = "inconclusive"
+        both_failed = n_cases > 0 and succ_a == 0 and succ_b == 0
+        all_sides_healthy = succ_a == n_cases and succ_b == n_cases
 
-    # Confidence derivation per Section 2.3
-    majority_refs = ref_case_count >= max(1, (n_cases + 1) // 2)
-    win_consistency = (max(a_wins, b_wins) / n_cases) if n_cases > 0 else 0.0
     partial_rate = (partial_cases / n_cases) if n_cases > 0 else 0.0
 
-    if winner == "inconclusive":
-        confidence: Literal["high", "moderate", "low", "inconclusive"] = "inconclusive"
-    elif (
-        n_cases >= 3
-        and succ_a == n_cases
-        and succ_b == n_cases
-        and corpus_snapshot_consistent
-        and (eval_mode == "semantic_judge" or majority_refs)
-        and win_consistency >= 0.75
-        and delta_iqr < abs(median_delta)
-    ):
-        confidence = "high"
-    elif (
-        (
-            (
-                n_cases >= 2
-                and succ_a == n_cases
-                and succ_b == n_cases
-                and (eval_mode == "semantic_judge" or majority_refs)
-            )
-            or (n_cases >= 3 and win_consistency >= (2.0 / 3.0) and delta_iqr < abs(median_delta))
+    # 1. Deterministic quality verdict (always computed, strictly quality-only)
+    det_verdict = _decide_quality_verdict(
+        label="Deterministic",
+        vals_a=det_a_vals,
+        vals_b=det_b_vals,
+        wins_a=det_a_wins,
+        wins_b=det_b_wins,
+        ties=det_ties,
+        threshold=det_threshold,
+        snapshot_blocked=snapshot_blocked,
+        both_failed=both_failed,
+        corpus_snapshot_consistent=corpus_snapshot_consistent,
+        all_sides_healthy=all_sides_healthy,
+        is_authoritative=majority_refs,
+        partial_rate=partial_rate,
+        metric_id="verdict.deterministic",
+    )
+
+    # 2. LLM Judge quality verdict (computed independently when judge succeeded)
+    judge_complete = (
+        judge_used_any
+        and eligible_cases > 0
+        and judge_succeeded_cases == eligible_cases
+    )
+    if judge_complete:
+        judge_verdict = _decide_quality_verdict(
+            label="LLM Judge",
+            vals_a=judge_a_vals,
+            vals_b=judge_b_vals,
+            wins_a=judge_a_wins,
+            wins_b=judge_b_wins,
+            ties=judge_ties,
+            threshold=JUDGE_THRESHOLD,
+            snapshot_blocked=snapshot_blocked,
+            both_failed=both_failed,
+            corpus_snapshot_consistent=corpus_snapshot_consistent,
+            all_sides_healthy=all_sides_healthy,
+            is_authoritative=True,
+            partial_rate=partial_rate,
+            metric_id="verdict.llm_judge",
         )
-        and corpus_snapshot_consistent
-        and partial_rate == 0.0
-    ):
-        confidence = "moderate"
+    elif judge_used_any:
+        judge_verdict = {
+            "status": "partial",
+            "winner": None,
+            "confidence": "inconclusive",
+            "threshold_used": JUDGE_THRESHOLD,
+            "median_delta_b_minus_a": None,
+            "delta_iqr": 0.0,
+            "ci": None,
+            "case_wins": {"a": judge_a_wins, "b": judge_b_wins, "tie": judge_ties},
+            "reason": (
+                f"LLM Judge completed on {judge_succeeded_cases} of {eligible_cases} "
+                "eligible cases."
+            ),
+        }
+    elif judge_failed_any:
+        judge_verdict = {
+            "status": "failed",
+            "winner": None,
+            "confidence": "inconclusive",
+            "threshold_used": JUDGE_THRESHOLD,
+            "median_delta_b_minus_a": None,
+            "delta_iqr": 0.0,
+            "ci": None,
+            "case_wins": {"a": 0, "b": 0, "tie": 0},
+            "reason": "LLM Judge unavailable — deterministic indicators shown instead.",
+        }
     else:
-        confidence = "low"
+        judge_verdict = {
+            "status": "not_configured",
+            "winner": None,
+            "confidence": "inconclusive",
+            "threshold_used": JUDGE_THRESHOLD,
+            "median_delta_b_minus_a": None,
+            "delta_iqr": 0.0,
+            "ci": None,
+            "case_wins": {"a": 0, "b": 0, "tie": 0},
+            "reason": "No semantic LLM judge configured.",
+        }
+
+    eval_mode = (
+        "semantic_judge"
+        if judge_complete
+        else (
+            "judge_fallback_to_indicators"
+            if judge_failed_any
+            else "deterministic_indicators_only"
+        )
+    )
+    active_verdict = judge_verdict if eval_mode == "semantic_judge" else det_verdict
+    # Top-level `winner` stays STRICTLY "a" | "b" | "inconclusive" (quality-only)
+    winner = active_verdict["winner"] if active_verdict["winner"] in ("a", "b") else "inconclusive"
+    confidence = active_verdict["confidence"] if winner in ("a", "b") else "inconclusive"
+    median_delta = float(active_verdict["median_delta_b_minus_a"] or 0.0)
+    delta_iqr = float(active_verdict["delta_iqr"] or 0.0)
+    active_wins = active_verdict["case_wins"]
+    active_threshold = float(active_verdict["threshold_used"])
+
+    # Aggregate operational totals
+    actual_cost_a: float | None
+    if not cost_a_missing and cost_a_known:
+        actual_cost_a = round(sum(cost_a_known), 10)
+        cost_comp_a = "complete"
+    elif cost_a_missing and cost_a_known:
+        actual_cost_a = None
+        cost_comp_a = "partial"
+    elif cost_a_missing or not saw_cost_a_data:
+        actual_cost_a = None
+        cost_comp_a = "unavailable"
+    else:
+        actual_cost_a = 0.0
+        cost_comp_a = "complete"
+
+    actual_cost_b: float | None
+    if not cost_b_missing and cost_b_known:
+        actual_cost_b = round(sum(cost_b_known), 10)
+        cost_comp_b = "complete"
+    elif cost_b_missing and cost_b_known:
+        actual_cost_b = None
+        cost_comp_b = "partial"
+    elif cost_b_missing or not saw_cost_b_data:
+        actual_cost_b = None
+        cost_comp_b = "unavailable"
+    else:
+        actual_cost_b = 0.0
+        cost_comp_b = "complete"
+
+    med_wall_a = round(statistics.median(wall_a_vals), 2) if wall_a_vals else None
+    med_wall_b = round(statistics.median(wall_b_vals), 2) if wall_b_vals else None
+    latency_ci = (
+        compute_paired_bootstrap_ci(wall_a_vals, wall_b_vals, metric_id="verdict.latency_ms")
+        if len(wall_a_vals) >= 2
+        else None
+    )
+
+    # 3. Separate Recommendation (quality first, then operational tie-breaks)
+    if snapshot_blocked:
+        recommendation: dict[str, Any] = {
+            "side": "inconclusive",
+            "basis": "blocked",
+            "confidence": "inconclusive",
+            "reason": "Blocked by corpus snapshot drift under strict snapshot policy.",
+        }
+    elif both_failed or n_cases == 0:
+        recommendation = {
+            "side": "inconclusive",
+            "basis": "blocked",
+            "confidence": "inconclusive",
+            "reason": "No completed workflow runs available for comparison.",
+        }
+    elif winner in ("a", "b"):
+        basis = "quality_judge" if eval_mode == "semantic_judge" else "quality_deterministic"
+        recommendation = {
+            "side": winner,
+            "basis": basis,
+            "confidence": confidence,
+            "reason": active_verdict["reason"],
+        }
+    else:
+        # Operational tie-break 1: trial-level failures (require gap >= 2)
+        rel_decided = (
+            has_trial_counts
+            and abs(failed_trials_a - failed_trials_b) >= RELIABILITY_MIN_FAIL_GAP
+        )
+        if rel_decided:
+            rec_side = "b" if failed_trials_b < failed_trials_a else "a"
+            recommendation = {
+                "side": rec_side,
+                "basis": "reliability",
+                "confidence": "low" if eligible_cases < 5 else "moderate",
+                "reason": (
+                    f"{active_verdict['reason']} Operational tie-break: "
+                    f"{rec_side.upper()} had fewer failed trials "
+                    f"({failed_trials_a}/{total_trials_a} A vs "
+                    f"{failed_trials_b}/{total_trials_b} B)."
+                ),
+            }
+        else:
+            # Operational tie-break 2: paired per-case finished-trial latency + CI + direction
+            lat_rec: str | None = None
+            lat_diff: float | None = None
+            if med_wall_a is not None and med_wall_b is not None and len(wall_a_vals) >= 2:
+                lat_diff = med_wall_b - med_wall_a
+                min_lat = min(med_wall_a, med_wall_b)
+                lat_thresh = max(LATENCY_MIN_DIFF_MS, LATENCY_MIN_PCT * min_lat)
+                if (
+                    abs(lat_diff) >= lat_thresh
+                    and _ci_supports_median_direction(latency_ci, lat_diff)
+                ):
+                    lat_rec = "b" if lat_diff < 0 else "a"
+
+            if lat_rec is not None and lat_diff is not None:
+                recommendation = {
+                    "side": lat_rec,
+                    "basis": "latency",
+                    "confidence": "low" if len(wall_a_vals) < 5 else "moderate",
+                    "reason": (
+                        f"{active_verdict['reason']} Operational tie-break: "
+                        f"{lat_rec.upper()} was {abs(lat_diff):.0f} ms faster "
+                        "across finished-trial medians (95% CI excluded zero)."
+                    ),
+                }
+            elif (
+                cost_comp_a == "complete"
+                and cost_comp_b == "complete"
+                and actual_cost_a is not None
+                and actual_cost_b is not None
+                and abs(actual_cost_b - actual_cost_a) > 0.0
+                and abs(actual_cost_b - actual_cost_a)
+                >= COST_MIN_PCT * max(actual_cost_a, actual_cost_b)
+            ):
+                cost_rec = "b" if actual_cost_b < actual_cost_a else "a"
+                recommendation = {
+                    "side": cost_rec,
+                    "basis": "cost",
+                    "confidence": "low" if eligible_cases < 5 else "moderate",
+                    "reason": (
+                        f"{active_verdict['reason']} Operational tie-break: "
+                        f"{cost_rec.upper()} had lower complete execution cost "
+                        f"(${actual_cost_a:.6f} A vs ${actual_cost_b:.6f} B)."
+                    ),
+                }
+            else:
+                notes = [active_verdict["reason"]]
+                if has_trial_counts and (failed_trials_a > 0 or failed_trials_b > 0):
+                    notes.append(
+                        f"Trial failures within noise ({failed_trials_a} A vs "
+                        f"{failed_trials_b} B)."
+                    )
+                if latency_ci and latency_ci.get("crosses_zero") is True:
+                    faster_b = sum(
+                        1 for i in range(len(wall_a_vals)) if wall_b_vals[i] < wall_a_vals[i]
+                    )
+                    notes.append(
+                        f"Latency 95% CI crosses zero (B faster in {faster_b} "
+                        f"of {len(wall_a_vals)} cases)."
+                    )
+                recommendation = {
+                    "side": "tie",
+                    "basis": "tie",
+                    "confidence": "inconclusive",
+                    "reason": " ".join(notes),
+                }
 
     limitations: list[str] = []
     if eval_mode != "semantic_judge":
@@ -862,6 +1289,11 @@ def synthesize_comparison_verdict(
         limitations.append(
             "Reference answer absent on majority/all cases; completeness unverified."
         )
+    if excluded_cases > 0:
+        limitations.append(
+            f"{excluded_cases} case(s) excluded from paired quality comparison "
+            "(no finished trials on one or both sides)."
+        )
     if not corpus_snapshot_consistent:
         limitations.append("Corpus snapshot consistency not verified across A/B runs.")
     if n_cases == 1:
@@ -872,10 +1304,15 @@ def synthesize_comparison_verdict(
     answer_quality = {
         "scoring_version": SCORING_VERSION,
         "evaluation_mode": eval_mode,
-        "threshold_used": threshold,
+        "threshold_used": active_threshold,
         "median_score_delta_b_minus_a": round(median_delta, 2),
         "score_delta_iqr": delta_iqr,
-        "case_wins": {"a": a_wins, "b": b_wins, "inconclusive": ties_or_inc},
+        "excluded_cases": excluded_cases,
+        "case_wins": {
+            "a": active_wins["a"],
+            "b": active_wins["b"],
+            "inconclusive": active_wins["tie"],
+        },
         "mean_query_overlap_a": round(statistics.mean(q_a_list), 2) if q_a_list else None,
         "mean_query_overlap_b": round(statistics.mean(q_b_list), 2) if q_b_list else None,
         "mean_context_lexical_a": round(statistics.mean(ctx_a_list), 2) if ctx_a_list else None,
@@ -883,10 +1320,10 @@ def synthesize_comparison_verdict(
         "mean_reference_match_a": round(statistics.mean(ref_a_list), 2) if ref_a_list else None,
         "mean_reference_match_b": round(statistics.mean(ref_b_list), 2) if ref_b_list else None,
         "mean_judge_overall_a": (
-            round(statistics.mean(judge_score_a_list), 2) if judge_score_a_list else None
+            round(statistics.mean(judge_a_vals), 2) if judge_a_vals else None
         ),
         "mean_judge_overall_b": (
-            round(statistics.mean(judge_score_b_list), 2) if judge_score_b_list else None
+            round(statistics.mean(judge_b_vals), 2) if judge_b_vals else None
         ),
         "verdict_qualified": bool(not corpus_snapshot_consistent or eval_mode != "semantic_judge"),
         "limitations": limitations,
@@ -896,30 +1333,29 @@ def synthesize_comparison_verdict(
         "success_rate_a": round(succ_a / n_cases, 3) if n_cases else 0.0,
         "success_rate_b": round(succ_b / n_cases, 3) if n_cases else 0.0,
         "partial_failure_rate": round(partial_rate, 3),
-        "median_wall_ms_a": round(statistics.median(wall_a_vals), 2) if wall_a_vals else None,
-        "median_wall_ms_b": round(statistics.median(wall_b_vals), 2) if wall_b_vals else None,
+        "total_trials_a": total_trials_a if has_trial_counts else None,
+        "total_trials_b": total_trials_b if has_trial_counts else None,
+        "failed_trials_a": failed_trials_a if has_trial_counts else None,
+        "failed_trials_b": failed_trials_b if has_trial_counts else None,
+        "trial_failure_rate_a": (
+            round(failed_trials_a / total_trials_a, 4)
+            if has_trial_counts and total_trials_a > 0
+            else None
+        ),
+        "trial_failure_rate_b": (
+            round(failed_trials_b / total_trials_b, 4)
+            if has_trial_counts and total_trials_b > 0
+            else None
+        ),
+        "median_wall_ms_a": med_wall_a,
+        "median_wall_ms_b": med_wall_b,
         "wall_ms_iqr_a": _iqr(wall_a_vals),
         "wall_ms_iqr_b": _iqr(wall_b_vals),
-        "actual_cost_usd_a": (
-            round(sum(cost_a_known), 10)
-            if not cost_a_missing and cost_a_known
-            else (0.0 if not cost_a_missing else None)
-        ),
-        "cost_completeness_a": (
-            "partial"
-            if cost_a_missing and cost_a_known
-            else ("unavailable" if cost_a_missing else "complete")
-        ),
-        "actual_cost_usd_b": (
-            round(sum(cost_b_known), 10)
-            if not cost_b_missing and cost_b_known
-            else (0.0 if not cost_b_missing else None)
-        ),
-        "cost_completeness_b": (
-            "partial"
-            if cost_b_missing and cost_b_known
-            else ("unavailable" if cost_b_missing else "complete")
-        ),
+        "latency_ci": latency_ci,
+        "actual_cost_usd_a": actual_cost_a,
+        "cost_completeness_a": cost_comp_a,
+        "actual_cost_usd_b": actual_cost_b,
+        "cost_completeness_b": cost_comp_b,
         "cached_original_cost_usd_a": (
             round(sum(cached_hist_a_known), 10)
             if total_cache_hits_a > 0 and not cached_hist_a_missing and cached_hist_a_known
@@ -962,8 +1398,15 @@ def synthesize_comparison_verdict(
     }
 
     return {
+        "verdict_version": VERDICT_VERSION,
         "winner": winner,
         "confidence": confidence,
+        "verdicts": {
+            "deterministic": det_verdict,
+            "llm_judge": judge_verdict,
+        },
+        "recommendation": recommendation,
+        "case_verdicts": case_verdicts,
         "answer_quality": answer_quality,
         "operational_metrics": operational_metrics,
     }

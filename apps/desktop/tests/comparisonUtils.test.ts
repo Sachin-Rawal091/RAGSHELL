@@ -213,10 +213,98 @@ test("deriveDecisionNarrative excludes ambiguous components from attribution sum
         total_cache_hits_b: 0,
       },
     },
-  } as ComparisonDetail;
+  } as unknown as ComparisonDetail;
 
   const narrative = deriveDecisionNarrative(mockComparison);
   assert.match(narrative.headline, /Candidate B led by \+20\.0 pts/);
   assert.equal(narrative.attributions.length, 1);
   assert.match(narrative.attributions[0], /On Case #1, .*llm_1/);
+});
+
+test("deriveDecisionNarrative reports verdict-v2.0 CI reason and dual verdict disagreement without threshold false-claim", () => {
+  const cmpV2 = {
+    id: "cmp_v2",
+    workflow_a_ref: "saved:a",
+    workflow_b_ref: "saved:b",
+    name_a: "Hybrid",
+    name_b: "Agentic",
+    graph_a: { id: "a", name: "Hybrid", nodes: [], edges: [] },
+    graph_b: { id: "b", name: "Agentic", nodes: [], edges: [] },
+    graph_a_hash: "ha",
+    graph_b_hash: "hb",
+    protocol: {
+      cache_mode: "cold",
+      execution_order: "alternating",
+      repetitions: 5,
+      warmup_trials: 0,
+      concurrency: "sequential",
+      snapshot_policy: "warn_and_qualify",
+    },
+    protocol_hash: "ph",
+    alignment: { alignment_version: "align-v1.0", order_a: [], order_b: [], components: [] },
+    cases: [],
+    swaps: [],
+    summary: {
+      verdict_version: "verdict-v2.0",
+      winner: "inconclusive",
+      confidence: "inconclusive",
+      verdicts: {
+        deterministic: {
+          status: "tie",
+          winner: "tie",
+          confidence: "inconclusive",
+          threshold_used: 15,
+          median_delta_b_minus_a: 20,
+          delta_iqr: 30,
+          case_wins: { a: 1, b: 2, tie: 0 },
+          reason: "Deterministic: 95% CI [-5.0, 35.0] crosses zero (median +20.0 pts across 3 cases).",
+        },
+        llm_judge: {
+          status: "not_configured",
+          winner: null,
+          confidence: "inconclusive",
+          threshold_used: 3,
+          median_delta_b_minus_a: null,
+          delta_iqr: 0,
+          case_wins: { a: 0, b: 0, tie: 0 },
+          reason: "No semantic LLM judge configured.",
+        },
+      },
+      recommendation: {
+        side: "tie",
+        basis: "tie",
+        confidence: "inconclusive",
+        reason: "Deterministic: 95% CI [-5.0, 35.0] crosses zero. Latency 95% CI crosses zero.",
+      },
+      answer_quality: {
+        scoring_version: "det-v1.0",
+        evaluation_mode: "deterministic_indicators_only",
+        threshold_used: 15,
+        median_score_delta_b_minus_a: 20,
+        score_delta_iqr: 30,
+        case_wins: { a: 1, b: 2, inconclusive: 0 },
+        verdict_qualified: true,
+        limitations: [],
+      },
+      operational_metrics: {
+        success_rate_a: 0.75,
+        success_rate_b: 1,
+        partial_failure_rate: 0.25,
+        total_trials_a: 20,
+        total_trials_b: 20,
+        failed_trials_a: 1,
+        failed_trials_b: 0,
+        median_wall_ms_a: 2466.35,
+        median_wall_ms_b: 2155.28,
+        cache_mode: "cold",
+        total_cache_hits_a: 0,
+        total_cache_hits_b: 0,
+      },
+    },
+  } as unknown as ComparisonDetail;
+
+  const narrative = deriveDecisionNarrative(cmpV2);
+  assert.match(narrative.headline, /95% CI \[-5\.0, 35\.0\] crosses zero/);
+  assert.doesNotMatch(narrative.headline, /< 15 pt threshold/);
+  assert.ok(narrative.winningReasons.some((r) => r.includes("Trials finished: A 19/20 vs B 20/20")));
 });
