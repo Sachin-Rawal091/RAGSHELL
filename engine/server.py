@@ -84,7 +84,6 @@ from engine.security import (
     TRUSTED,
     UNTRUSTED,
     assert_directory_confined,
-    assert_lancedb_uri_allowed,
     collect_authorized_roots,
     compute_workflow_trust_hash,
     find_graph_security_risks,
@@ -95,6 +94,11 @@ from engine.security import (
 )
 from engine.store import RunStore
 from engine.templates import ALL_TEMPLATES
+from engine.vector_store_registry import (
+    DEFAULT_VECTOR_STORE_BACKEND,
+    get_vector_store_backend,
+    list_vector_store_backends,
+)
 from engine.worker import WorkerManager
 from engine.workflow_compare import (
     MAX_CASES,
@@ -271,6 +275,17 @@ class WorkerRegisterRequest(BaseModel):
     install_sdk: bool = False
     cacheable: bool | None = None
     startup_timeout: float = 15.0
+
+
+class DeleteIndexDocumentsRequest(BaseModel):
+    asset_ids: list[str] = Field(..., min_length=1, max_length=200)
+
+
+class ClearVectorStoresRequest(BaseModel):
+    confirm: bool = False
+    backend: str | None = None
+    uri: str | None = None
+    include_unregistered: bool = True
 
 
 class WorkerApprovePayload(BaseModel):
@@ -679,6 +694,8 @@ def create_app(
     app.state.event_seq: dict[str, int] = {}
     app.state.event_oldest_seq: dict[str, int] = {}
     app.state.run_create_lock = asyncio.Lock()
+    app.state.vector_mutation_lock = asyncio.Lock()
+    app.state.active_swap_starts = 0
     app.state.run_fingerprints: OrderedDict[str, str] = OrderedDict()
     app.state.active_tasks: dict[str, asyncio.Task[Any]] = {}
     app.state.judge_grants: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -862,50 +879,221 @@ def create_app(
     async def list_nodes() -> list[NodeManifest]:
         return app.state.registry.all_manifests()
 
-    # -- Indices & Fingerprints (D10, Hard Rule 7) -----------------------------
+    # -- Indices & Vector Storage Management (D10, Hard Rule 7) ----------------
 
-    def _hydrate_all_indices_sync(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        from nodes.vector_store import list_tables_for_uri
+    def _invalidate_vector_cache() -> None:
+        app.state.node_cache.clear()
+        app.state.node_cache_timings.clear()
 
-        tables_by_uri: dict[str, set[str] | None] = {}
+    def _has_active_vector_consumers() -> bool:
+        if any(t is not None and not t.done() for t in list(app.state.active_tasks.values())):
+            return True
+        if any(t is not None and not t.done() for t in list(app.state.comparison_tasks.values())):
+            return True
+        if any(
+            t is not None and not t.done() for t in list(app.state.comparison_swap_tasks.values())
+        ):
+            return True
+        return int(getattr(app.state, "active_swap_starts", 0)) > 0
+
+    def _assert_no_active_vector_consumers() -> None:
+        if _has_active_vector_consumers():
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Cannot modify vector storage while a workflow run, ingestion, or "
+                    "comparison is active."
+                ),
+            )
+
+    def _resolve_backend_or_400(backend_id: str | None) -> Any:
+        try:
+            return get_vector_store_backend(backend_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    def _resolve_backend_and_uri(
+        *,
+        backend_id: str | None,
+        raw_uri: str | None,
+    ) -> tuple[Any, str]:
+        backend = _resolve_backend_or_400(backend_id)
+        candidate = str(raw_uri or app.state.default_lancedb_uri or "")
+        if not candidate:
+            raise HTTPException(status_code=400, detail="No authorized vector storage URI.")
+        try:
+            canon_uri = backend.validate_uri(
+                candidate,
+                store=app.state.store,
+                default_uri=app.state.default_lancedb_uri,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return backend, canon_uri
+
+    def _assert_capability_or_501(
+        backend: Any, cap_name: str, store: Any = None, method: str = ""
+    ) -> None:
+        if not getattr(backend.capabilities, cap_name, False):
+            raise HTTPException(
+                status_code=501,
+                detail=(
+                    f"Vector store backend '{backend.backend_id}' does not support '{cap_name}'."
+                ),
+            )
+        if store is not None and method and not callable(getattr(store, method, None)):
+            raise HTTPException(
+                status_code=501,
+                detail=(
+                    f"Vector store backend '{backend.backend_id}' does not implement '{method}'."
+                ),
+            )
+
+    def _hydrate_all_indices_sync(
+        records: list[dict[str, Any]], *, include_unregistered: bool = False
+    ) -> list[dict[str, Any]]:
+        collections_cache: dict[tuple[str, str], set[str] | None] = {}
         hydrated_list: list[dict[str, Any]] = []
+        registered_keys: set[tuple[str, str, str]] = set()
+
         for rec in records:
             hydrated = dict(rec)
-            target_uri = str(hydrated.get("uri") or app.state.default_lancedb_uri or "")
-            if not target_uri:
+            bid = str(hydrated.get("backend") or DEFAULT_VECTOR_STORE_BACKEND).strip().lower()
+            try:
+                backend = get_vector_store_backend(bid)
+            except KeyError:
+                hydrated["backend"] = bid
+                hydrated["backend_label"] = bid
+                hydrated["capabilities"] = {}
+                hydrated["record_state"] = "registered"
                 hydrated["status"] = "missing"
                 hydrated_list.append(hydrated)
                 continue
-            if target_uri not in tables_by_uri:
-                try:
-                    assert_lancedb_uri_allowed(
-                        target_uri,
-                        store=app.state.store,
-                        default_lancedb_uri=app.state.default_lancedb_uri,
-                    )
-                except PermissionError:
-                    tables_by_uri[target_uri] = None
+
+            hydrated["backend"] = backend.backend_id
+            hydrated["backend_label"] = backend.display_name
+            hydrated["capabilities"] = backend.capabilities.model_dump(mode="json")
+            hydrated["record_state"] = "registered"
+
+            raw_uri = str(hydrated.get("uri") or app.state.default_lancedb_uri or "")
+            if not raw_uri:
+                hydrated["status"] = "missing"
+                hydrated_list.append(hydrated)
+                continue
+            try:
+                canon_uri = backend.validate_uri(
+                    raw_uri,
+                    store=app.state.store,
+                    default_uri=app.state.default_lancedb_uri,
+                )
+            except (PermissionError, ValueError):
+                hydrated["status"] = "missing"
+                hydrated_list.append(hydrated)
+                continue
+
+            hydrated["uri"] = canon_uri
+            cache_key = (backend.backend_id, canon_uri)
+            if cache_key not in collections_cache:
+                if backend.capabilities.requires_local_uri and not Path(canon_uri).is_dir():
+                    collections_cache[cache_key] = None
                 else:
-                    if not Path(target_uri).is_dir():
-                        tables_by_uri[target_uri] = None
-                    else:
-                        try:
-                            tables_by_uri[target_uri] = list_tables_for_uri(target_uri)
-                        except Exception:
-                            tables_by_uri[target_uri] = None
-            table_names = tables_by_uri[target_uri]
-            if table_names is None or str(hydrated["collection_name"]) not in table_names:
+                    try:
+                        collections_cache[cache_key] = backend.list_collections(canon_uri)
+                    except Exception:
+                        collections_cache[cache_key] = None
+
+            table_names = collections_cache[cache_key]
+            coll_name = str(hydrated["collection_name"])
+            registered_keys.add((backend.backend_id, canon_uri, coll_name))
+            if table_names is None or coll_name not in table_names:
                 hydrated["status"] = "missing"
             hydrated_list.append(hydrated)
+
+        # Discover unregistered orphan collections ONLY at the authorized default URI
+        # scoped strictly to the default backend (never hand LanceDB's dir to other DBs).
+        if include_unregistered and app.state.default_lancedb_uri:
+            for meta in list_vector_store_backends():
+                bid = meta["id"]
+                if bid != DEFAULT_VECTOR_STORE_BACKEND:
+                    continue
+                backend = get_vector_store_backend(bid)
+                if not backend.capabilities.requires_local_uri:
+                    continue
+                try:
+                    canon_default = backend.validate_uri(
+                        app.state.default_lancedb_uri,
+                        store=app.state.store,
+                        default_uri=app.state.default_lancedb_uri,
+                    )
+                except (PermissionError, ValueError):
+                    continue
+                cache_key = (bid, canon_default)
+                if cache_key not in collections_cache:
+                    if not Path(canon_default).is_dir():
+                        collections_cache[cache_key] = None
+                    else:
+                        try:
+                            collections_cache[cache_key] = backend.list_collections(canon_default)
+                        except Exception as exc:
+                            logger.debug("Failed listing collections for '%s': %s", bid, exc)
+                            collections_cache[cache_key] = None
+                for coll_name in sorted(collections_cache[cache_key] or set()):
+                    if (bid, canon_default, coll_name) in registered_keys:
+                        continue
+                    live_doc_count = 0
+                    live_chunk_count = 0
+                    live_dim = 0
+                    try:
+                        st_obj = backend.open_store(canon_default, coll_name)
+                        if hasattr(st_obj, "stats_sync"):
+                            st_val = st_obj.stats_sync()
+                            live_doc_count = int(st_val.document_count)
+                            live_chunk_count = int(st_val.chunk_count)
+                            live_dim = int(st_val.dimension)
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed reading orphan stats for '%s/%s': %s", bid, coll_name, exc
+                        )
+                    hydrated_list.append(
+                        {
+                            "id": f"unregistered:{bid}:{coll_name}",
+                            "workflow_id": None,
+                            "collection_name": coll_name,
+                            "embedder_model": "unknown",
+                            "dimension": live_dim,
+                            "chunker_hash": "",
+                            "prefix_scheme": "",
+                            "uri": canon_default,
+                            "status": "legacy",
+                            "document_count": live_doc_count,
+                            "chunk_count": live_chunk_count,
+                            "updated_at": "",
+                            "backend": bid,
+                            "backend_label": backend.display_name,
+                            "capabilities": backend.capabilities.model_dump(mode="json"),
+                            "record_state": "unregistered",
+                            "unregistered": True,
+                        }
+                    )
         return hydrated_list
 
     def _hydrate_index_status(rec: dict[str, Any]) -> dict[str, Any]:
-        return _hydrate_all_indices_sync([rec])[0]
+        return _hydrate_all_indices_sync([rec], include_unregistered=False)[0]
+
+    @app.get("/vector-stores/backends", dependencies=[Depends(verify_token)])
+    async def get_vector_store_backends() -> list[dict[str, Any]]:
+        return list_vector_store_backends()
 
     @app.get("/indices", dependencies=[Depends(verify_token)])
-    async def list_indices() -> list[dict[str, Any]]:
+    async def list_indices(
+        include_unregistered: bool = Query(default=False),
+    ) -> list[dict[str, Any]]:
         records = await asyncio.to_thread(app.state.store.list_index_records)
-        return await asyncio.to_thread(_hydrate_all_indices_sync, records)
+        return await asyncio.to_thread(
+            _hydrate_all_indices_sync, records, include_unregistered=include_unregistered
+        )
 
     @app.get("/indices/{collection_name}", dependencies=[Depends(verify_token)])
     async def get_index(collection_name: str) -> dict[str, Any]:
@@ -915,75 +1103,561 @@ def create_app(
             raise HTTPException(status_code=404, detail="Index not found")
         return await asyncio.to_thread(_hydrate_index_status, rec)
 
+    def _resolve_index_target(
+        collection_name: str,
+        *,
+        backend: str | None = None,
+        uri: str | None = None,
+        capability: str,
+        method: str = "",
+    ) -> tuple[str, dict[str, Any] | None, Any, str, bool]:
+        """Validate collection ID, resolve backend + URI, check capability, check local dir."""
+        clean_name = _validate_id_or_400(collection_name, label="collection_name")
+        rec = app.state.store.get_index_record(clean_name)
+        target_backend_id = (rec.get("backend") if rec else None) or backend
+        target_uri = (rec.get("uri") if rec else None) or uri
+        adapter, canon_uri = _resolve_backend_and_uri(
+            backend_id=target_backend_id, raw_uri=target_uri
+        )
+        _assert_capability_or_501(adapter, capability)
+        local_dir_exists = (not adapter.capabilities.requires_local_uri) or Path(
+            canon_uri
+        ).is_dir()
+        return clean_name, rec, adapter, canon_uri, local_dir_exists
+
+    @staticmethod
+    def _effective_status_after_sync(rec: dict[str, Any]) -> str:
+        cur = str(rec.get("status") or "fresh")
+        model = str(rec.get("embedder_model") or "").strip().lower()
+        if cur == "legacy" or model in ("", "unknown"):
+            return "legacy"
+        return "fresh"
+
     @app.get("/indices/{collection_name}/chunks", dependencies=[Depends(verify_token)])
     async def browse_index_chunks(
         collection_name: str,
         q: str = Query(default="", max_length=512),
         limit: int = 30,
         offset: int = 0,
+        backend: str | None = Query(default=None),
+        uri: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        from nodes.vector_store import LanceDBStore
-
-        clean_name = _validate_id_or_400(collection_name, label="collection_name")
-        rec = app.state.store.get_index_record(clean_name)
-        target_uri = (rec.get("uri") if rec else None) or app.state.default_lancedb_uri
-        try:
-            assert_lancedb_uri_allowed(
-                target_uri,
-                store=app.state.store,
-                default_lancedb_uri=app.state.default_lancedb_uri,
-            )
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc))
-        if not target_uri or not Path(str(target_uri)).is_dir():
+        clean_name, rec, adapter, canon_uri, dir_ok = _resolve_index_target(
+            collection_name,
+            backend=backend,
+            uri=uri,
+            capability="browse_chunks",
+        )
+        if not dir_ok:
             if not rec:
                 raise HTTPException(status_code=404, detail="Index not found")
             return {"items": [], "total": 0, "truncated": False}
+        store_obj = adapter.open_store(canon_uri, clean_name)
+        _assert_capability_or_501(
+            adapter, "browse_chunks", store=store_obj, method="browse_chunks"
+        )
+        if not rec:
+            existing_colls = await asyncio.to_thread(adapter.list_collections, canon_uri)
+            if clean_name not in existing_colls:
+                raise HTTPException(status_code=404, detail="Index not found")
         safe_limit = max(1, min(100, int(limit)))
         safe_offset = max(0, int(offset))
-        store_obj = LanceDBStore(uri=str(target_uri), table_name=clean_name)
-        if not rec and not await asyncio.to_thread(store_obj._table_exists):
-            raise HTTPException(status_code=404, detail="Index not found")
-        return await asyncio.to_thread(
-            store_obj.browse_chunks_sync,
-            query=q,
-            limit=safe_limit,
-            offset=safe_offset,
+        return await store_obj.browse_chunks(query=q, limit=safe_limit, offset=safe_offset)
+
+    @app.get("/indices/{collection_name}/documents", dependencies=[Depends(verify_token)])
+    async def list_index_documents(
+        collection_name: str,
+        q: str = Query(default="", max_length=512),
+        backend: str | None = Query(default=None),
+        uri: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        clean_name, rec, adapter, canon_uri, dir_ok = _resolve_index_target(
+            collection_name,
+            backend=backend,
+            uri=uri,
+            capability="list_documents",
         )
+        if not dir_ok:
+            if not rec:
+                raise HTTPException(status_code=404, detail="Index not found")
+            return {
+                "collection_name": clean_name,
+                "backend": adapter.backend_id,
+                "backend_label": adapter.display_name,
+                "uri": canon_uri,
+                "record_state": "registered",
+                "documents": [],
+                "total_documents": 0,
+                "total_chunks": 0,
+                "unidentified_chunk_count": 0,
+                "recorded_document_count": int(rec.get("document_count") or 0),
+                "recorded_chunk_count": int(rec.get("chunk_count") or 0),
+                "drift_detected": int(rec.get("chunk_count") or 0) != 0
+                or int(rec.get("document_count") or 0) != 0,
+                "truncated": False,
+            }
+        store_obj = adapter.open_store(canon_uri, clean_name)
+        _assert_capability_or_501(
+            adapter, "list_documents", store=store_obj, method="list_documents"
+        )
+        if not rec:
+            existing_colls = await asyncio.to_thread(adapter.list_collections, canon_uri)
+            if clean_name not in existing_colls:
+                raise HTTPException(status_code=404, detail="Index not found")
+        docs, total_chunks, unidentified_chunks, truncated = await store_obj.list_documents(
+            query=q
+        )
+        if callable(getattr(store_obj, "stats", None)):
+            live_stats = await store_obj.stats()
+            live_doc_count = int(live_stats.document_count)
+            live_chunk_count = int(live_stats.chunk_count)
+            live_unidentified = int(live_stats.unidentified_chunk_count)
+        else:
+            live_doc_count = sum(1 for d in docs if not d.is_unidentified)
+            live_chunk_count = int(total_chunks)
+            live_unidentified = int(unidentified_chunks)
+        rec_docs = int(rec.get("document_count") or 0) if rec else 0
+        rec_chunks = int(rec.get("chunk_count") or 0) if rec else 0
+        drift = bool(rec is None or rec_docs != live_doc_count or rec_chunks != live_chunk_count)
+        return {
+            "collection_name": clean_name,
+            "backend": adapter.backend_id,
+            "backend_label": adapter.display_name,
+            "uri": canon_uri,
+            "record_state": "registered" if rec else "unregistered",
+            "documents": [d.model_dump(mode="json") for d in docs],
+            "total_documents": live_doc_count,
+            "total_chunks": live_chunk_count,
+            "unidentified_chunk_count": live_unidentified,
+            "recorded_document_count": rec_docs if rec else None,
+            "recorded_chunk_count": rec_chunks if rec else None,
+            "drift_detected": drift,
+            "truncated": bool(truncated),
+        }
+
+    @app.post(
+        "/indices/{collection_name}/documents/delete",
+        dependencies=[Depends(verify_token)],
+    )
+    async def delete_index_documents(
+        collection_name: str,
+        payload: DeleteIndexDocumentsRequest,
+        backend: str | None = Query(default=None),
+        uri: str | None = Query(default=None),
+    ) -> Any:
+        clean_ids = [str(a).strip() for a in payload.asset_ids if str(a).strip()]
+        if not clean_ids:
+            raise HTTPException(status_code=400, detail="asset_ids cannot be empty")
+        if any(len(a) > 256 for a in clean_ids):
+            raise HTTPException(status_code=400, detail="Invalid asset_id length")
+
+        async with app.state.vector_mutation_lock:
+            _assert_no_active_vector_consumers()
+            clean_name, rec, adapter, canon_uri, dir_ok = _resolve_index_target(
+                collection_name,
+                backend=backend,
+                uri=uri,
+                capability="delete_documents",
+            )
+            if not dir_ok:
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        f"Backing collection '{clean_name}' is missing on disk. "
+                        "Use reconcile to remove the orphaned index record."
+                    ),
+                )
+            store_obj = adapter.open_store(canon_uri, clean_name)
+            _assert_capability_or_501(
+                adapter, "delete_documents", store=store_obj, method="delete_documents"
+            )
+            existing_colls = await asyncio.to_thread(adapter.list_collections, canon_uri)
+            if clean_name not in existing_colls:
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        f"Backing collection '{clean_name}' is missing. "
+                        "Use reconcile to remove the orphaned index record."
+                    ),
+                )
+            del_res = await store_obj.delete_documents(clean_ids)
+            _invalidate_vector_cache()
+
+            deleted_record = False
+            try:
+                if del_res.dropped_collection or not del_res.stats.table_exists:
+                    if rec is not None:
+                        deleted_record = app.state.store.delete_index_record(clean_name)
+                elif rec is not None:
+                    app.state.store.update_index_counts(
+                        clean_name,
+                        document_count=del_res.stats.document_count,
+                        chunk_count=del_res.stats.chunk_count,
+                        status=_effective_status_after_sync(rec),
+                    )
+            except Exception as exc:
+                return JSONResponse(
+                    status_code=500,
+                    content={
+                        "success": False,
+                        "collection_name": clean_name,
+                        "backend": adapter.backend_id,
+                        "uri": canon_uri,
+                        "deleted_chunks": del_res.deleted_chunks,
+                        "remaining_chunks": del_res.remaining_chunks,
+                        "remaining_documents": del_res.remaining_documents,
+                        "remaining_unidentified_chunks": del_res.remaining_unidentified_chunks,
+                        "dropped_collection": del_res.dropped_collection,
+                        "deleted_record": deleted_record,
+                        "sync_status": "partial_failure",
+                        "sync_error": str(exc),
+                        "reconcile_available": bool(adapter.capabilities.reconcile),
+                    },
+                )
+
+            return {
+                "success": True,
+                "collection_name": clean_name,
+                "backend": adapter.backend_id,
+                "uri": canon_uri,
+                "deleted_chunks": del_res.deleted_chunks,
+                "remaining_chunks": del_res.remaining_chunks,
+                "remaining_documents": del_res.remaining_documents,
+                "remaining_unidentified_chunks": del_res.remaining_unidentified_chunks,
+                "dropped_collection": del_res.dropped_collection,
+                "deleted_record": deleted_record,
+                "sync_status": "ok",
+            }
+
+    @app.post(
+        "/indices/{collection_name}/reconcile",
+        dependencies=[Depends(verify_token)],
+    )
+    async def reconcile_index(
+        collection_name: str,
+        backend: str | None = Query(default=None),
+        uri: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        async with app.state.vector_mutation_lock:
+            _assert_no_active_vector_consumers()
+            clean_name, rec, adapter, canon_uri, dir_ok = _resolve_index_target(
+                collection_name,
+                backend=backend,
+                uri=uri,
+                capability="reconcile",
+            )
+            if not dir_ok:
+                deleted_rec = app.state.store.delete_index_record(clean_name) if rec else False
+                _invalidate_vector_cache()
+                return {
+                    "status": "reconciled",
+                    "action": "removed_missing_or_empty",
+                    "collection_name": clean_name,
+                    "backend": adapter.backend_id,
+                    "uri": canon_uri,
+                    "dropped_collection": False,
+                    "deleted_record": deleted_rec,
+                    "document_count": 0,
+                    "chunk_count": 0,
+                }
+            store_obj = adapter.open_store(canon_uri, clean_name)
+            _assert_capability_or_501(adapter, "reconcile", store=store_obj, method="stats")
+            live_stats = await store_obj.stats()
+
+            if not live_stats.table_exists or live_stats.chunk_count == 0:
+                dropped = False
+                if live_stats.table_exists and adapter.capabilities.drop_collection:
+                    dropped = await adapter.drop_collection(canon_uri, clean_name)
+                deleted_rec = app.state.store.delete_index_record(clean_name) if rec else False
+                _invalidate_vector_cache()
+                return {
+                    "status": "reconciled",
+                    "action": "removed_missing_or_empty",
+                    "collection_name": clean_name,
+                    "backend": adapter.backend_id,
+                    "uri": canon_uri,
+                    "dropped_collection": dropped,
+                    "deleted_record": deleted_rec,
+                    "document_count": 0,
+                    "chunk_count": 0,
+                }
+
+            if rec is not None:
+                app.state.store.update_index_counts(
+                    clean_name,
+                    document_count=live_stats.document_count,
+                    chunk_count=live_stats.chunk_count,
+                    status=_effective_status_after_sync(rec),
+                )
+                action = "updated_counts"
+            else:
+                app.state.store.save_index_record(
+                    collection_name=clean_name,
+                    embedder_model="unknown",
+                    dimension=live_stats.dimension,
+                    chunker_hash="",
+                    status="legacy",
+                    document_count=live_stats.document_count,
+                    chunk_count=live_stats.chunk_count,
+                    uri=canon_uri,
+                    backend=adapter.backend_id,
+                )
+                action = "registered_unregistered"
+            _invalidate_vector_cache()
+            return {
+                "status": "reconciled",
+                "action": action,
+                "collection_name": clean_name,
+                "backend": adapter.backend_id,
+                "uri": canon_uri,
+                "document_count": live_stats.document_count,
+                "chunk_count": live_stats.chunk_count,
+                "unidentified_chunk_count": live_stats.unidentified_chunk_count,
+            }
 
     @app.delete("/indices/{collection_name}", dependencies=[Depends(verify_token)])
-    async def delete_index(collection_name: str) -> dict[str, Any]:
-        from nodes.vector_store import LanceDBStore
+    async def delete_index(
+        collection_name: str,
+        backend: str | None = Query(default=None),
+        uri: str | None = Query(default=None),
+    ) -> Any:
+        async with app.state.vector_mutation_lock:
+            _assert_no_active_vector_consumers()
+            clean_name, existing, adapter, canon_uri, dir_ok = _resolve_index_target(
+                collection_name,
+                backend=backend,
+                uri=uri,
+                capability="drop_collection",
+            )
 
-        clean_name = _validate_id_or_400(collection_name, label="collection_name")
+            dropped_table = False
+            if dir_ok:
+                dropped_table = await adapter.drop_collection(canon_uri, clean_name)
+            _invalidate_vector_cache()
 
-        existing = app.state.store.get_index_record(clean_name)
-        target_uri = (
-            existing.get("uri")
-            if existing and existing.get("uri")
-            else app.state.default_lancedb_uri
-        )
-        if target_uri:
             try:
-                assert_lancedb_uri_allowed(
-                    target_uri,
-                    store=app.state.store,
-                    default_lancedb_uri=app.state.default_lancedb_uri,
+                deleted_record = (
+                    app.state.store.delete_index_record(clean_name) if existing else False
                 )
-            except PermissionError as exc:
-                raise HTTPException(status_code=403, detail=str(exc))
-        deleted_record = app.state.store.delete_index_record(clean_name)
-        dropped_table = False
-        if target_uri and Path(str(target_uri)).is_dir():
-            dropped_table = await LanceDBStore(
-                uri=str(target_uri), table_name=clean_name
-            ).drop_table()
-        app.state.node_cache.clear()
-        app.state.node_cache_timings.clear()
-        return {
-            "success": bool(deleted_record or dropped_table),
-            "collection_name": clean_name,
-        }
+            except Exception as exc:
+                return JSONResponse(
+                    status_code=500,
+                    content={
+                        "success": False,
+                        "collection_name": clean_name,
+                        "backend": adapter.backend_id,
+                        "uri": canon_uri,
+                        "dropped_collection": dropped_table,
+                        "sync_status": "partial_failure",
+                        "sync_error": str(exc),
+                        "reconcile_available": bool(adapter.capabilities.reconcile),
+                    },
+                )
+
+            return {
+                "success": bool(deleted_record or dropped_table),
+                "collection_name": clean_name,
+                "backend": adapter.backend_id,
+                "uri": canon_uri,
+                "dropped_collection": dropped_table,
+                "deleted_record": deleted_record,
+                "sync_status": "ok",
+            }
+
+    @app.post("/indices/clear", dependencies=[Depends(verify_token)])
+    async def clear_vector_stores(payload: ClearVectorStoresRequest) -> Any:
+        if not payload.confirm:
+            raise HTTPException(
+                status_code=400,
+                detail="Explicit confirm=true is required to clear vector storage.",
+            )
+        target_backend_filter: str | None = None
+        if payload.backend and payload.backend.strip():
+            # Validate backend ID upfront (400 if unknown)
+            adapter_check = _resolve_backend_or_400(payload.backend)
+            target_backend_filter = adapter_check.backend_id
+
+        uri_filter: str | None = None
+        if payload.uri and payload.uri.strip():
+            # Must validate strictly against target backend (or default backend).
+            filter_adapter, uri_filter = _resolve_backend_and_uri(
+                backend_id=target_backend_filter,
+                raw_uri=payload.uri,
+            )
+            if not target_backend_filter:
+                target_backend_filter = filter_adapter.backend_id
+
+        async with app.state.vector_mutation_lock:
+            _assert_no_active_vector_consumers()
+            records = list(app.state.store.list_index_records())
+            cleared: list[dict[str, Any]] = []
+            partial_failures: list[dict[str, Any]] = []
+            deleted_records = 0
+
+            # Build explicit authorized target set (never scan arbitrary paths).
+            targets: dict[tuple[str, str, str], dict[str, Any] | None] = {}
+            for rec in records:
+                bid = str(rec.get("backend") or DEFAULT_VECTOR_STORE_BACKEND).strip().lower()
+                if target_backend_filter and bid != target_backend_filter:
+                    continue
+                adapter = _resolve_backend_or_400(bid)
+                raw_rec_uri = str(rec.get("uri") or app.state.default_lancedb_uri or "")
+                # Skip records outside an explicit uri_filter BEFORE failing authorization.
+                if uri_filter:
+                    cmp_left = (
+                        os.path.normcase(os.path.abspath(raw_rec_uri))
+                        if adapter.capabilities.requires_local_uri and raw_rec_uri
+                        else raw_rec_uri
+                    )
+                    cmp_right = (
+                        os.path.normcase(os.path.abspath(uri_filter))
+                        if adapter.capabilities.requires_local_uri
+                        else uri_filter
+                    )
+                    if cmp_left != cmp_right:
+                        continue
+                try:
+                    adapter, canon_uri = _resolve_backend_and_uri(
+                        backend_id=bid,
+                        raw_uri=raw_rec_uri,
+                    )
+                except HTTPException as exc:
+                    partial_failures.append(
+                        {
+                            "collection_name": rec["collection_name"],
+                            "backend": bid,
+                            "uri": rec.get("uri"),
+                            "error": str(exc.detail),
+                        }
+                    )
+                    continue
+                targets[(adapter.backend_id, canon_uri, str(rec["collection_name"]))] = rec
+
+            # Unregistered orphan tables ONLY at the explicitly scoped authorized URI,
+            # and never hand default_lancedb_uri to a non-default local backend.
+            if payload.include_unregistered:
+                scoped_backends = (
+                    [target_backend_filter]
+                    if target_backend_filter
+                    else [DEFAULT_VECTOR_STORE_BACKEND]
+                )
+                for bid in scoped_backends:
+                    adapter = get_vector_store_backend(bid)
+                    if not adapter.capabilities.drop_collection:
+                        continue
+                    scope_uri = uri_filter or (
+                        app.state.default_lancedb_uri
+                        if (
+                            bid == DEFAULT_VECTOR_STORE_BACKEND
+                            and adapter.capabilities.requires_local_uri
+                        )
+                        else None
+                    )
+                    if not scope_uri:
+                        continue
+                    try:
+                        canon_scope = adapter.validate_uri(
+                            scope_uri,
+                            store=app.state.store,
+                            default_uri=app.state.default_lancedb_uri,
+                        )
+                    except (PermissionError, ValueError) as exc:
+                        partial_failures.append(
+                            {
+                                "collection_name": None,
+                                "backend": bid,
+                                "uri": scope_uri,
+                                "error": str(exc),
+                            }
+                        )
+                        continue
+                    if adapter.capabilities.requires_local_uri and not Path(canon_scope).is_dir():
+                        continue
+                    try:
+                        found = await asyncio.to_thread(adapter.list_collections, canon_scope)
+                    except Exception as exc:
+                        partial_failures.append(
+                            {
+                                "collection_name": None,
+                                "backend": bid,
+                                "uri": canon_scope,
+                                "error": str(exc),
+                            }
+                        )
+                        continue
+                    for coll_name in sorted(found):
+                        key = (bid, canon_scope, coll_name)
+                        if key not in targets:
+                            targets[key] = None
+
+            for (bid, canon_uri, coll_name), rec in targets.items():
+                adapter = get_vector_store_backend(bid)
+                if not adapter.capabilities.drop_collection:
+                    partial_failures.append(
+                        {
+                            "collection_name": coll_name,
+                            "backend": bid,
+                            "uri": canon_uri,
+                            "error": f"Backend '{bid}' does not support drop_collection.",
+                        }
+                    )
+                    continue
+                dropped = False
+                try:
+                    if not adapter.capabilities.requires_local_uri or Path(canon_uri).is_dir():
+                        dropped = await adapter.drop_collection(canon_uri, coll_name)
+                except Exception as exc:
+                    partial_failures.append(
+                        {
+                            "collection_name": coll_name,
+                            "backend": bid,
+                            "uri": canon_uri,
+                            "error": f"Vector drop failed: {exc}",
+                        }
+                    )
+                    continue
+
+                rec_deleted = False
+                if rec is not None:
+                    try:
+                        rec_deleted = app.state.store.delete_index_record(coll_name)
+                        if rec_deleted:
+                            deleted_records += 1
+                    except Exception as exc:
+                        partial_failures.append(
+                            {
+                                "collection_name": coll_name,
+                                "backend": bid,
+                                "uri": canon_uri,
+                                "dropped_collection": dropped,
+                                "error": f"SQLite sync failed after vector drop: {exc}",
+                            }
+                        )
+                        continue
+                cleared.append(
+                    {
+                        "collection_name": coll_name,
+                        "backend": bid,
+                        "uri": canon_uri,
+                        "record_state": "registered" if rec is not None else "unregistered",
+                        "dropped_collection": dropped,
+                        "deleted_record": rec_deleted,
+                    }
+                )
+
+            _invalidate_vector_cache()
+            has_failures = len(partial_failures) > 0
+            return JSONResponse(
+                status_code=500 if has_failures else 200,
+                content={
+                    "success": not has_failures,
+                    "sync_status": "partial_failure" if has_failures else "ok",
+                    "cleared_collections": cleared,
+                    "deleted_records": deleted_records,
+                    "partial_failures": partial_failures,
+                    "reconcile_available": has_failures,
+                },
+            )
 
     # -- Main-Only Path Authorization (Batch 1b) -------------------------------
 
@@ -1992,7 +2666,7 @@ def create_app(
         existing_db_status: str | None = None
         is_duplicate = False
 
-        async with app.state.run_create_lock:
+        async with app.state.vector_mutation_lock, app.state.run_create_lock:
             existing_fp = app.state.run_fingerprints.get(run_id)
             existing_task = app.state.active_tasks.get(run_id)
             existing_row = app.state.store.get_run(run_id)
@@ -2020,8 +2694,7 @@ def create_app(
                 # Writing to LanceDB invalidates cached retriever/embedder expectations
                 mutates_index = any(n.type == "lancedb_store" for n in payload.graph.nodes)
                 if mutates_index:
-                    app.state.node_cache.clear()
-                    app.state.node_cache_timings.clear()
+                    _invalidate_vector_cache()
 
                 executor = Executor(
                     graph=payload.graph,
@@ -2117,6 +2790,12 @@ def create_app(
             for rid in deleted_set:
                 _cleanup_run_stream_state(rid)
         return result
+
+    @app.post("/storage/compact", dependencies=[Depends(verify_token)])
+    async def compact_storage() -> dict[str, Any]:
+        async with app.state.vector_mutation_lock:
+            _assert_no_active_vector_consumers()
+            return await asyncio.to_thread(app.state.store.compact_database)
 
     @app.delete("/runs/{run_id}", dependencies=[Depends(verify_token)])
     async def delete_run(run_id: str) -> dict[str, Any]:
@@ -2482,7 +3161,7 @@ def create_app(
             wf_a["graph"].model_dump(mode="json"), app.state.registry
         ) or graph_has_side_effects(wf_b["graph"].model_dump(mode="json"), app.state.registry)
 
-        async with app.state.comparison_create_lock:
+        async with app.state.vector_mutation_lock, app.state.comparison_create_lock:
             if payload.client_request_id:
                 existing = app.state.store.get_comparison_by_client_request(
                     payload.client_request_id
@@ -2724,6 +3403,8 @@ def create_app(
     async def execute_workflow_comparison_swap(
         comparison_id: str, payload: ComparisonSwapRequest
     ) -> dict[str, Any]:
+        async with app.state.vector_mutation_lock:
+            app.state.active_swap_starts += 1
         try:
             res = await run_counterfactual_swap(
                 comparison_id=comparison_id,
@@ -2749,6 +3430,8 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
+        finally:
+            app.state.active_swap_starts = max(0, app.state.active_swap_starts - 1)
 
     @app.delete("/comparisons/{comparison_id}", dependencies=[Depends(verify_token)])
     async def delete_workflow_comparison(comparison_id: str) -> dict[str, Any]:

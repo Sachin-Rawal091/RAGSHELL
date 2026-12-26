@@ -117,6 +117,45 @@ def redact_trace_payload(
     return _redact_string_value(str(value))
 
 
+_OMIT_VECTOR_MIN_LEN = 16
+
+
+def _is_numeric_vector(value: Any) -> bool:
+    if not isinstance(value, (list, tuple)) or len(value) < _OMIT_VECTOR_MIN_LEN:
+        return False
+    sample = value if len(value) <= 4096 else (*value[:8], value[len(value) // 2], *value[-8:])
+    return all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in sample)
+
+
+def _omit_vectors_from_trace(value: Any, *, _depth: int = 0, _max_depth: int = 32) -> Any:
+    """Replace bulky embedding float arrays with lightweight summaries in persisted traces."""
+    if _depth >= _max_depth:
+        return value
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            ks = str(k)
+            if ks == "vector" and _is_numeric_vector(v):
+                out[ks] = {"__vector_omitted__": True, "dimension": len(v)}
+            elif (
+                ks == "vectors" and isinstance(v, (list, tuple)) and v and _is_numeric_vector(v[0])
+            ):
+                out[ks] = {
+                    "__vectors_omitted__": True,
+                    "count": len(v),
+                    "dimension": len(v[0]),
+                }
+            else:
+                out[ks] = _omit_vectors_from_trace(v, _depth=_depth + 1, _max_depth=_max_depth)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [
+            _omit_vectors_from_trace(item, _depth=_depth + 1, _max_depth=_max_depth)
+            for item in value
+        ]
+    return value
+
+
 def _serialize_trace_blob(
     payload: Any,
     *,
@@ -136,12 +175,22 @@ def _serialize_trace_blob(
                 obj = decode_fallback
         if obj is None and decode_fallback is None:
             return None
-        return json.dumps(redact_trace_payload(obj), separators=(",", ":"), default=str)
-    if pre_json is not None:
+        return json.dumps(
+            redact_trace_payload(_omit_vectors_from_trace(obj)),
+            separators=(",", ":"),
+            default=str,
+        )
+    if pre_json is not None and '"vector"' not in pre_json and '"vectors"' not in pre_json:
         return pre_json
-    if payload is None:
+    obj = payload
+    if obj is None and pre_json is not None:
+        try:
+            obj = json.loads(pre_json)
+        except Exception:
+            return pre_json
+    if obj is None:
         return None
-    return json.dumps(payload, separators=(",", ":"), default=str)
+    return json.dumps(_omit_vectors_from_trace(obj), separators=(",", ":"), default=str)
 
 
 def _chunked(seq: list[str], size: int = 900) -> list[list[str]]:
@@ -252,6 +301,7 @@ CREATE TABLE IF NOT EXISTS index_record (
     dimension       INTEGER NOT NULL,
     chunker_hash    TEXT NOT NULL,
     prefix_scheme   TEXT NOT NULL DEFAULT '',
+    backend         TEXT NOT NULL DEFAULT 'lancedb',
     uri             TEXT,
     status          TEXT NOT NULL DEFAULT 'fresh',
     document_count  INTEGER DEFAULT 0,
@@ -606,6 +656,10 @@ class RunStore:
         if "prefix_scheme" not in idx_cols:
             self._conn.execute(
                 "ALTER TABLE index_record ADD COLUMN prefix_scheme TEXT NOT NULL DEFAULT ''"
+            )
+        if "backend" not in idx_cols:
+            self._conn.execute(
+                "ALTER TABLE index_record ADD COLUMN backend TEXT NOT NULL DEFAULT 'lancedb'"
             )
 
         ww_cols = {
@@ -1020,6 +1074,10 @@ class RunStore:
                 placeholders = ",".join("?" for _ in batch)
                 self._conn.execute(f"DELETE FROM run WHERE id IN ({placeholders})", batch)
             self._conn.commit()
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error as exc:
+                logger.debug("WAL checkpoint after purge skipped: %s", exc)
             return {
                 "dry_run": False,
                 "candidate_count": len(final_ids),
@@ -1028,6 +1086,37 @@ class RunStore:
                 "estimated_bytes": total_bytes,
                 "deleted_count": len(final_ids),
                 "deleted_run_ids": final_ids,
+            }
+
+    def _db_and_wal_bytes(self) -> int:
+        if self._is_memory:
+            return 0
+        total = 0
+        for candidate in (Path(self._db_path), Path(f"{self._db_path}-wal")):
+            try:
+                if candidate.exists():
+                    total += candidate.stat().st_size
+            except OSError:
+                continue
+        return total
+
+    def compact_database(self) -> dict[str, Any]:
+        """Truncate WAL and VACUUM SQLite database to reclaim freed disk pages."""
+        with self._lock:
+            before_bytes = self._db_and_wal_bytes()
+            self._conn.commit()
+            cp_row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            checkpoint_busy = bool(cp_row[0]) if cp_row else False
+            if not self._is_memory:
+                self._conn.execute("VACUUM")
+                cp_row2 = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                checkpoint_busy = checkpoint_busy or (bool(cp_row2[0]) if cp_row2 else False)
+            after_bytes = self._db_and_wal_bytes()
+            return {
+                "before_bytes": before_bytes,
+                "after_bytes": after_bytes,
+                "reclaimed_bytes": max(0, before_bytes - after_bytes),
+                "checkpoint_busy": checkpoint_busy,
             }
 
     def apply_retention_policy(self) -> list[str]:
@@ -1273,22 +1362,25 @@ class RunStore:
         record_id: str | None = None,
         uri: str | None = None,
         prefix_scheme: str = "",
+        backend: str = "lancedb",
     ) -> None:
         rec_id = record_id or collection_name
+        clean_backend = str(backend or "lancedb").strip().lower() or "lancedb"
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO index_record (
                     id, workflow_id, collection_name, embedder_model, dimension,
-                    chunker_hash, prefix_scheme, uri, status, document_count, chunk_count,
-                    updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    chunker_hash, prefix_scheme, backend, uri, status, document_count,
+                    chunk_count, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(collection_name) DO UPDATE SET
                     embedder_model=excluded.embedder_model,
                     dimension=excluded.dimension,
                     chunker_hash=excluded.chunker_hash,
                     prefix_scheme=excluded.prefix_scheme,
+                    backend=excluded.backend,
                     uri=COALESCE(excluded.uri, index_record.uri),
                     status=excluded.status,
                     document_count=excluded.document_count,
@@ -1303,6 +1395,7 @@ class RunStore:
                     dimension,
                     chunker_hash,
                     prefix_scheme,
+                    clean_backend,
                     uri,
                     status,
                     document_count,
@@ -1332,6 +1425,28 @@ class RunStore:
             cur = self._conn.execute(
                 "UPDATE index_record SET status = ?, updated_at = ? WHERE collection_name = ?",
                 (status, now, collection_name),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def update_index_counts(
+        self,
+        collection_name: str,
+        *,
+        document_count: int,
+        chunk_count: int,
+        status: str = "fresh",
+    ) -> bool:
+        """Update document/chunk counts and status without overwriting fingerprint metadata."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE index_record
+                SET document_count = ?, chunk_count = ?, status = ?, updated_at = ?
+                WHERE collection_name = ?
+                """,
+                (int(document_count), int(chunk_count), status, now, collection_name),
             )
             self._conn.commit()
             return cur.rowcount > 0

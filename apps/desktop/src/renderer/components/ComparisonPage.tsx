@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
-  ArrowLeft,
   Check,
   Copy,
   History,
+  Home,
   Play,
   SlidersHorizontal,
   Sparkles,
@@ -49,7 +49,7 @@ interface ComparisonPageProps {
   loadingModelsProfileId?: string | null;
   onLoadProfileModels?: (profileId: string, force?: boolean) => Promise<void> | void;
   onUrlParamsChange: (params: { a: string; b: string; cid: string }) => void;
-  onBackToBuilder: () => void;
+  onBackToHome: () => void;
 }
 
 const DEFAULT_PROTOCOL: ComparisonProtocol = {
@@ -71,7 +71,7 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
   loadingModelsProfileId = null,
   onLoadProfileModels,
   onUrlParamsChange,
-  onBackToBuilder,
+  onBackToHome,
 }) => {
   const [savedWorkflows, setSavedWorkflows] = useState<WorkflowSummary[]>([]);
   const [templates, setTemplates] = useState<WorkflowTemplateSummary[]>([]);
@@ -458,9 +458,15 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: "12px", minWidth: 0 }}>
-          <Button variant="secondary" size="sm" onClick={onBackToBuilder}>
-            <ArrowLeft size={14} aria-hidden="true" />
-            Back to Builder
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={onBackToHome}
+            aria-label="Back to Home"
+            title="Home — Saved workflows & templates"
+          >
+            <Home size={14} aria-hidden="true" />
+            Home
           </Button>
           <h1 style={{ margin: 0, fontSize: "15px", fontWeight: 600 }}>Workflow Comparison</h1>
           {activeComparisonId && (

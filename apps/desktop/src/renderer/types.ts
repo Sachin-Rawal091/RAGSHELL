@@ -109,13 +109,125 @@ export interface SelectPathOptions {
   filters?: DialogFilter[];
 }
 
+export interface VectorStoreCapabilities {
+  list_documents: boolean;
+  delete_documents: boolean;
+  browse_chunks: boolean;
+  drop_collection: boolean;
+  reconcile: boolean;
+  fts: boolean;
+  metrics: string[];
+  requires_local_uri: boolean;
+}
+
+export interface VectorStoreBackendInfo {
+  id: string;
+  display_name: string;
+  capabilities: VectorStoreCapabilities;
+}
+
+export interface VectorDocumentSummary {
+  asset_id: string;
+  file_name: string;
+  source: string;
+  chunk_count: number;
+  is_unidentified: boolean;
+  sources: string[];
+}
+
+export interface VectorDocumentsResponse {
+  collection_name: string;
+  backend: string;
+  backend_label: string;
+  uri: string;
+  record_state: "registered" | "unregistered";
+  documents: VectorDocumentSummary[];
+  total_documents: number;
+  total_chunks: number;
+  unidentified_chunk_count: number;
+  recorded_document_count: number | null;
+  recorded_chunk_count: number | null;
+  drift_detected: boolean;
+  truncated: boolean;
+}
+
+export interface DeleteVectorDocumentsResponse {
+  success: boolean;
+  collection_name: string;
+  backend: string;
+  uri: string;
+  deleted_chunks: number;
+  remaining_chunks: number;
+  remaining_documents: number;
+  remaining_unidentified_chunks: number;
+  dropped_collection: boolean;
+  deleted_record?: boolean;
+  sync_status: "ok" | "partial_failure";
+  sync_error?: string;
+  reconcile_available?: boolean;
+}
+
+export interface DeleteVectorIndexResponse {
+  success: boolean;
+  collection_name: string;
+  backend: string;
+  uri: string;
+  dropped_collection: boolean;
+  deleted_record?: boolean;
+  sync_status: "ok" | "partial_failure";
+  sync_error?: string;
+  reconcile_available?: boolean;
+}
+
+export interface ReconcileVectorIndexResponse {
+  status: string;
+  action: "removed_missing_or_empty" | "updated_counts" | "registered_unregistered";
+  collection_name: string;
+  backend: string;
+  uri: string;
+  document_count: number;
+  chunk_count: number;
+  unidentified_chunk_count?: number;
+  dropped_collection?: boolean;
+  deleted_record?: boolean;
+}
+
+export interface ClearVectorStoresResponse {
+  success: boolean;
+  sync_status: "ok" | "partial_failure";
+  cleared_collections: Array<{
+    collection_name: string;
+    backend: string;
+    uri: string;
+    record_state: "registered" | "unregistered";
+    dropped_collection: boolean;
+    deleted_record: boolean;
+  }>;
+  deleted_records: number;
+  partial_failures: Array<{
+    collection_name: string | null;
+    backend: string;
+    uri: string | null;
+    error: string;
+    dropped_collection?: boolean;
+  }>;
+  reconcile_available?: boolean;
+}
+
 export interface IndexRecord {
   id: string;
-  workflow_id?: string;
+  workflow_id?: string | null;
   collection_name: string;
   embedder_model: string;
   dimension: number;
   chunker_hash: string;
+  prefix_scheme?: string;
+  uri?: string | null;
+  backend?: string;
+  backend_label?: string;
+  capabilities?: Partial<VectorStoreCapabilities>;
+  record_state?: "registered" | "unregistered";
+  unregistered?: boolean;
   status: "fresh" | "stale" | "mismatch" | "missing" | "legacy";
   document_count: number;
   chunk_count: number;

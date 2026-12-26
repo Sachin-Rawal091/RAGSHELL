@@ -46,8 +46,10 @@ import {
   pickReadableForegroundMode,
   type ThemeHexField,
 } from "../../utils/colorThemeUtils";
+import { compactDatabase } from "../../api";
 import { ProvidersSettingsPanel } from "../ProvidersSettingsPanel";
 import { PurgeRunsDrawer } from "../PurgeRunsDrawer";
+import { VectorStorageManager } from "../VectorStorageManager";
 
 export interface SettingsScreenProps {
   activeSection: SettingsSectionId;
@@ -66,6 +68,7 @@ export interface SettingsScreenProps {
   onSelectProviderProfileId: (id: string) => void;
   readyProviderCount: number;
   isRunning?: boolean;
+  onIndicesChanged?: () => void;
 }
 
 const SECTION_ICONS: Record<SettingsSectionId, React.ReactNode> = {
@@ -179,9 +182,20 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onSelectProviderProfileId,
   readyProviderCount,
   isRunning = false,
+  onIndicesChanged,
 }) => {
   const [searchQuery, setSearchQuery] = useState("");
   const [purgeOpen, setPurgeOpen] = useState(true);
+  const [compactBusy, setCompactBusy] = useState(false);
+  const [compactNotice, setCompactNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(
+    null
+  );
+
+  useEffect(() => {
+    if (activeSection !== "storage") {
+      setCompactNotice(null);
+    }
+  }, [activeSection]);
   const [savedPulse, setSavedPulse] = useState(false);
   const [hexDrafts, setHexDrafts] = useState<Partial<Record<ThemeHexField, string>>>({});
   const [hexErrors, setHexErrors] = useState<Partial<Record<ThemeHexField, string>>>({});
@@ -1273,10 +1287,15 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     Storage &amp; Privacy
                   </h1>
                   <p className="rs-set-subtitle">
-                    All workflows, LanceDB indices, and execution traces remain strictly on your
-                    machine.
+                    All workflows, vector database indices, and execution traces remain strictly on
+                    your machine.
                   </p>
                 </header>
+
+                <VectorStorageManager
+                  isRunning={isRunning}
+                  onIndicesChanged={onIndicesChanged}
+                />
 
                 <div className="rs-set-card">
                   <div className="rs-set-row">
@@ -1332,6 +1351,57 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                       />
                     </div>
                   )}
+
+                  <div className="rs-set-row">
+                    <div className="rs-set-row-copy">
+                      <span className="rs-set-row-title">Compact database</span>
+                      <span className="rs-set-row-desc">
+                        Truncates the WAL log and runs SQLite VACUUM to reclaim freed disk space
+                        after purging runs.
+                      </span>
+                      {compactNotice && (
+                        <span
+                          role={compactNotice.kind === "error" ? "alert" : "status"}
+                          className={`rs-set-compact-note ${
+                            compactNotice.kind === "error" ? "is-error" : "is-ok"
+                          }`}
+                        >
+                          {compactNotice.text}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm"
+                      disabled={compactBusy || isRunning}
+                      onClick={() => {
+                        setCompactBusy(true);
+                        setCompactNotice(null);
+                        void compactDatabase()
+                          .then((res) => {
+                            const fmtBytes = (b: number) =>
+                              b < 50 * 1024
+                                ? `${Math.round(b / 1024)} KiB`
+                                : `${(b / 1048576).toFixed(1)} MiB`;
+                            setCompactNotice({
+                              kind: "ok",
+                              text: `Reclaimed ${fmtBytes(res.reclaimed_bytes)} (now ${fmtBytes(
+                                res.after_bytes
+                              )}).`,
+                            });
+                          })
+                          .catch((err) => {
+                            setCompactNotice({
+                              kind: "error",
+                              text: err instanceof Error ? err.message : "Compaction failed.",
+                            });
+                          })
+                          .finally(() => setCompactBusy(false));
+                      }}
+                    >
+                      {compactBusy ? "Compacting..." : "Compact DB"}
+                    </button>
+                  </div>
                 </div>
               </section>
             )}

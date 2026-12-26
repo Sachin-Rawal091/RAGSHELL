@@ -9,13 +9,11 @@ import {
 } from "echarts/charts";
 import {
   AriaComponent,
-  BrushComponent,
   DataZoomComponent,
   GridComponent,
   LegendComponent,
   MarkAreaComponent,
   MarkLineComponent,
-  MarkPointComponent,
   ToolboxComponent,
   TooltipComponent,
 } from "echarts/components";
@@ -34,10 +32,8 @@ echarts.use([
   LegendComponent,
   DataZoomComponent,
   ToolboxComponent,
-  BrushComponent,
   MarkLineComponent,
   MarkAreaComponent,
-  MarkPointComponent,
   AriaComponent,
   CanvasRenderer,
 ]);

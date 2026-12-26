@@ -1594,10 +1594,11 @@ export const App: React.FC = () => {
   );
 
   const handleBackFromCompare = useCallback(() => {
-    if (window.location.pathname !== "/" || window.location.search !== "") {
-      window.history.pushState(null, "", "/");
+    const nextUrl = buildAppRouteUrl("home");
+    if (window.location.pathname !== nextUrl || window.location.search !== "") {
+      window.history.pushState(null, "", nextUrl);
     }
-    setRoute({ page: "builder", a: "", b: "", cid: "" });
+    setRoute({ page: "home", a: "", b: "", cid: "" });
     void loadIndices();
   }, [loadIndices]);
 
@@ -1786,7 +1787,7 @@ export const App: React.FC = () => {
           loadingModelsProfileId={loadingModelsProfileId}
           onLoadProfileModels={ensureProfileModelsLoaded}
           onUrlParamsChange={handleCompareUrlParamsChange}
-          onBackToBuilder={handleBackFromCompare}
+          onBackToHome={handleBackFromCompare}
         />
       </Suspense>
     ) : (
@@ -1809,8 +1810,13 @@ export const App: React.FC = () => {
             gap: "12px",
           }}
         >
-          <Button variant="secondary" size="sm" onClick={handleBackFromCompare}>
-            Back to Builder
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={handleBackFromCompare}
+            aria-label="Back to Home"
+          >
+            Home
           </Button>
           <span style={{ fontSize: "14px", fontWeight: 600 }}>Workflow Comparison</span>
         </div>
@@ -1991,6 +1997,7 @@ export const App: React.FC = () => {
             onSelectProviderProfileId={setSelectedProviderProfileId}
             readyProviderCount={readyProviderCount}
             isRunning={isModeBusyActive}
+            onIndicesChanged={loadIndices}
           />
         </Suspense>
       ) : route.page === "chat" ? (

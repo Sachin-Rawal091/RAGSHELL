@@ -1,18 +1,23 @@
 import type { RagshellApi } from "../main/preload";
 import { fetchWithTimeout } from "./utils/httpUtils";
 import {
+  ClearVectorStoresResponse,
   ComparisonDetail,
   ComparisonListItem,
   ComparisonPreviewResponse,
   ComparisonProtocol,
   ComparisonTestCaseInput,
+  DeleteVectorDocumentsResponse,
+  DeleteVectorIndexResponse,
   GraphDefinition,
+  IndexRecord,
   JudgeConfigSpec,
   NodeManifest,
   ProviderCatalogResponse,
   ProviderModelsResponse,
   ProviderProfileRecord,
   ProviderTestResult,
+  ReconcileVectorIndexResponse,
   ReplayStatusEvent,
   RunDetailsResponse,
   RunEvent,
@@ -21,6 +26,8 @@ import {
   SdkConsentDetails,
   SelectPathOptions,
   SubscribeRunEventsOptions,
+  VectorDocumentsResponse,
+  VectorStoreBackendInfo,
   WorkerLogsResponse,
   WorkflowSummary,
   WorkflowTemplateDetail,
@@ -140,6 +147,22 @@ async function request(
         if (msgs.length > 0) {
           detailText = msgs.join("; ");
         }
+      } else if (typeof parsed.sync_error === "string" && parsed.sync_error.trim()) {
+        detailText = `Sync failed after vector update: ${parsed.sync_error.trim()}`;
+      } else if (Array.isArray(parsed.partial_failures) && parsed.partial_failures.length > 0) {
+        const pfMsgs = parsed.partial_failures
+          .map((item) => {
+            if (item && typeof item === "object") {
+              const obj = item as { collection_name?: unknown; error?: unknown };
+              const name = obj.collection_name ? `${String(obj.collection_name)}: ` : "";
+              return `${name}${String(obj.error ?? "failed")}`;
+            }
+            return String(item);
+          })
+          .filter(Boolean);
+        if (pfMsgs.length > 0) {
+          detailText = `Partial failure (${pfMsgs.join("; ")})`;
+        }
       }
     }
     throw new ApiError(response.status, `API Error ${response.status}: ${detailText}`, parsed);
@@ -222,8 +245,11 @@ export async function fetchTemplate(id: string): Promise<WorkflowTemplateDetail>
   return request(`/templates/${encodeURIComponent(id)}`);
 }
 
-export async function fetchIndices(): Promise<any[]> {
-  return request("/indices");
+export async function fetchIndices(
+  options: { includeUnregistered?: boolean } = {}
+): Promise<IndexRecord[]> {
+  const qs = options.includeUnregistered ? "?include_unregistered=true" : "";
+  return request(`/indices${qs}`);
 }
 
 export interface IndexedChunkPreview {
@@ -250,8 +276,77 @@ export async function fetchIndexChunks(
   );
 }
 
-export async function deleteIndex(collectionName: string): Promise<any> {
-  return request(`/indices/${encodeURIComponent(collectionName)}`, {
+export async function fetchVectorStoreBackends(): Promise<VectorStoreBackendInfo[]> {
+  return request("/vector-stores/backends");
+}
+
+export async function fetchIndexDocuments(
+  collectionName: string,
+  options: { q?: string; backend?: string; uri?: string } = {}
+): Promise<VectorDocumentsResponse> {
+  const params = new URLSearchParams();
+  if (options.q?.trim()) params.set("q", options.q.trim());
+  if (options.backend) params.set("backend", options.backend);
+  if (options.uri) params.set("uri", options.uri);
+  const qs = params.toString();
+  return request(
+    `/indices/${encodeURIComponent(collectionName)}/documents${qs ? `?${qs}` : ""}`
+  );
+}
+
+export async function deleteIndexDocuments(
+  collectionName: string,
+  assetIds: string[],
+  options: { backend?: string; uri?: string } = {}
+): Promise<DeleteVectorDocumentsResponse> {
+  const params = new URLSearchParams();
+  if (options.backend) params.set("backend", options.backend);
+  if (options.uri) params.set("uri", options.uri);
+  const qs = params.toString();
+  return request(
+    `/indices/${encodeURIComponent(collectionName)}/documents/delete${qs ? `?${qs}` : ""}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ asset_ids: assetIds }),
+    }
+  );
+}
+
+export async function reconcileVectorIndex(
+  collectionName: string,
+  options: { backend?: string; uri?: string } = {}
+): Promise<ReconcileVectorIndexResponse> {
+  const params = new URLSearchParams();
+  if (options.backend) params.set("backend", options.backend);
+  if (options.uri) params.set("uri", options.uri);
+  const qs = params.toString();
+  return request(
+    `/indices/${encodeURIComponent(collectionName)}/reconcile${qs ? `?${qs}` : ""}`,
+    { method: "POST" }
+  );
+}
+
+export async function clearVectorStores(payload: {
+  confirm: true;
+  backend?: string | null;
+  uri?: string | null;
+  include_unregistered?: boolean;
+}): Promise<ClearVectorStoresResponse> {
+  return request("/indices/clear", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteIndex(
+  collectionName: string,
+  options: { backend?: string; uri?: string } = {}
+): Promise<DeleteVectorIndexResponse> {
+  const params = new URLSearchParams();
+  if (options.backend) params.set("backend", options.backend);
+  if (options.uri) params.set("uri", options.uri);
+  const qs = params.toString();
+  return request(`/indices/${encodeURIComponent(collectionName)}${qs ? `?${qs}` : ""}`, {
     method: "DELETE",
   });
 }
@@ -399,6 +494,14 @@ export async function saveProviderSecret(secretRef: string, value: string): Prom
 export async function deleteProviderSecret(secretRef: string): Promise<void> {
   const deleteSecret = window.ragshellApi?.deleteSecret;
   await invokeKeychainSecretOp(deleteSecret ? () => deleteSecret(secretRef) : undefined);
+}
+
+export async function compactDatabase(): Promise<{
+  before_bytes: number;
+  after_bytes: number;
+  reclaimed_bytes: number;
+}> {
+  return request("/storage/compact", { method: "POST" });
 }
 
 export async function purgeRuns(payload: {

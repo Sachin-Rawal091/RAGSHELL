@@ -206,6 +206,60 @@ class VectorStoreInterface(Protocol):
     async def describe(self) -> VectorStoreDescriptor: ...
 
 
+# Canonical sentinel for legacy/corrupt chunks that carry no asset_id.
+UNIDENTIFIED_ASSET_ID = "__unidentified__"
+
+
+class VectorStoreCapabilities(BaseModel):
+    """Optional management capabilities declared by a vector store backend."""
+
+    list_documents: bool = False
+    delete_documents: bool = False
+    browse_chunks: bool = False
+    drop_collection: bool = False
+    reconcile: bool = False
+    fts: bool = False
+    metrics: list[str] = Field(default_factory=lambda: ["cosine"])
+    requires_local_uri: bool = True
+
+
+class VectorStoreDocumentSummary(BaseModel):
+    """Aggregated document-level entry inside a vector collection.
+
+    Keyed strictly by canonical ``asset_id`` (never merged by filename/source).
+    Legacy rows missing ``asset_id`` are reported separately with
+    ``asset_id == UNIDENTIFIED_ASSET_ID`` and ``is_unidentified == True``.
+    """
+
+    asset_id: str
+    file_name: str
+    source: str
+    chunk_count: int
+    is_unidentified: bool = False
+    sources: list[str] = Field(default_factory=list)
+
+
+class VectorStoreStats(BaseModel):
+    """Live statistics reported directly by a backing vector store."""
+
+    table_exists: bool
+    document_count: int
+    chunk_count: int
+    unidentified_chunk_count: int = 0
+    dimension: int = 0
+
+
+class VectorStoreDeleteResult(BaseModel):
+    """Outcome of deleting documents from a vector collection."""
+
+    deleted_chunks: int
+    remaining_chunks: int
+    remaining_documents: int
+    remaining_unidentified_chunks: int = 0
+    dropped_collection: bool = False
+    stats: VectorStoreStats
+
+
 # ---------------------------------------------------------------------------
 # Reserved engine control keys (exempt from data port validation)
 # ---------------------------------------------------------------------------

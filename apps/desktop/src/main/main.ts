@@ -606,10 +606,15 @@ app.whenReady().then(() => {
   const distDir = path.resolve(__dirname, "../dist");
   const indexHtmlPath = path.join(distDir, "index.html");
   const assetsPrefix = `${path.join(distDir, "assets")}${path.sep}`;
+  const MAX_STATIC_ASSET_CACHE_BYTES = 8 * 1024 * 1024;
   const assetCache = new Map<string, { body: Buffer; contentType: string; isAsset: boolean }>();
+  let assetCacheBytes = 0;
+  let assetCacheEpoch = 0;
   // Release re-readable static asset buffers when window is hidden or minimized (MEM-06).
   clearStaticAssetCache = () => {
+    assetCacheEpoch += 1;
     assetCache.clear();
+    assetCacheBytes = 0;
   };
   const mimeTypeFor = (filePath: string): string => {
     switch (path.extname(filePath).toLowerCase()) {
@@ -649,7 +654,12 @@ app.whenReady().then(() => {
       await enginePortReadyPromise.catch(() => {});
     }
     let cached = assetCache.get(assetPath);
-    if (!cached) {
+    if (cached) {
+      // LRU refresh on hit.
+      assetCache.delete(assetPath);
+      assetCache.set(assetPath, cached);
+    } else {
+      const startEpoch = assetCacheEpoch;
       try {
         const body = await fs.promises.readFile(assetPath);
         cached = {
@@ -657,7 +667,25 @@ app.whenReady().then(() => {
           contentType: mimeTypeFor(assetPath),
           isAsset: assetPath.startsWith(assetsPrefix),
         };
-        assetCache.set(assetPath, cached);
+        if (startEpoch === assetCacheEpoch && body.byteLength <= MAX_STATIC_ASSET_CACHE_BYTES) {
+          const existing = assetCache.get(assetPath);
+          if (existing) {
+            assetCache.delete(assetPath);
+            assetCacheBytes = Math.max(0, assetCacheBytes - existing.body.byteLength);
+          }
+          while (
+            assetCache.size > 0 &&
+            assetCacheBytes + body.byteLength > MAX_STATIC_ASSET_CACHE_BYTES
+          ) {
+            const oldestKey = assetCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            const oldest = assetCache.get(oldestKey);
+            assetCache.delete(oldestKey);
+            if (oldest) assetCacheBytes = Math.max(0, assetCacheBytes - oldest.body.byteLength);
+          }
+          assetCache.set(assetPath, cached);
+          assetCacheBytes += body.byteLength;
+        }
       } catch {
         return new Response("Not Found", { status: 404 });
       }

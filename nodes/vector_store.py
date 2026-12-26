@@ -17,12 +17,17 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from engine.contracts import (
+    UNIDENTIFIED_ASSET_ID,
     EmbeddingFingerprint,
     FingerprintMismatchError,
     Modality,
     PortType,
+    VectorStoreCapabilities,
+    VectorStoreDeleteResult,
     VectorStoreDescriptor,
+    VectorStoreDocumentSummary,
     VectorStoreInterface,
+    VectorStoreStats,
 )
 from engine.events import RunEvent, RunEventType
 from engine.manifest import NodeCategory, NodeManifest, PortDef
@@ -45,6 +50,29 @@ def __getattr__(name: str) -> Any:
     if name == "lancedb":
         return _get_lancedb()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _parse_row_metadata(meta_raw: Any) -> dict[str, Any]:
+    if isinstance(meta_raw, dict):
+        return meta_raw
+    if isinstance(meta_raw, str) and meta_raw.strip():
+        try:
+            parsed = json.loads(meta_raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except (ValueError, TypeError, RecursionError):
+            return {}
+    return {}
+
+
+def _extract_canonical_asset_id(row: dict[str, Any], meta: dict[str, Any]) -> str:
+    """Return canonical ``asset_id`` from top-level column or metadata JSON, else empty."""
+    top = row.get("asset_id")
+    if isinstance(top, str) and top.strip():
+        return top.strip()
+    nested = meta.get("asset_id")
+    if isinstance(nested, str) and nested.strip():
+        return nested.strip()
+    return ""
 
 
 def _build_filter_expr(filter_dict: dict[str, Any]) -> str:
@@ -111,8 +139,6 @@ class LanceDBStore(VectorStoreInterface):
     """In-process LanceDB vector storage implementing VectorStoreInterface."""
 
     def __init__(self, uri: str = ".ragshell/lancedb", table_name: str = "default_table") -> None:
-        from engine.security import validate_resource_id
-
         self.uri = uri
         self._norm_uri = os.path.abspath(uri)
         self.table_name = validate_resource_id(table_name, label="table_name")
@@ -215,6 +241,13 @@ class LanceDBStore(VectorStoreInterface):
             return
         await asyncio.to_thread(self._upsert_sync, rows)
 
+    def _non_vector_columns(self, tbl: Any, *, extra: tuple[str, ...] = ()) -> list[str]:
+        cols = [f.name for f in tbl.schema if f.name != "vector"]
+        for name in extra:
+            if name not in cols:
+                cols.append(name)
+        return cols
+
     def _query_sync(
         self,
         vector: list[float],
@@ -225,20 +258,25 @@ class LanceDBStore(VectorStoreInterface):
         tbl = self._open_existing_table_sync()
         if tbl is None:
             return []
-        try:
-            q = tbl.search(vector).metric(metric).limit(k)
+
+        def _exec(active_tbl: Any) -> list[dict[str, Any]]:
+            q = active_tbl.search(vector).metric(metric).limit(k)
             if filter:
                 q = q.where(_build_filter_expr(filter))
-            return q.to_list()
+            cols = self._non_vector_columns(active_tbl, extra=("_distance",))
+            rows = q.select(cols).to_list()
+            for r in rows:
+                r.pop("vector", None)
+            return rows
+
+        try:
+            return _exec(tbl)
         except Exception:
             _invalidate_table_handle(self._norm_uri, self.table_name)
             tbl = self._open_existing_table_sync(use_cache=False)
             if tbl is None:
                 return []
-            q = tbl.search(vector).metric(metric).limit(k)
-            if filter:
-                q = q.where(_build_filter_expr(filter))
-            return q.to_list()
+            return _exec(tbl)
 
     async def query(
         self,
@@ -267,7 +305,11 @@ class LanceDBStore(VectorStoreInterface):
             q = active_tbl.search(q_str, query_type="fts").limit(k)
             if filter:
                 q = q.where(_build_filter_expr(filter))
-            return q.to_list()
+            cols = self._non_vector_columns(active_tbl, extra=("_score",))
+            rows = q.select(cols).to_list()
+            for r in rows:
+                r.pop("vector", None)
+            return rows
 
         try:
             rows = _exec(tbl)
@@ -329,6 +371,293 @@ class LanceDBStore(VectorStoreInterface):
     async def describe(self) -> VectorStoreDescriptor:
         return await asyncio.to_thread(self._describe_sync)
 
+    def _iter_meta_rows_sync(
+        self,
+        tbl: Any,
+        *,
+        include_source: bool = False,
+        max_rows: int | None = None,
+        batch_size: int = 2048,
+    ) -> tuple[list[dict[str, Any]], int, bool]:
+        """Read non-vector metadata rows via Lance streaming batches (no silent truncation)."""
+        available = {f.name for f in tbl.schema}
+        wanted = ["id", "asset_id", "metadata"]
+        if include_source:
+            wanted.append("source")
+        cols = [c for c in wanted if c in available]
+        total_rows = int(tbl.count_rows())
+        if total_rows == 0 or not cols:
+            return [], total_rows, False
+
+        collected: list[dict[str, Any]] = []
+        truncated = False
+        query = tbl.search().select(cols)
+        if hasattr(query, "to_batches"):
+            if max_rows is None:
+                query = query.limit(None)
+            else:
+                query = query.limit(max(1, min(int(max_rows), total_rows)))
+            reader = query.to_batches(batch_size=batch_size)
+            for batch in reader:
+                for row in batch.to_pylist():
+                    if max_rows is not None and len(collected) >= max_rows:
+                        truncated = True
+                        return collected, total_rows, truncated
+                    collected.append(row)
+            if max_rows is not None and total_rows > len(collected):
+                truncated = True
+            return collected, total_rows, truncated
+
+        cap = total_rows if max_rows is None else max(1, min(int(max_rows), total_rows))
+        rows = query.limit(cap).to_list()
+        return rows, total_rows, total_rows > cap
+
+    def stats_sync(self) -> VectorStoreStats:
+        """Compute exact live document/chunk counts directly from LanceDB without vectors."""
+        tbl = self._open_existing_table_sync(use_cache=False)
+        if tbl is None:
+            return VectorStoreStats(
+                table_exists=False,
+                document_count=0,
+                chunk_count=0,
+                unidentified_chunk_count=0,
+                dimension=0,
+            )
+        dim = self._table_dimension_sync(tbl)
+        rows, total_rows, _truncated = self._iter_meta_rows_sync(
+            tbl, include_source=False, max_rows=None
+        )
+        asset_ids: set[str] = set()
+        unidentified = 0
+        for row in rows:
+            meta = _parse_row_metadata(row.get("metadata"))
+            aid = _extract_canonical_asset_id(row, meta)
+            if aid:
+                asset_ids.add(aid)
+            else:
+                unidentified += 1
+        return VectorStoreStats(
+            table_exists=True,
+            document_count=len(asset_ids),
+            chunk_count=total_rows,
+            unidentified_chunk_count=unidentified,
+            dimension=dim,
+        )
+
+    async def stats(self) -> VectorStoreStats:
+        return await asyncio.to_thread(self.stats_sync)
+
+    def list_documents_sync(
+        self, *, query: str = "", max_scan: int = 10_000
+    ) -> tuple[list[VectorStoreDocumentSummary], int, int, bool]:
+        """Group chunks strictly by canonical ``asset_id`` (legacy missing IDs separated)."""
+        tbl = self._open_existing_table_sync(use_cache=False)
+        if tbl is None:
+            return [], 0, 0, False
+
+        rows, total_rows, truncated = self._iter_meta_rows_sync(
+            tbl, include_source=True, max_rows=max_scan
+        )
+        grouped: dict[str, dict[str, Any]] = {}
+        unidentified_count = 0
+        unidentified_sources: set[str] = set()
+
+        for row in rows:
+            meta = _parse_row_metadata(row.get("metadata"))
+            aid = _extract_canonical_asset_id(row, meta)
+            source = str(row.get("source") or meta.get("source") or "").strip()
+            file_name = str(meta.get("file_name") or (Path(source).name if source else "")).strip()
+            if not aid:
+                unidentified_count += 1
+                if source:
+                    unidentified_sources.add(source)
+                continue
+
+            entry = grouped.get(aid)
+            if entry is None:
+                grouped[aid] = {
+                    "asset_id": aid,
+                    "file_name": file_name or source or aid,
+                    "source": source,
+                    "sources": {source} if source else set(),
+                    "chunk_count": 1,
+                }
+            else:
+                entry["chunk_count"] += 1
+                if source:
+                    entry["sources"].add(source)
+                    if not entry["source"]:
+                        entry["source"] = source
+                if entry["file_name"] == aid and file_name:
+                    entry["file_name"] = file_name
+
+        summaries: list[VectorStoreDocumentSummary] = [
+            VectorStoreDocumentSummary(
+                asset_id=item["asset_id"],
+                file_name=item["file_name"],
+                source=item["source"],
+                chunk_count=int(item["chunk_count"]),
+                is_unidentified=False,
+                sources=sorted(item["sources"]),
+            )
+            for item in grouped.values()
+        ]
+        summaries.sort(key=lambda d: (d.file_name.lower(), d.asset_id))
+
+        if unidentified_count > 0:
+            sorted_unid = sorted(unidentified_sources)
+            summaries.append(
+                VectorStoreDocumentSummary(
+                    asset_id=UNIDENTIFIED_ASSET_ID,
+                    file_name="Unidentified legacy chunks",
+                    source=sorted_unid[0] if sorted_unid else "",
+                    chunk_count=unidentified_count,
+                    is_unidentified=True,
+                    sources=sorted_unid,
+                )
+            )
+
+        needle = (query or "").strip().lower()
+        if needle:
+            summaries = [
+                d
+                for d in summaries
+                if needle in f"{d.file_name} {d.source} {' '.join(d.sources)} {d.asset_id}".lower()
+            ]
+        return summaries, total_rows, unidentified_count, truncated
+
+    async def list_documents(
+        self, *, query: str = "", max_scan: int = 10_000
+    ) -> tuple[list[VectorStoreDocumentSummary], int, int, bool]:
+        return await asyncio.to_thread(self.list_documents_sync, query=query, max_scan=max_scan)
+
+    def _refresh_existing_fts_sync(self, tbl: Any) -> None:
+        if not hasattr(tbl, "list_indices"):
+            return
+        try:
+            indices = list(tbl.list_indices() or [])
+        except Exception as exc:
+            logger.warning(
+                "Could not inspect FTS indices on '%s' after delete: %s",
+                self.table_name,
+                exc,
+            )
+            return
+        has_text_fts = any(
+            "text" in [str(c) for c in (getattr(idx, "columns", None) or [])]
+            and "fts" in str(getattr(idx, "index_type", "")).lower()
+            for idx in indices
+        )
+        if has_text_fts:
+            self._ensure_fts_index_sync(tbl, replace=True)
+
+    @staticmethod
+    def _delete_column_values_in_batches(
+        tbl: Any, column: str, values: list[str], *, batch_size: int = 200
+    ) -> None:
+        col = validate_filter_column(column)
+        for i in range(0, len(values), batch_size):
+            chunk = values[i : i + batch_size]
+            escaped_list = ", ".join("'" + str(v).replace("'", "''") + "'" for v in chunk)
+            tbl.delete(f"{col} IN ({escaped_list})")
+
+    def delete_documents_sync(self, asset_ids: list[str]) -> VectorStoreDeleteResult:
+        """Delete chunks matching exact canonical ``asset_id`` values (or legacy unidentified)."""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in asset_ids:
+            aid = str(raw or "").strip()
+            if aid and aid not in seen:
+                seen.add(aid)
+                cleaned.append(aid)
+        if not cleaned:
+            raise ValueError("asset_ids must contain at least one non-empty identifier.")
+
+        tbl = self._open_existing_table_sync(use_cache=False)
+        if tbl is None:
+            empty_stats = VectorStoreStats(
+                table_exists=False,
+                document_count=0,
+                chunk_count=0,
+                unidentified_chunk_count=0,
+                dimension=0,
+            )
+            return VectorStoreDeleteResult(
+                deleted_chunks=0,
+                remaining_chunks=0,
+                remaining_documents=0,
+                remaining_unidentified_chunks=0,
+                dropped_collection=False,
+                stats=empty_stats,
+            )
+
+        before_count = int(tbl.count_rows())
+        available = {f.name for f in tbl.schema}
+        real_ids = [aid for aid in cleaned if aid != UNIDENTIFIED_ASSET_ID]
+        want_unidentified = UNIDENTIFIED_ASSET_ID in seen
+
+        _invalidate_table_handle(self._norm_uri, self.table_name)
+
+        # 1. Batch-delete exact top-level asset_id matches safely via SQL IN (...).
+        if real_ids and "asset_id" in available:
+            self._delete_column_values_in_batches(tbl, "asset_id", real_ids)
+
+        # 2. Scan ALL remaining metadata rows (no silent 50k cap) for metadata-only or
+        #    unidentified legacy rows.
+        target_set = set(real_ids)
+        if want_unidentified or target_set:
+            rows, _total, _trunc = self._iter_meta_rows_sync(
+                tbl, include_source=False, max_rows=None
+            )
+            row_ids_to_delete: list[str] = []
+            matched_without_id = 0
+            for row in rows:
+                meta = _parse_row_metadata(row.get("metadata"))
+                aid = _extract_canonical_asset_id(row, meta)
+                if (want_unidentified and not aid) or (aid and aid in target_set):
+                    rid = str(row.get("id") or "").strip() if "id" in available else ""
+                    if rid:
+                        row_ids_to_delete.append(rid)
+                    else:
+                        matched_without_id += 1
+            if matched_without_id > 0:
+                raise RuntimeError(
+                    f"Found {matched_without_id} legacy/unidentified row(s) matching deletion "
+                    f"in '{self.table_name}' without a usable 'id' column."
+                )
+            if row_ids_to_delete:
+                self._delete_column_values_in_batches(tbl, "id", row_ids_to_delete)
+
+        _invalidate_table_handle(self._norm_uri, self.table_name)
+        after_stats = self.stats_sync()
+        dropped = False
+        if after_stats.chunk_count == 0:
+            dropped = self._drop_table_sync()
+            after_stats = after_stats.model_copy(update={"table_exists": False})
+        else:
+            refreshed = self._open_existing_table_sync(use_cache=False)
+            if refreshed is not None:
+                self._refresh_existing_fts_sync(refreshed)
+
+        return VectorStoreDeleteResult(
+            deleted_chunks=max(0, before_count - after_stats.chunk_count),
+            remaining_chunks=after_stats.chunk_count,
+            remaining_documents=after_stats.document_count,
+            remaining_unidentified_chunks=after_stats.unidentified_chunk_count,
+            dropped_collection=dropped,
+            stats=after_stats,
+        )
+
+    async def delete_documents(self, asset_ids: list[str]) -> VectorStoreDeleteResult:
+        return await asyncio.to_thread(self.delete_documents_sync, asset_ids)
+
+    async def browse_chunks(
+        self, *, query: str = "", limit: int = 30, offset: int = 0
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.browse_chunks_sync, query=query, limit=limit, offset=offset
+        )
+
     def browse_chunks_sync(
         self,
         *,
@@ -343,7 +672,7 @@ class LanceDBStore(VectorStoreInterface):
             return {"items": [], "total": 0, "truncated": False}
 
         available = {f.name for f in tbl.schema}
-        cols = [c for c in ("id", "text", "source", "metadata") if c in available]
+        cols = [c for c in ("id", "asset_id", "text", "source", "metadata") if c in available]
         if not cols:
             return {"items": [], "total": 0, "truncated": False}
 
@@ -359,23 +688,13 @@ class LanceDBStore(VectorStoreInterface):
         scanned = 0
         for row in raw_rows:
             scanned += 1
-            meta_raw = row.get("metadata")
-            if isinstance(meta_raw, dict):
-                meta = meta_raw
-            elif isinstance(meta_raw, str) and meta_raw.strip():
-                try:
-                    parsed = json.loads(meta_raw)
-                    meta = parsed if isinstance(parsed, dict) else {}
-                except (ValueError, TypeError, RecursionError):
-                    meta = {}
-            else:
-                meta = {}
+            meta = _parse_row_metadata(row.get("metadata"))
 
             chunk_id = str(row.get("id") or "")
             text = str(row.get("text") or "")
             source = str(row.get("source") or meta.get("source") or "")
             file_name = str(meta.get("file_name") or (Path(source).name if source else ""))
-            asset_id = str(meta.get("asset_id") or "")
+            asset_id = _extract_canonical_asset_id(row, meta)
             raw_page = meta.get("page")
             page = (
                 int(raw_page)
@@ -412,6 +731,38 @@ class LanceDBStore(VectorStoreInterface):
             "total": total_rows if not needle else len(matched),
             "truncated": (total_rows > scan_cap) or (bool(needle) and total_rows > scanned),
         }
+
+
+class LanceDBBackend:
+    """Pluggable registry adapter for local in-process LanceDB storage."""
+
+    backend_id = "lancedb"
+    display_name = "LanceDB (Local)"
+    capabilities = VectorStoreCapabilities(
+        list_documents=True,
+        delete_documents=True,
+        browse_chunks=True,
+        drop_collection=True,
+        reconcile=True,
+        fts=True,
+        metrics=["cosine", "l2", "dot"],
+        requires_local_uri=True,
+    )
+
+    def validate_uri(self, raw_uri: str, *, store: Any, default_uri: str) -> str:
+        effective = resolve_lancedb_uri(raw_uri, default_lancedb_uri=default_uri)
+        return str(
+            assert_lancedb_uri_allowed(effective, store=store, default_lancedb_uri=default_uri)
+        )
+
+    def list_collections(self, uri: str) -> set[str]:
+        return list_tables_for_uri(uri)
+
+    def open_store(self, uri: str, collection_name: str) -> LanceDBStore:
+        return LanceDBStore(uri=uri, table_name=collection_name)
+
+    async def drop_collection(self, uri: str, collection_name: str) -> bool:
+        return await LanceDBStore(uri=uri, table_name=collection_name).drop_table()
 
 
 class LanceDBStoreConfig(BaseModel):
@@ -620,19 +971,20 @@ async def lancedb_store_run(
 
         await store.upsert(rows)
 
-        # Record index fingerprint in SQLite store (D10, Hard Rule 7)
+        # Record index fingerprint + true live LanceDB counts in SQLite (D10, Hard Rule 7)
         if ctx.store:
-            doc_count = len({r.get("asset_id") for r in rows if r.get("asset_id")})
+            live_stats = await store.stats()
             ctx.store.save_index_record(
                 collection_name=cfg.table_name,
                 embedder_model=fp.get("embedder_model", "unknown"),
                 dimension=fp.get("dimension", len(vectors[0]) if vectors else 0),
                 chunker_hash=fp.get("chunker_hash", ""),
                 status="fresh",
-                document_count=doc_count,
-                chunk_count=len(rows),
+                document_count=live_stats.document_count,
+                chunk_count=live_stats.chunk_count,
                 uri=canon_uri,
                 prefix_scheme=incoming_prefix_scheme,
+                backend="lancedb",
             )
 
         trace_rows = [
