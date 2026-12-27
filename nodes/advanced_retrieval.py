@@ -5,6 +5,7 @@ Strictly adheres to D8 (no LangChain/LangGraph imports).
 
 from __future__ import annotations
 
+import asyncio
 import heapq
 import json
 import math
@@ -135,9 +136,14 @@ class BM25RetrieverConfig(BaseModel):
     table_name: str = Field(
         default="",
         description=(
-            "Optional LanceDB table name for full-table native FTS BM25 search "
+            "Optional Knowledge Base / LanceDB table name for full-table native FTS BM25 search "
             "(takes precedence over wired candidates)"
         ),
+        json_schema_extra={"format": "knowledge_base"},
+    )
+    knowledge_base_id: str = Field(
+        default="",
+        description="Optional logical Knowledge Base ID override for FTS mode",
     )
 
 
@@ -164,27 +170,42 @@ async def bm25_retriever_run(
     query = str(inputs.get("query") or "")
     candidates = inputs.get("candidates") or []
     table_name = cfg.table_name.strip()
+    kb_id = cfg.knowledge_base_id.strip()
 
     # Full-table native LanceDB FTS mode takes explicit precedence over wired candidates.
-    if table_name:
-        validate_resource_id(table_name, label="table_name")
+    if table_name or kb_id:
+        from nodes.vector_store import (
+            open_confined_lancedb_store,
+            resolve_knowledge_base_binding,
+        )
+
+        eff_raw_uri, eff_table_name, _kb = resolve_knowledge_base_binding(
+            knowledge_base_id=kb_id,
+            raw_uri=cfg.uri.strip() or None,
+            table_name=table_name,
+            ctx=ctx,
+        )
+        validate_resource_id(eff_table_name, label="table_name")
         if candidates:
             ctx.emit(
                 RunEvent(
                     type=RunEventType.PROGRESS,
                     node_id=ctx.node_id,
                     data=(
-                        "bm25_retriever ignoring wired candidates because table_name "
-                        f"'{table_name}' is set."
+                        "bm25_retriever ignoring wired candidates because Knowledge Base "
+                        f"'{eff_table_name}' is set."
                     ),
                 )
             )
+        store, canon_uri = open_confined_lancedb_store(eff_raw_uri or None, eff_table_name, ctx)
+        if not await asyncio.to_thread(store._table_exists):
+            raise FileNotFoundError(
+                f"Knowledge Base table '{eff_table_name}' is missing at '{canon_uri}'. "
+                "Run an Ingestion Pipeline before querying."
+            )
         if not query.strip():
             return {"context": []}
-        from nodes.vector_store import open_confined_lancedb_store
-
-        store, _ = open_confined_lancedb_store(cfg.uri.strip() or None, table_name, ctx)
-        return {"context": await store.search_fts(query, k=cfg.top_k)}
+        return {"context": await store.search_fts(query, k=cfg.top_k, allow_create_index=False)}
 
     # If no candidate chunks provided, return empty
     if not candidates:

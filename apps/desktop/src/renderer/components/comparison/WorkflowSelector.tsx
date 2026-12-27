@@ -22,6 +22,12 @@ import type {
 } from "../../types";
 import { getProviderModelsForSchemaFormat } from "../../utils/providerHelpers";
 import { normalizeWorkflowRef } from "../../utils/routeUtils";
+import {
+  filterComparableTemplates,
+  filterComparableWorkflows,
+  formatTemplateOptionLabel,
+  formatWorkflowOptionLabel,
+} from "../../utils/comparisonWorkflowUtils";
 import { Badge, Button, Input } from "../ui/primitives";
 
 const CUSTOM_MODEL_OPTION = "__custom__";
@@ -106,6 +112,15 @@ export const WorkflowSelector: React.FC<WorkflowSelectorProps> = ({
     judgeModelOptions.length === 0 ||
     (Boolean(judgeConfig.model) && !currentModelInOptions);
 
+  const comparableWorkflows = useMemo(
+    () => filterComparableWorkflows(savedWorkflows),
+    [savedWorkflows]
+  );
+  const comparableTemplates = useMemo(
+    () => filterComparableTemplates(templates),
+    [templates]
+  );
+
   const renderWorkflowSelect = (label: string, id: string, value: string, onChange: (v: string) => void) => (
     <div style={{ flex: 1, minWidth: "240px", display: "flex", flexDirection: "column", gap: "6px" }}>
       <label htmlFor={id} style={{ fontSize: "12px", fontWeight: 600, color: "var(--rs-fg-muted)" }}>
@@ -118,21 +133,21 @@ export const WorkflowSelector: React.FC<WorkflowSelectorProps> = ({
         disabled={disabled}
         onChange={(e) => onChange(e.target.value)}
       >
-        <option value="">Select workflow or template...</option>
-        {savedWorkflows.length > 0 && (
-          <optgroup label="Saved Workflows">
-            {savedWorkflows.map((wf) => (
+        <option value="">Select query workflow or template...</option>
+        {comparableWorkflows.length > 0 && (
+          <optgroup label="Saved Query Workflows">
+            {comparableWorkflows.map((wf) => (
               <option key={`saved:${wf.id}`} value={normalizeWorkflowRef(wf.id)}>
-                {wf.name} (Saved · {wf.mode})
+                {formatWorkflowOptionLabel(wf)}
               </option>
             ))}
           </optgroup>
         )}
-        {templates.length > 0 && (
-          <optgroup label="Starter Templates">
-            {templates.map((tpl) => (
+        {comparableTemplates.length > 0 && (
+          <optgroup label="Starter Query Templates">
+            {comparableTemplates.map((tpl) => (
               <option key={`template:${tpl.id}`} value={`template:${tpl.id}`}>
-                {tpl.name} (Template · {tpl.category})
+                {formatTemplateOptionLabel(tpl)}
               </option>
             ))}
           </optgroup>
@@ -558,6 +573,13 @@ export const WorkflowSelector: React.FC<WorkflowSelectorProps> = ({
             )}
             Corpus Snapshot: {preview.corpus_snapshot_state}
           </Badge>
+          {preview.comparison_scope && (
+            <Badge tone={preview.comparison_scope === "indexing_experiment" ? "warning" : "info"}>
+              {preview.comparison_scope === "indexing_experiment"
+                ? "Scope: Indexing / KB Experiment"
+                : "Scope: Same KB (Workflow Only)"}
+            </Badge>
+          )}
           {preview.index_issues.concat(preview.snapshot_reasons).map((msg, i) => (
             <span key={i} style={{ fontSize: "11px", color: "var(--status-warning)" }}>
               {msg}

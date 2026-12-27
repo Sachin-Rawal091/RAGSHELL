@@ -15,15 +15,22 @@ import {
   deleteIndexDocuments,
   fetchIndexDocuments,
   fetchIndices,
+  fetchKnowledgeBase,
+  fetchKnowledgeBases,
   fetchVectorStoreBackends,
+  reconcileKnowledgeBase,
   reconcileVectorIndex,
+  setKnowledgeBaseFrozen,
 } from "../api";
 import type {
   IndexRecord,
+  KnowledgeBaseDetailResponse,
+  KnowledgeBaseRecord,
   VectorDocumentSummary,
   VectorDocumentsResponse,
   VectorStoreBackendInfo,
 } from "../types";
+import { formatChunkingSummary } from "../utils/knowledgeBaseUtils";
 import { useAccessibleModal } from "../utils/useAccessibleModal";
 
 export interface VectorStorageManagerProps {
@@ -65,6 +72,10 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
 }) => {
   const [backends, setBackends] = useState<VectorStoreBackendInfo[]>([]);
   const [indices, setIndices] = useState<IndexRecord[]>([]);
+  const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseRecord[]>([]);
+  const [manifestOpen, setManifestOpen] = useState(false);
+  const [kbDetail, setKbDetail] = useState<KnowledgeBaseDetailResponse | null>(null);
+  const [kbDetailLoading, setKbDetailLoading] = useState(false);
   const [loading, setLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -83,6 +94,7 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
   // Generation guards prevent stale or post-close async responses from overwriting state.
   const overviewSeqRef = useRef(0);
   const docsSeqRef = useRef(0);
+  const manifestSeqRef = useRef(0);
   const activeBackendRef = useRef<string | null>(null);
   activeBackendRef.current = activeBackendId;
   const mountedRef = useRef(true);
@@ -93,6 +105,7 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
       mountedRef.current = false;
       overviewSeqRef.current += 1;
       docsSeqRef.current += 1;
+      manifestSeqRef.current += 1;
     };
   }, []);
 
@@ -103,13 +116,25 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
       setError(null);
     }
     try {
-      const [backendList, idxList] = await Promise.all([
+      const [backendList, idxList, kbResult] = await Promise.all([
         fetchVectorStoreBackends(),
         fetchIndices({ includeUnregistered: true }),
+        fetchKnowledgeBases()
+          .then((list) => ({ ok: true as const, list }))
+          .catch((err) => ({ ok: false as const, err })),
       ]);
       if (!mountedRef.current || seq !== overviewSeqRef.current) return;
       setBackends(Array.isArray(backendList) ? backendList : []);
       setIndices(Array.isArray(idxList) ? idxList : []);
+      if (kbResult.ok) {
+        setKnowledgeBases(Array.isArray(kbResult.list) ? kbResult.list : []);
+      } else if (!opts?.preserveError) {
+        setError(
+          kbResult.err instanceof Error
+            ? `Warning: Could not load Knowledge Base metadata (${kbResult.err.message}).`
+            : "Warning: Could not load Knowledge Base metadata."
+        );
+      }
     } catch (err) {
       if (!mountedRef.current || seq !== overviewSeqRef.current) return;
       if (!opts?.preserveError) {
@@ -175,6 +200,7 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
       return;
     }
     docsSeqRef.current += 1;
+    manifestSeqRef.current += 1;
     setActiveBackendId(null);
     setConfirmAction(null);
     setDocQuery("");
@@ -182,6 +208,9 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
     setDocsByKey({});
     setDocsErrorByKey({});
     setLoadingDocsKey(null);
+    setManifestOpen(false);
+    setKbDetail(null);
+    setKbDetailLoading(false);
   }, [busyKey, confirmAction]);
 
   const dismissClearAll = useCallback(() => {
@@ -245,11 +274,15 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
   const openBackendModal = useCallback(
     (backendId: string) => {
       if (busyKey === "__clear__") return;
+      manifestSeqRef.current += 1;
       setError(null);
       setNotice(null);
       setConfirmAction(null);
       setDocQuery("");
       setDocsErrorByKey({});
+      setManifestOpen(false);
+      setKbDetail(null);
+      setKbDetailLoading(false);
       setActiveBackendId(backendId);
       const first = indices.find((idx) => (idx.backend ?? "lancedb") === backendId);
       setSelectedCollectionKey(first ? collectionKeyFor(first) : "");
@@ -305,6 +338,10 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
       delete copy[key];
       return copy;
     });
+    manifestSeqRef.current += 1;
+    setManifestOpen(false);
+    setKbDetail(null);
+    setKbDetailLoading(false);
   }, []);
 
   const handleConfirm = useCallback(async () => {
@@ -348,10 +385,19 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
             } doc(s), ${lastRes?.remaining_chunks ?? 0} chunk(s) remain.`
           );
           await loadDocs(idx, { preserveError: true });
+          if (manifestOpen && kbDetail?.id) {
+            const mSeq = ++manifestSeqRef.current;
+            fetchKnowledgeBase(kbDetail.id)
+              .then((fresh) => {
+                if (mountedRef.current && mSeq === manifestSeqRef.current) setKbDetail(fresh);
+              })
+              .catch(() => {});
+          }
         }
         await loadOverview({ preserveError: true });
         onIndicesChanged?.();
       } catch (err) {
+        const status = (err as { status?: number } | null)?.status;
         const baseMsg =
           err instanceof Error ? err.message : "Failed to delete selected documents.";
         setError(
@@ -359,7 +405,9 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
             ? `${baseMsg} (${totalDeleted} chunk(s) were deleted before failure.)`
             : baseMsg
         );
-        setReconcileHintKey(collectionKey);
+        if (status !== 409) {
+          setReconcileHintKey(collectionKey);
+        }
         setConfirmAction(null);
         await loadOverview({ preserveError: true });
         onIndicesChanged?.();
@@ -384,8 +432,11 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
         await loadOverview({ preserveError: true });
         onIndicesChanged?.();
       } catch (err) {
+        const status = (err as { status?: number } | null)?.status;
         setError(err instanceof Error ? err.message : "Failed to delete collection.");
-        setReconcileHintKey(collectionKey);
+        if (status !== 409) {
+          setReconcileHintKey(collectionKey);
+        }
         setConfirmAction(null);
         await loadOverview({ preserveError: true });
         onIndicesChanged?.();
@@ -456,23 +507,27 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
     isRunning,
     busyKey,
     dropCollectionState,
+    kbDetail?.id,
     loadDocs,
     loadOverview,
+    manifestOpen,
     onIndicesChanged,
   ]);
 
   const handleReconcile = useCallback(
-    async (idx: IndexRecord) => {
+    async (idx: IndexRecord, kb?: KnowledgeBaseRecord | null) => {
       const key = collectionKeyFor(idx);
       if (isRunning || busyKey) return;
       setBusyKey(key);
       setError(null);
       setNotice(null);
       try {
-        const res = await reconcileVectorIndex(idx.collection_name, {
-          backend: idx.backend,
-          uri: idx.uri ?? undefined,
-        });
+        const res = kb
+          ? await reconcileKnowledgeBase(kb.id)
+          : await reconcileVectorIndex(idx.collection_name, {
+              backend: idx.backend,
+              uri: idx.uri ?? undefined,
+            });
         setReconcileHintKey((prev) => (prev === key ? null : prev));
         if (res.action === "removed_missing_or_empty") {
           dropCollectionState(key);
@@ -482,6 +537,14 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
             `Reconciled '${idx.collection_name}': ${res.document_count} doc(s), ${res.chunk_count} chunk(s).`
           );
           await loadDocs(idx, { preserveError: true });
+          if (manifestOpen && kb && kbDetail?.id === kb.id) {
+            const mSeq = ++manifestSeqRef.current;
+            fetchKnowledgeBase(kb.id)
+              .then((fresh) => {
+                if (mountedRef.current && mSeq === manifestSeqRef.current) setKbDetail(fresh);
+              })
+              .catch(() => {});
+          }
         }
         await loadOverview({ preserveError: true });
         onIndicesChanged?.();
@@ -493,7 +556,16 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
         setBusyKey(null);
       }
     },
-    [isRunning, busyKey, dropCollectionState, loadDocs, loadOverview, onIndicesChanged]
+    [
+      isRunning,
+      busyKey,
+      dropCollectionState,
+      kbDetail?.id,
+      loadDocs,
+      loadOverview,
+      manifestOpen,
+      onIndicesChanged,
+    ]
   );
 
   const activeKey = activeIndex ? collectionKeyFor(activeIndex) : "";
@@ -504,6 +576,80 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
   const canDeleteDocs = activeCaps.delete_documents !== false;
   const canDrop = activeCaps.drop_collection !== false;
   const canReconcile = activeCaps.reconcile !== false;
+  const activeKb = useMemo(() => {
+    if (!activeIndex) return null;
+    const bid = (activeIndex.backend ?? "lancedb").toLowerCase();
+    return (
+      knowledgeBases.find(
+        (kb) =>
+          kb.collection_name === activeIndex.collection_name &&
+          kb.backend.toLowerCase() === bid &&
+          (!activeIndex.uri || kb.uri === activeIndex.uri)
+      ) ?? null
+    );
+  }, [activeIndex, knowledgeBases]);
+
+  const backendHasFrozenKb = useMemo(() => {
+    if (!activeBackendId) return false;
+    return backendIndices.some((idx) => {
+      const bid = (idx.backend ?? "lancedb").toLowerCase();
+      return knowledgeBases.some(
+        (kb) =>
+          kb.frozen &&
+          kb.collection_name === idx.collection_name &&
+          kb.backend.toLowerCase() === bid &&
+          (!idx.uri || kb.uri === idx.uri)
+      );
+    });
+  }, [activeBackendId, backendIndices, knowledgeBases]);
+
+  const handleToggleFreeze = async (kb: KnowledgeBaseRecord) => {
+    setBusyKey(`freeze:${kb.id}`);
+    setError(null);
+    try {
+      const updated = await setKnowledgeBaseFrozen(kb.id, !kb.frozen);
+      if (!mountedRef.current) return;
+      setKnowledgeBases((prev) => prev.map((k) => (k.id === updated.id ? { ...k, ...updated } : k)));
+      setKbDetail((prev) => (prev && prev.id === updated.id ? { ...prev, ...updated } : prev));
+      setNotice(
+        updated.frozen
+          ? `Knowledge Base '${updated.display_name}' frozen (rev ${updated.active_revision}). Read-only queries remain allowed.`
+          : `Knowledge Base '${updated.display_name}' unfrozen. Writes are now permitted.`
+      );
+      onIndicesChanged?.();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setError(err instanceof Error ? err.message : "Failed to update Knowledge Base freeze state.");
+    } finally {
+      if (mountedRef.current) setBusyKey(null);
+    }
+  };
+
+  const handleToggleManifest = async (kb: KnowledgeBaseRecord | null) => {
+    if (!kb) return;
+    if (manifestOpen && kbDetail?.id === kb.id) {
+      manifestSeqRef.current += 1;
+      setManifestOpen(false);
+      return;
+    }
+    const seq = ++manifestSeqRef.current;
+    setManifestOpen(true);
+    setKbDetailLoading(true);
+    try {
+      const detail = await fetchKnowledgeBase(kb.id);
+      if (!mountedRef.current || seq !== manifestSeqRef.current) return;
+      setKbDetail(detail);
+    } catch (err) {
+      if (!mountedRef.current || seq !== manifestSeqRef.current) return;
+      setError(err instanceof Error ? err.message : "Failed to load Knowledge Base manifest.");
+      setManifestOpen(false);
+    } finally {
+      if (mountedRef.current && seq === manifestSeqRef.current) {
+        setKbDetailLoading(false);
+      }
+    }
+  };
+
   const activeIsUnregistered =
     activeIndex?.record_state === "unregistered" || Boolean(activeIndex?.unregistered);
   const activeNeedsReconcile = Boolean(
@@ -511,6 +657,7 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
       (activeDocState?.drift_detected ||
         reconcileHintKey === activeKey ||
         activeIsUnregistered ||
+        activeKb?.sync_status === "needs_reconcile" ||
         activeIndex.status === "missing")
   );
   const activeNeedle = docQuery.trim().toLowerCase();
@@ -780,6 +927,10 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
                         setSelectedCollectionKey(e.target.value);
                         setConfirmAction(null);
                         setDocQuery("");
+                        manifestSeqRef.current += 1;
+                        setManifestOpen(false);
+                        setKbDetail(null);
+                        setKbDetailLoading(false);
                       }}
                     >
                       {backendIndices.map((idx) => {
@@ -822,6 +973,19 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
                             {activeIndex.status}
                           </span>
                         )}
+                        {activeKb?.frozen && (
+                          <span className="rs-theme-badge rs-theme-badge-info">
+                            Frozen (rev {activeKb.active_revision})
+                          </span>
+                        )}
+                        {activeKb?.is_legacy && (
+                          <span className="rs-theme-badge rs-theme-badge-warning">Legacy</span>
+                        )}
+                        {activeKb?.sync_status === "needs_reconcile" && (
+                          <span className="rs-theme-badge rs-theme-badge-error">
+                            Needs Reconcile
+                          </span>
+                        )}
                         {activeDocState?.drift_detected && (
                           <span className="rs-theme-badge rs-theme-badge-warning">
                             Sync drift ({activeDocState.total_chunks} live /{" "}
@@ -839,12 +1003,41 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
                         </span>
                       </div>
                       <div className="rs-vs-head-actions">
+                        {activeKb && (
+                          <>
+                            <button
+                              type="button"
+                              className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm"
+                              aria-expanded={manifestOpen && kbDetail?.id === activeKb.id}
+                              aria-controls="rs-vs-kb-manifest"
+                              onClick={() => void handleToggleManifest(activeKb)}
+                            >
+                              {manifestOpen && kbDetail?.id === activeKb.id
+                                ? "Hide manifest"
+                                : "Manifest"}
+                            </button>
+                            <button
+                              type="button"
+                              className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm"
+                              aria-pressed={activeKb.frozen}
+                              title={
+                                activeKb.frozen
+                                  ? "Unfreeze this Knowledge Base to allow ingestion or deletion"
+                                  : "Freeze this Knowledge Base (read-only queries remain allowed)"
+                              }
+                              disabled={isRunning || Boolean(busyKey)}
+                              onClick={() => void handleToggleFreeze(activeKb)}
+                            >
+                              {activeKb.frozen ? "Unfreeze" : "Freeze"}
+                            </button>
+                          </>
+                        )}
                         {canReconcile && activeNeedsReconcile && (
                           <button
                             type="button"
                             className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm"
                             disabled={isRunning || Boolean(busyKey)}
-                            onClick={() => void handleReconcile(activeIndex)}
+                            onClick={() => void handleReconcile(activeIndex, activeKb)}
                           >
                             Reconcile
                           </button>
@@ -852,9 +1045,13 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
                         <button
                           type="button"
                           className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm"
-                          disabled={isRunning || Boolean(busyKey) || !canDrop}
+                          disabled={
+                            isRunning || Boolean(busyKey) || !canDrop || Boolean(activeKb?.frozen)
+                          }
                           title={
-                            canDrop
+                            activeKb?.frozen
+                              ? "Unfreeze this Knowledge Base before dropping it"
+                              : canDrop
                               ? `Drop collection '${activeIndex.collection_name}'`
                               : "Backend does not support dropping collections"
                           }
@@ -870,6 +1067,94 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
                           <span>Delete collection</span>
                         </button>
                       </div>
+                    </div>
+                  )}
+
+                  {manifestOpen && activeKb && (
+                    <div
+                      id="rs-vs-kb-manifest"
+                      role="region"
+                      aria-label={`Manifest for Knowledge Base ${activeKb.display_name}`}
+                      className="rs-vs-banner"
+                      style={{
+                        flexDirection: "column",
+                        alignItems: "stretch",
+                        gap: "6px",
+                        margin: "0 16px 8px",
+                        fontSize: "12px",
+                      }}
+                    >
+                      {kbDetailLoading ? (
+                        <span>Loading Knowledge Base manifest...</span>
+                      ) : kbDetail ? (
+                        <>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: "12px" }}>
+                            <span>
+                              <strong>KB:</strong> <code>{kbDetail.id}</code> (rev{" "}
+                              {kbDetail.active_revision})
+                            </span>
+                            <span>
+                              <strong>Backend:</strong> {kbDetail.backend}
+                            </span>
+                            <span>
+                              <strong>URI:</strong> <code>{kbDetail.uri}</code>
+                            </span>
+                            {kbDetail.latest_manifest?.manifest_hash && (
+                              <span>
+                                <strong>Hash:</strong>{" "}
+                                <code>{kbDetail.latest_manifest.manifest_hash.slice(0, 12)}</code>
+                              </span>
+                            )}
+                            <span>
+                              <strong>Chunking:</strong> {formatChunkingSummary(kbDetail)}
+                            </span>
+                            <span>
+                              <strong>Embedding:</strong>{" "}
+                              {kbDetail.latest_manifest?.embedding?.model || "unknown"} (
+                              {kbDetail.latest_manifest?.embedding?.dimension ?? "?"}d, prefix:{" "}
+                              {kbDetail.latest_manifest?.embedding?.prefix_scheme || "none"})
+                            </span>
+                          </div>
+                          {kbDetail.last_sync_error && (
+                            <span style={{ color: "var(--status-error)" }}>
+                              Last sync error: {kbDetail.last_sync_error}
+                            </span>
+                          )}
+                          {(kbDetail.latest_manifest?.documents?.length ?? 0) > 0 && (
+                            <div style={{ maxHeight: "96px", overflowY: "auto" }}>
+                              <strong>
+                                Manifest Documents ({kbDetail.latest_manifest!.documents.length}):
+                              </strong>
+                              <ul style={{ margin: "4px 0 0", paddingLeft: "18px" }}>
+                                {kbDetail.latest_manifest!.documents.map((doc) => (
+                                  <li key={`${doc.asset_id}-${doc.file_name}`}>
+                                    {doc.file_name} (<code>{doc.asset_id.slice(0, 10)}</code>) ·{" "}
+                                    {doc.chunk_count} chunk{doc.chunk_count === 1 ? "" : "s"}
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                          <div style={{ maxHeight: "120px", overflowY: "auto" }}>
+                            <strong>Revision History:</strong>{" "}
+                            {kbDetail.revisions.length === 0 ? (
+                              <span>None</span>
+                            ) : (
+                              <ul style={{ margin: "4px 0 0", paddingLeft: "18px" }}>
+                                {kbDetail.revisions.map((rev) => (
+                                  <li key={rev.revision}>
+                                    rev {rev.revision} · {rev.change_reason} · pipeline:{" "}
+                                    <code>{rev.ingestion_pipeline_id || "legacy/manual"}</code> ·{" "}
+                                    {rev.document_count} doc(s) / {rev.chunk_count} chunk(s) ·{" "}
+                                    <code>{rev.manifest_hash.slice(0, 10)}</code> ·{" "}
+                                    {new Date(rev.created_at).toLocaleString()}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        </>
+                      ) : null}
                     </div>
                   )}
 
@@ -919,7 +1204,17 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
                                   <input
                                     type="checkbox"
                                     checked={checked}
-                                    disabled={!canDeleteDocs || isRunning || Boolean(busyKey)}
+                                    disabled={
+                                      !canDeleteDocs ||
+                                      Boolean(activeKb?.frozen) ||
+                                      isRunning ||
+                                      Boolean(busyKey)
+                                    }
+                                    title={
+                                      activeKb?.frozen
+                                        ? "Unfreeze this Knowledge Base before deleting documents"
+                                        : undefined
+                                    }
                                     onChange={() => toggleDocSelection(activeKey, doc.asset_id)}
                                   />
                                   <div className="rs-vs-doc-copy">
@@ -1052,7 +1347,14 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
                       <button
                         type="button"
                         className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm"
-                        disabled={!canListDocs || !canDeleteDocs || filteredDocs.length === 0}
+                        disabled={
+                          !canListDocs ||
+                          !canDeleteDocs ||
+                          Boolean(activeKb?.frozen) ||
+                          isRunning ||
+                          Boolean(busyKey) ||
+                          filteredDocs.length === 0
+                        }
                         onClick={() => toggleSelectAll(activeKey, filteredDocs)}
                       >
                         {allFilteredSelected ? "Unselect all" : "Select all"}
@@ -1065,7 +1367,13 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
                           Boolean(busyKey) ||
                           !activeIndex ||
                           !canDeleteDocs ||
+                          Boolean(activeKb?.frozen) ||
                           selectedDocs.length === 0
+                        }
+                        title={
+                          activeKb?.frozen
+                            ? "Unfreeze this Knowledge Base before deleting documents"
+                            : undefined
                         }
                         onClick={() =>
                           activeIndex &&
@@ -1085,7 +1393,17 @@ export const VectorStorageManager: React.FC<VectorStorageManagerProps> = ({
                     <button
                       type="button"
                       className="rs-theme-btn rs-theme-btn-danger rs-theme-btn-sm"
-                      disabled={isRunning || Boolean(busyKey) || backendIndices.length === 0}
+                      disabled={
+                        isRunning ||
+                        Boolean(busyKey) ||
+                        backendIndices.length === 0 ||
+                        backendHasFrozenKb
+                      }
+                      title={
+                        backendHasFrozenKb
+                          ? "One or more Knowledge Bases in this backend are frozen; unfreeze them before clearing"
+                          : undefined
+                      }
                       onClick={() =>
                         setConfirmAction({
                           kind: "clear_backend",

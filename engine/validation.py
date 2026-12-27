@@ -34,7 +34,14 @@ class GraphValidationError(Exception):
         )
 
 
-def validate_graph(graph: GraphDefinition, registry: NodeRegistry) -> None:
+def validate_graph(
+    graph: GraphDefinition,
+    registry: NodeRegistry,
+    *,
+    mode: str | None = None,
+    store: Any = None,
+    default_lancedb_uri: str | None = None,
+) -> None:
     """Validate *graph* against *registry*.
 
     Raises :class:`GraphValidationError` if any rule is violated.
@@ -127,8 +134,87 @@ def validate_graph(graph: GraphDefinition, registry: NodeRegistry) -> None:
     # --- 5. Pre-execution chunker config validation (Stage 3) -----------------
     _check_node_configs(graph, errors)
 
+    # --- 6. Strictly read-only, single-KB guard for query workflows -----------
+    if mode == "query":
+        _check_query_workflow_kb_rules(
+            graph, errors, store=store, default_lancedb_uri=default_lancedb_uri
+        )
+
     if errors:
         raise GraphValidationError(errors)
+
+
+def _node_kb_binding_key(
+    gnode: Any,
+    *,
+    store: Any = None,
+    default_lancedb_uri: str | None = None,
+) -> tuple[str, str] | None:
+    cfg = gnode.config if isinstance(gnode.config, dict) else {}
+    if bool(cfg.get("__bypass__", False)):
+        return None
+    kb_id = str(cfg.get("knowledge_base_id") or "").strip()
+    if kb_id:
+        if store is not None:
+            kb = store.get_knowledge_base(kb_id)
+            if kb is not None:
+                from engine.kb_locks import kb_lock_key
+
+                return (
+                    "binding",
+                    "::".join(kb_lock_key(kb["backend"], kb["uri"], kb["collection_name"])),
+                )
+        return ("kb", kb_id)
+    table_name = str(cfg.get("table_name") or "").strip()
+    if gnode.type == "bm25_retriever":
+        if not table_name:
+            return None
+        eff_name = table_name
+    elif gnode.type in ("vector_retriever", "lancedb_store"):
+        eff_name = table_name or "default_table"
+    else:
+        return None
+
+    from engine.kb_locks import kb_lock_key
+    from engine.paths import resolve_lancedb_uri
+
+    raw_uri = str(cfg.get("uri") or "").strip() or None
+    eff_uri = (
+        str(resolve_lancedb_uri(raw_uri, default_lancedb_uri=default_lancedb_uri))
+        if default_lancedb_uri is not None
+        else (raw_uri or "")
+    )
+    return ("binding", "::".join(kb_lock_key("lancedb", eff_uri, eff_name)))
+
+
+def _check_query_workflow_kb_rules(
+    graph: GraphDefinition,
+    errors: list[str],
+    *,
+    store: Any = None,
+    default_lancedb_uri: str | None = None,
+) -> None:
+    """Enforce read-only, single-Knowledge-Base semantics for ``mode='query'`` graphs."""
+    wired_chunks_targets = {e.target_node for e in graph.edges if e.target_port == "chunks"}
+    bindings: list[tuple[str, str, tuple[str, str]]] = []
+    for gnode in graph.nodes:
+        if gnode.type == "lancedb_store" and gnode.id in wired_chunks_targets:
+            errors.append(
+                f"Node '{gnode.id}': query workflows are strictly read-only and cannot write "
+                "chunks to a Knowledge Base. Move document ingestion to an Ingestion Pipeline."
+            )
+            continue
+        key = _node_kb_binding_key(gnode, store=store, default_lancedb_uri=default_lancedb_uri)
+        if key is not None:
+            bindings.append((gnode.id, gnode.type, key))
+
+    distinct_keys = {k for _, _, k in bindings}
+    if len(distinct_keys) > 1:
+        details = ", ".join(f"{nid} ({ntype} -> {k[1]})" for nid, ntype, k in bindings)
+        errors.append(
+            "Query workflows must consume a single Knowledge Base across all retrieval nodes, "
+            f"but found multiple targets: {details}."
+        )
 
 
 def _check_node_configs(graph: GraphDefinition, errors: list[str]) -> None:

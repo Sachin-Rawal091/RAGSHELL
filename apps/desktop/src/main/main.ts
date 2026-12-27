@@ -20,11 +20,14 @@ import {
 } from "./pathDialog";
 import {
   buildContentSecurityPolicy,
+  buildUnsavedDialogSpec,
   computeBootHmac,
   isAllowedNavigationUrl,
   parseEngineReadyLine,
   resolveAppProtocolAssetPath,
-  shouldAllowUnloadOnPrevent,
+  resolveUnloadDialogAction,
+  sanitizeUnsavedStateSnapshot,
+  type UnsavedStateSnapshot,
   verifyBootServerProof,
 } from "./securityUtils";
 import {
@@ -526,22 +529,36 @@ function createWindow() {
     }
   });
 
+  let latestUnsavedState: UnsavedStateSnapshot | null = null;
+  ipcMain.removeAllListeners("update-unsaved-state");
+  ipcMain.on("update-unsaved-state", (event, rawState) => {
+    if (!isAuthorizedIpcSender(event.sender, mainWindow, devServerUrl)) return;
+    const parsed = sanitizeUnsavedStateSnapshot(rawState);
+    latestUnsavedState =
+      parsed && (parsed.queryDirty || parsed.ingestionDirty) ? parsed : null;
+  });
+
   mainWindow.webContents.on("will-prevent-unload", (event) => {
     if (!mainWindow || mainWindow.isDestroyed()) {
       event.preventDefault();
       return;
     }
+    const spec = buildUnsavedDialogSpec(latestUnsavedState);
     const choice = dialog.showMessageBoxSync(mainWindow, {
       type: "warning",
-      buttons: ["Close Without Saving", "Stay & Keep Editing"],
-      defaultId: 1,
-      cancelId: 1,
-      title: "Unsaved Workflow Changes",
-      message: "You have unsaved workflow changes.",
-      detail: "Closing now will discard unsaved canvas edits. Do you want to close anyway?",
+      buttons: spec.buttons,
+      defaultId: spec.defaultId,
+      cancelId: spec.cancelId,
+      title: spec.title,
+      message: spec.message,
+      detail: spec.detail,
     });
-    if (shouldAllowUnloadOnPrevent(choice)) {
+    const action = resolveUnloadDialogAction(choice, spec.showReturnToBuilder);
+    if (action === "close") {
+      latestUnsavedState = null;
       event.preventDefault();
+    } else if (action === "return_to_builder") {
+      mainWindow.webContents.send("navigate-to-builder", spec.targetMode);
     }
   });
 

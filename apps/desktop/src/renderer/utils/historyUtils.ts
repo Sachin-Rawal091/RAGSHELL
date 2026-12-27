@@ -185,6 +185,33 @@ export function computeMultiModeDirty(input: MultiModeDirtyInput): boolean {
   return false;
 }
 
+export interface PerModeDirtyResult {
+  queryDirty: boolean;
+  ingestionDirty: boolean;
+  anyDirty: boolean;
+}
+
+export function computePerModeDirty(
+  input: MultiModeDirtyInput & { activeNameDirty?: boolean }
+): PerModeDirtyResult {
+  const { activeMode, activeSignature, inactiveSignature, savedSignatures, activeNameDirty } = input;
+  const activeBaseline = savedSignatures[activeMode];
+  const activeDirty =
+    Boolean(activeNameDirty) || Boolean(activeBaseline && activeSignature !== activeBaseline);
+  const inactiveMode = activeMode === "query" ? "ingestion" : "query";
+  const inactiveBaseline = savedSignatures[inactiveMode];
+  const inactiveDirty = Boolean(
+    inactiveBaseline && inactiveSignature !== null && inactiveSignature !== inactiveBaseline
+  );
+  const queryDirty = activeMode === "query" ? activeDirty : inactiveDirty;
+  const ingestionDirty = activeMode === "ingestion" ? activeDirty : inactiveDirty;
+  return {
+    queryDirty,
+    ingestionDirty,
+    anyDirty: queryDirty || ingestionDirty,
+  };
+}
+
 export interface HistoryEditMeta {
   nodeId: string;
   timestamp: number;

@@ -234,6 +234,68 @@ export interface IndexRecord {
   updated_at: string;
 }
 
+export interface KnowledgeBaseRevision {
+  kb_id: string;
+  revision: number;
+  manifest_hash: string;
+  ingestion_pipeline_id?: string | null;
+  embedding: {
+    provider?: string | null;
+    model?: string | null;
+    dimension?: number | null;
+    prefix_scheme?: string | null;
+    legacy?: boolean;
+  };
+  chunking: {
+    algo_version?: string | null;
+    method?: string | null;
+    chunk_size?: number | null;
+    chunk_overlap?: number | null;
+    length_unit?: string | null;
+    tiktoken_encoding?: string | null;
+    min_chunk_size?: number | null;
+    chunker_hash?: string | null;
+    legacy?: boolean;
+    parameters_unknown?: boolean;
+  };
+  documents: Array<{
+    asset_id: string;
+    file_name: string;
+    source: string;
+    chunk_count: number;
+    content_hash?: string | null;
+    is_unidentified?: boolean;
+  }>;
+  document_count: number;
+  chunk_count: number;
+  change_reason: string;
+  source_run_id?: string | null;
+  created_at: string;
+  revision_created?: boolean;
+}
+
+export interface KnowledgeBaseRecord {
+  id: string;
+  display_name: string;
+  description: string;
+  backend: string;
+  uri: string;
+  collection_name: string;
+  created_by_pipeline_id?: string | null;
+  active_revision: number;
+  frozen: boolean;
+  sync_status: "ok" | "needs_reconcile" | string;
+  last_sync_error?: string | null;
+  is_legacy?: boolean;
+  latest_manifest?: KnowledgeBaseRevision | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KnowledgeBaseDetailResponse extends KnowledgeBaseRecord {
+  revisions: KnowledgeBaseRevision[];
+}
+
 export interface EmbeddingModelPreset {
   id: string;
   dimension: number;
@@ -770,6 +832,7 @@ export interface ComparisonPreviewResponse {
   index_issues: string[];
   corpus_snapshot_consistent: boolean;
   corpus_snapshot_state: string;
+  comparison_scope?: "workflow_only" | "indexing_experiment" | string;
   snapshot_reasons: string[];
   snapshot_manifest_hash: string;
   alignment: WorkflowAlignmentPayload & { topology_diff?: TopologyDiff };
@@ -943,6 +1006,17 @@ export interface CaseVerdictDetail {
   threshold_judge: number;
 }
 
+export interface RetrievalVerdictDetail {
+  status: "decided" | "tie" | "blocked" | "not_available";
+  winner: "a" | "b" | "tie" | "inconclusive" | null;
+  metrics_won: { a: number; b: number; tie: number };
+  metrics_total: number;
+  chunk_count_a?: number | null;
+  chunk_count_b?: number | null;
+  deadband: number;
+  reason: string;
+}
+
 export interface ComparisonVerdictSummary {
   verdict_version?: string;
   winner: "a" | "b" | "inconclusive";
@@ -950,6 +1024,7 @@ export interface ComparisonVerdictSummary {
   verdicts?: {
     deterministic: QualityVerdictDetail;
     llm_judge: QualityVerdictDetail;
+    retrieval?: RetrievalVerdictDetail;
   };
   recommendation?: RecommendationDetail;
   case_verdicts?: Record<string, CaseVerdictDetail>;
@@ -1044,6 +1119,7 @@ export interface ComparisonDetail {
   index_compatibility: string;
   corpus_snapshot_consistent: boolean;
   corpus_snapshot_state: string;
+  comparison_scope?: "workflow_only" | "indexing_experiment" | string;
   snapshot_policy: string;
   has_side_effects: boolean;
   alignment: WorkflowAlignmentPayload & { topology_diff?: TopologyDiff };
@@ -1065,6 +1141,7 @@ export interface ComparisonListItem {
   index_compatibility: string;
   corpus_snapshot_consistent: boolean;
   corpus_snapshot_state: string;
+  comparison_scope?: "workflow_only" | "indexing_experiment" | string;
   snapshot_policy: string;
   summary?: ComparisonVerdictSummary | null;
   error?: string | null;

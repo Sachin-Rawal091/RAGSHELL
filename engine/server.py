@@ -52,6 +52,7 @@ from engine.events import RunEvent
 from engine.executor import Executor
 from engine.graph import GraphDefinition, compute_downstream_nodes
 from engine.graph_transform import GraphTransformError, SwapOperation
+from engine.kb_locks import get_kb_mutation_lock
 from engine.logging_config import register_runtime_secret_provider
 from engine.manifest import NodeManifest
 from engine.paths import (
@@ -149,9 +150,19 @@ class RunRequest(BaseModel):
     inputs: dict[str, Any] = Field(default_factory=dict)
     workflow_id: str | None = None
     run_id: str | None = None
+    mode: str | None = None
     wait: bool = True
     from_node_id: str | None = None
     bypass_cache: bool = False
+
+
+class KnowledgeBasePatchRequest(BaseModel):
+    display_name: str | None = Field(default=None, max_length=120)
+    description: str | None = Field(default=None, max_length=500)
+
+
+class KnowledgeBaseFreezeRequest(BaseModel):
+    frozen: bool
 
 
 def compute_run_request_fingerprint(payload: RunRequest) -> str:
@@ -1111,15 +1122,27 @@ def create_app(
         capability: str,
         method: str = "",
     ) -> tuple[str, dict[str, Any] | None, Any, str, bool]:
-        """Validate collection ID, resolve backend + URI, check capability, check local dir."""
+        """Validate collection ID, resolve backend + URI, check capability, check local dir.
+
+        Honors explicit caller ``backend``/``uri`` first so cross-backend or cross-URI
+        collections sharing the same ``collection_name`` never misroute onto another KB.
+        """
         clean_name = _validate_id_or_400(collection_name, label="collection_name")
-        rec = app.state.store.get_index_record(clean_name)
-        target_backend_id = (rec.get("backend") if rec else None) or backend
-        target_uri = (rec.get("uri") if rec else None) or uri
+        has_explicit_scope = bool((backend and backend.strip()) or (uri and uri.strip()))
+        fallback_rec = None if has_explicit_scope else app.state.store.get_index_record(clean_name)
+        target_backend_id = (backend.strip() if backend and backend.strip() else None) or (
+            fallback_rec.get("backend") if fallback_rec else None
+        )
+        target_uri = (uri.strip() if uri and uri.strip() else None) or (
+            fallback_rec.get("uri") if fallback_rec else None
+        )
         adapter, canon_uri = _resolve_backend_and_uri(
             backend_id=target_backend_id, raw_uri=target_uri
         )
         _assert_capability_or_501(adapter, capability)
+        rec = app.state.store.get_index_record_by_binding(
+            adapter.backend_id, canon_uri, clean_name
+        )
         local_dir_exists = (not adapter.capabilities.requires_local_uri) or Path(
             canon_uri
         ).is_dir()
@@ -1235,6 +1258,334 @@ def create_app(
             "truncated": bool(truncated),
         }
 
+    def _raise_if_kb_frozen_409(backend: str, canon_uri: str, coll_name: str) -> None:
+        kb = app.state.store.get_knowledge_base_by_binding(backend, canon_uri, coll_name)
+        if kb is not None and kb.get("frozen"):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Knowledge Base '{kb['display_name']}' is frozen "
+                    f"(rev {kb['active_revision']}). Unfreeze it before modifying or deleting."
+                ),
+            )
+
+    async def _docs_manifest_for_store(
+        store_obj: Any, *, collection_name: str
+    ) -> list[dict[str, Any]]:
+        if not hasattr(store_obj, "list_documents"):
+            return []
+        try:
+            docs, _, _, truncated = await store_obj.list_documents(max_scan=None)
+        except TypeError:
+            # Support pluggable custom store adapters whose signature lacks max_scan.
+            docs, _, _, truncated = await store_obj.list_documents()
+        if truncated:
+            raise RuntimeError(
+                f"Document manifest scan for '{collection_name}' was truncated; "
+                "refusing to persist an incomplete manifest."
+            )
+        return [
+            {
+                "asset_id": d.asset_id,
+                "file_name": d.file_name,
+                "source": d.source,
+                "chunk_count": int(d.chunk_count),
+                "content_hash": None if d.is_unidentified else d.asset_id,
+                "is_unidentified": bool(d.is_unidentified),
+            }
+            for d in docs
+        ]
+
+    async def _sample_chunker_config(store_obj: Any) -> dict[str, Any] | None:
+        fn = getattr(store_obj, "sample_chunker_config_sync", None)
+        if not callable(fn):
+            return None
+        try:
+            return await asyncio.to_thread(fn)
+        except Exception as exc:
+            logger.debug("Could not sample chunker_config from store: %s", exc)
+            return None
+
+    def _sync_kb_revision_after_mutation(
+        *,
+        backend: str,
+        canon_uri: str,
+        coll_name: str,
+        rec: dict[str, Any] | None,
+        document_count: int,
+        chunk_count: int,
+        dimension: int,
+        documents: list[dict[str, Any]],
+        change_reason: str,
+        sampled_chunker_config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        kb = app.state.store.ensure_knowledge_base(
+            backend,
+            canon_uri,
+            coll_name,
+            display_name=coll_name,
+            created_by_pipeline_id=None,
+        )
+        prior = app.state.store.get_latest_knowledge_base_revision(kb["id"])
+        rec_is_legacy = str((rec or {}).get("status") or "") == "legacy"
+        if prior is not None:
+            embedding = dict(prior.get("embedding") or {})
+            chunking = dict(prior.get("chunking") or {})
+            if dimension and not embedding.get("dimension"):
+                embedding["dimension"] = int(dimension)
+            if chunking.get("parameters_unknown") and sampled_chunker_config is not None:
+                chunking = dict(sampled_chunker_config)
+        else:
+            raw_model = str((rec or {}).get("embedder_model") or "").strip()
+            known_model = raw_model if raw_model and raw_model.lower() != "unknown" else None
+            raw_prefix = str((rec or {}).get("prefix_scheme") or "").strip()
+            raw_chunker = str((rec or {}).get("chunker_hash") or "").strip()
+            is_legacy_emb = rec_is_legacy or known_model is None
+            embedding = {
+                "provider": None,
+                "model": known_model,
+                "dimension": int(dimension or (rec or {}).get("dimension") or 0) or None,
+                "prefix_scheme": raw_prefix if not is_legacy_emb else (raw_prefix or None),
+                **({"legacy": True} if is_legacy_emb else {}),
+            }
+            if sampled_chunker_config is not None:
+                chunking = dict(sampled_chunker_config)
+            elif rec_is_legacy or not raw_chunker:
+                chunking = {
+                    "legacy": True,
+                    "chunker_hash": raw_chunker or None,
+                    "parameters_unknown": True,
+                }
+            else:
+                chunking = {
+                    "chunker_hash": raw_chunker,
+                    "parameters_unknown": True,
+                }
+        return app.state.store.record_knowledge_base_revision(
+            kb["id"],
+            ingestion_pipeline_id=None,
+            embedding=embedding,
+            chunking=chunking,
+            documents=documents,
+            document_count=document_count,
+            chunk_count=chunk_count,
+            change_reason=change_reason,
+            source_run_id=None,
+        )
+
+    async def _reconcile_index_locked(
+        clean_name: str,
+        rec: dict[str, Any] | None,
+        adapter: Any,
+        canon_uri: str,
+        dir_ok: bool,
+    ) -> Any:
+        kb = app.state.store.get_knowledge_base_by_binding(
+            adapter.backend_id, canon_uri, clean_name
+        )
+        if not dir_ok:
+            if kb is not None and kb.get("frozen"):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Knowledge Base '{kb['display_name']}' is frozen "
+                        f"(rev {kb['active_revision']}) and its storage directory is missing. "
+                        "Restore the storage path or explicitly unfreeze before removing."
+                    ),
+                )
+            deleted_rec = app.state.store.delete_index_record(clean_name) if rec else False
+            if kb is not None:
+                app.state.store.delete_knowledge_base_if_empty(kb["id"])
+            _invalidate_vector_cache()
+            return {
+                "status": "reconciled",
+                "action": "removed_missing_or_empty",
+                "collection_name": clean_name,
+                "backend": adapter.backend_id,
+                "uri": canon_uri,
+                "dropped_collection": False,
+                "deleted_record": deleted_rec,
+                "document_count": 0,
+                "chunk_count": 0,
+            }
+        store_obj = adapter.open_store(canon_uri, clean_name)
+        _assert_capability_or_501(adapter, "reconcile", store=store_obj, method="stats")
+        live_stats = await store_obj.stats()
+
+        if not live_stats.table_exists or live_stats.chunk_count == 0:
+            if kb is not None and kb.get("frozen"):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Knowledge Base '{kb['display_name']}' is frozen "
+                        f"(rev {kb['active_revision']}) and appears missing or empty on disk. "
+                        "Unfreeze it explicitly before dropping or deleting revision history."
+                    ),
+                )
+            dropped = False
+            if live_stats.table_exists and adapter.capabilities.drop_collection:
+                dropped = await adapter.drop_collection(canon_uri, clean_name)
+            deleted_rec = app.state.store.delete_index_record(clean_name) if rec else False
+            if kb is not None:
+                app.state.store.delete_knowledge_base_if_empty(kb["id"])
+            _invalidate_vector_cache()
+            return {
+                "status": "reconciled",
+                "action": "removed_missing_or_empty",
+                "collection_name": clean_name,
+                "backend": adapter.backend_id,
+                "uri": canon_uri,
+                "dropped_collection": dropped,
+                "deleted_record": deleted_rec,
+                "document_count": 0,
+                "chunk_count": 0,
+            }
+
+        try:
+            if rec is not None:
+                app.state.store.update_index_counts(
+                    clean_name,
+                    document_count=live_stats.document_count,
+                    chunk_count=live_stats.chunk_count,
+                    status=_effective_status_after_sync(rec),
+                )
+                action = "updated_counts"
+            else:
+                app.state.store.save_index_record(
+                    collection_name=clean_name,
+                    embedder_model="unknown",
+                    dimension=live_stats.dimension,
+                    chunker_hash="",
+                    status="legacy",
+                    document_count=live_stats.document_count,
+                    chunk_count=live_stats.chunk_count,
+                    uri=canon_uri,
+                    backend=adapter.backend_id,
+                )
+                rec = app.state.store.get_index_record_by_binding(
+                    adapter.backend_id, canon_uri, clean_name
+                )
+                action = "registered_unregistered"
+
+            docs_manifest = await _docs_manifest_for_store(store_obj, collection_name=clean_name)
+            sampled_chunker = await _sample_chunker_config(store_obj)
+            rev = _sync_kb_revision_after_mutation(
+                backend=adapter.backend_id,
+                canon_uri=canon_uri,
+                coll_name=clean_name,
+                rec=rec,
+                document_count=live_stats.document_count,
+                chunk_count=live_stats.chunk_count,
+                dimension=live_stats.dimension,
+                documents=docs_manifest,
+                change_reason="reconcile",
+                sampled_chunker_config=sampled_chunker,
+            )
+        except Exception as exc:
+            if kb is not None:
+                try:
+                    app.state.store.set_knowledge_base_sync_status(
+                        kb["id"], sync_status="needs_reconcile", last_sync_error=str(exc)
+                    )
+                except Exception:
+                    pass
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "success": False,
+                    "status": "error",
+                    "sync_status": "partial_failure",
+                    "sync_error": str(exc),
+                    "collection_name": clean_name,
+                    "backend": adapter.backend_id,
+                    "uri": canon_uri,
+                    "kb_id": kb["id"] if kb else None,
+                    "document_count": live_stats.document_count,
+                    "chunk_count": live_stats.chunk_count,
+                    "reconcile_available": bool(adapter.capabilities.reconcile),
+                },
+            )
+        _invalidate_vector_cache()
+        return {
+            "status": "reconciled",
+            "action": action,
+            "collection_name": clean_name,
+            "backend": adapter.backend_id,
+            "uri": canon_uri,
+            "kb_id": rev["kb_id"],
+            "revision": rev["revision"],
+            "revision_created": bool(rev.get("revision_created", False)),
+            "document_count": live_stats.document_count,
+            "chunk_count": live_stats.chunk_count,
+            "unidentified_chunk_count": live_stats.unidentified_chunk_count,
+        }
+
+    @app.get("/knowledge-bases", dependencies=[Depends(verify_token)])
+    async def list_knowledge_bases_route() -> list[dict[str, Any]]:
+        app.state.store.sync_legacy_knowledge_bases(app.state.default_lancedb_uri)
+        return app.state.store.list_knowledge_bases()
+
+    @app.get("/knowledge-bases/{kb_id}", dependencies=[Depends(verify_token)])
+    async def get_knowledge_base_route(kb_id: str) -> dict[str, Any]:
+        app.state.store.sync_legacy_knowledge_bases(app.state.default_lancedb_uri)
+        kb = app.state.store.get_knowledge_base(kb_id)
+        if kb is None:
+            raise HTTPException(status_code=404, detail=f"Knowledge Base '{kb_id}' not found.")
+        revisions = app.state.store.list_knowledge_base_revisions(kb_id)
+        kb["revisions"] = revisions
+        kb["latest_manifest"] = revisions[0] if revisions else None
+        kb["is_legacy"] = bool(
+            kb["latest_manifest"]
+            and isinstance(kb["latest_manifest"].get("chunking"), dict)
+            and kb["latest_manifest"]["chunking"].get("legacy") is True
+        )
+        return kb
+
+    @app.patch("/knowledge-bases/{kb_id}", dependencies=[Depends(verify_token)])
+    async def patch_knowledge_base_route(
+        kb_id: str, payload: KnowledgeBasePatchRequest
+    ) -> dict[str, Any]:
+        try:
+            updated = app.state.store.update_knowledge_base(
+                kb_id,
+                display_name=payload.display_name,
+                description=payload.description,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Knowledge Base '{kb_id}' not found.")
+        return updated
+
+    @app.post("/knowledge-bases/{kb_id}/freeze", dependencies=[Depends(verify_token)])
+    async def freeze_knowledge_base_route(
+        kb_id: str, payload: KnowledgeBaseFreezeRequest
+    ) -> dict[str, Any]:
+        kb = app.state.store.get_knowledge_base(kb_id)
+        if kb is None:
+            raise HTTPException(status_code=404, detail=f"Knowledge Base '{kb_id}' not found.")
+        async with get_kb_mutation_lock(kb["backend"], kb["uri"], kb["collection_name"]):
+            updated = app.state.store.update_knowledge_base(kb_id, frozen=payload.frozen)
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Knowledge Base '{kb_id}' not found.")
+        return updated
+
+    @app.post("/knowledge-bases/{kb_id}/reconcile", dependencies=[Depends(verify_token)])
+    async def reconcile_knowledge_base_route(kb_id: str) -> dict[str, Any]:
+        kb = app.state.store.get_knowledge_base(kb_id)
+        if kb is None:
+            raise HTTPException(status_code=404, detail=f"Knowledge Base '{kb_id}' not found.")
+        async with app.state.vector_mutation_lock:
+            _assert_no_active_vector_consumers()
+            clean_name, rec, adapter, canon_uri, dir_ok = _resolve_index_target(
+                kb["collection_name"],
+                backend=kb["backend"],
+                uri=kb["uri"],
+                capability="reconcile",
+            )
+            async with get_kb_mutation_lock(adapter.backend_id, canon_uri, clean_name):
+                return await _reconcile_index_locked(clean_name, rec, adapter, canon_uri, dir_ok)
+
     @app.post(
         "/indices/{collection_name}/documents/delete",
         dependencies=[Depends(verify_token)],
@@ -1259,75 +1610,105 @@ def create_app(
                 uri=uri,
                 capability="delete_documents",
             )
-            if not dir_ok:
-                raise HTTPException(
-                    status_code=404,
-                    detail=(
-                        f"Backing collection '{clean_name}' is missing on disk. "
-                        "Use reconcile to remove the orphaned index record."
-                    ),
-                )
-            store_obj = adapter.open_store(canon_uri, clean_name)
-            _assert_capability_or_501(
-                adapter, "delete_documents", store=store_obj, method="delete_documents"
-            )
-            existing_colls = await asyncio.to_thread(adapter.list_collections, canon_uri)
-            if clean_name not in existing_colls:
-                raise HTTPException(
-                    status_code=404,
-                    detail=(
-                        f"Backing collection '{clean_name}' is missing. "
-                        "Use reconcile to remove the orphaned index record."
-                    ),
-                )
-            del_res = await store_obj.delete_documents(clean_ids)
-            _invalidate_vector_cache()
-
-            deleted_record = False
-            try:
-                if del_res.dropped_collection or not del_res.stats.table_exists:
-                    if rec is not None:
-                        deleted_record = app.state.store.delete_index_record(clean_name)
-                elif rec is not None:
-                    app.state.store.update_index_counts(
-                        clean_name,
-                        document_count=del_res.stats.document_count,
-                        chunk_count=del_res.stats.chunk_count,
-                        status=_effective_status_after_sync(rec),
+            async with get_kb_mutation_lock(adapter.backend_id, canon_uri, clean_name):
+                _raise_if_kb_frozen_409(adapter.backend_id, canon_uri, clean_name)
+                if not dir_ok:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=(
+                            f"Backing collection '{clean_name}' is missing on disk. "
+                            "Use reconcile to remove the orphaned index record."
+                        ),
                     )
-            except Exception as exc:
-                return JSONResponse(
-                    status_code=500,
-                    content={
-                        "success": False,
-                        "collection_name": clean_name,
-                        "backend": adapter.backend_id,
-                        "uri": canon_uri,
-                        "deleted_chunks": del_res.deleted_chunks,
-                        "remaining_chunks": del_res.remaining_chunks,
-                        "remaining_documents": del_res.remaining_documents,
-                        "remaining_unidentified_chunks": del_res.remaining_unidentified_chunks,
-                        "dropped_collection": del_res.dropped_collection,
-                        "deleted_record": deleted_record,
-                        "sync_status": "partial_failure",
-                        "sync_error": str(exc),
-                        "reconcile_available": bool(adapter.capabilities.reconcile),
-                    },
+                store_obj = adapter.open_store(canon_uri, clean_name)
+                _assert_capability_or_501(
+                    adapter, "delete_documents", store=store_obj, method="delete_documents"
                 )
+                existing_colls = await asyncio.to_thread(adapter.list_collections, canon_uri)
+                if clean_name not in existing_colls:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=(
+                            f"Backing collection '{clean_name}' is missing. "
+                            "Use reconcile to remove the orphaned index record."
+                        ),
+                    )
+                del_res = await store_obj.delete_documents(clean_ids)
+                _invalidate_vector_cache()
 
-            return {
-                "success": True,
-                "collection_name": clean_name,
-                "backend": adapter.backend_id,
-                "uri": canon_uri,
-                "deleted_chunks": del_res.deleted_chunks,
-                "remaining_chunks": del_res.remaining_chunks,
-                "remaining_documents": del_res.remaining_documents,
-                "remaining_unidentified_chunks": del_res.remaining_unidentified_chunks,
-                "dropped_collection": del_res.dropped_collection,
-                "deleted_record": deleted_record,
-                "sync_status": "ok",
-            }
+                deleted_record = False
+                kb = app.state.store.get_knowledge_base_by_binding(
+                    adapter.backend_id, canon_uri, clean_name
+                )
+                try:
+                    if del_res.dropped_collection or not del_res.stats.table_exists:
+                        if rec is not None:
+                            deleted_record = app.state.store.delete_index_record(clean_name)
+                        if kb is not None:
+                            app.state.store.delete_knowledge_base_if_empty(kb["id"])
+                    elif rec is not None or kb is not None:
+                        if rec is not None:
+                            app.state.store.update_index_counts(
+                                clean_name,
+                                document_count=del_res.stats.document_count,
+                                chunk_count=del_res.stats.chunk_count,
+                                status=_effective_status_after_sync(rec),
+                            )
+                        if del_res.deleted_chunks > 0:
+                            docs_manifest = await _docs_manifest_for_store(
+                                store_obj, collection_name=clean_name
+                            )
+                            _sync_kb_revision_after_mutation(
+                                backend=adapter.backend_id,
+                                canon_uri=canon_uri,
+                                coll_name=clean_name,
+                                rec=rec,
+                                document_count=del_res.stats.document_count,
+                                chunk_count=del_res.stats.chunk_count,
+                                dimension=del_res.stats.dimension,
+                                documents=docs_manifest,
+                                change_reason="delete_documents",
+                            )
+                except Exception as exc:
+                    if kb is not None:
+                        try:
+                            app.state.store.set_knowledge_base_sync_status(
+                                kb["id"], sync_status="needs_reconcile", last_sync_error=str(exc)
+                            )
+                        except Exception:
+                            pass
+                    return JSONResponse(
+                        status_code=500,
+                        content={
+                            "success": False,
+                            "collection_name": clean_name,
+                            "backend": adapter.backend_id,
+                            "uri": canon_uri,
+                            "deleted_chunks": del_res.deleted_chunks,
+                            "remaining_chunks": del_res.remaining_chunks,
+                            "remaining_documents": del_res.remaining_documents,
+                            "remaining_unidentified_chunks": del_res.remaining_unidentified_chunks,
+                            "dropped_collection": del_res.dropped_collection,
+                            "deleted_record": deleted_record,
+                            "sync_status": "partial_failure",
+                            "sync_error": str(exc),
+                            "reconcile_available": bool(adapter.capabilities.reconcile),
+                        },
+                    )
+
+                return {
+                    "success": True,
+                    "collection_name": clean_name,
+                    "backend": adapter.backend_id,
+                    "uri": canon_uri,
+                    "deleted_chunks": del_res.deleted_chunks,
+                    "remaining_chunks": del_res.remaining_chunks,
+                    "remaining_documents": del_res.remaining_documents,
+                    "remaining_unidentified_chunks": del_res.remaining_unidentified_chunks,
+                    "dropped_collection": del_res.dropped_collection,
+                    "deleted_record": deleted_record,
+                    "sync_status": "ok",
+                }
 
     @app.post(
         "/indices/{collection_name}/reconcile",
@@ -1346,74 +1727,8 @@ def create_app(
                 uri=uri,
                 capability="reconcile",
             )
-            if not dir_ok:
-                deleted_rec = app.state.store.delete_index_record(clean_name) if rec else False
-                _invalidate_vector_cache()
-                return {
-                    "status": "reconciled",
-                    "action": "removed_missing_or_empty",
-                    "collection_name": clean_name,
-                    "backend": adapter.backend_id,
-                    "uri": canon_uri,
-                    "dropped_collection": False,
-                    "deleted_record": deleted_rec,
-                    "document_count": 0,
-                    "chunk_count": 0,
-                }
-            store_obj = adapter.open_store(canon_uri, clean_name)
-            _assert_capability_or_501(adapter, "reconcile", store=store_obj, method="stats")
-            live_stats = await store_obj.stats()
-
-            if not live_stats.table_exists or live_stats.chunk_count == 0:
-                dropped = False
-                if live_stats.table_exists and adapter.capabilities.drop_collection:
-                    dropped = await adapter.drop_collection(canon_uri, clean_name)
-                deleted_rec = app.state.store.delete_index_record(clean_name) if rec else False
-                _invalidate_vector_cache()
-                return {
-                    "status": "reconciled",
-                    "action": "removed_missing_or_empty",
-                    "collection_name": clean_name,
-                    "backend": adapter.backend_id,
-                    "uri": canon_uri,
-                    "dropped_collection": dropped,
-                    "deleted_record": deleted_rec,
-                    "document_count": 0,
-                    "chunk_count": 0,
-                }
-
-            if rec is not None:
-                app.state.store.update_index_counts(
-                    clean_name,
-                    document_count=live_stats.document_count,
-                    chunk_count=live_stats.chunk_count,
-                    status=_effective_status_after_sync(rec),
-                )
-                action = "updated_counts"
-            else:
-                app.state.store.save_index_record(
-                    collection_name=clean_name,
-                    embedder_model="unknown",
-                    dimension=live_stats.dimension,
-                    chunker_hash="",
-                    status="legacy",
-                    document_count=live_stats.document_count,
-                    chunk_count=live_stats.chunk_count,
-                    uri=canon_uri,
-                    backend=adapter.backend_id,
-                )
-                action = "registered_unregistered"
-            _invalidate_vector_cache()
-            return {
-                "status": "reconciled",
-                "action": action,
-                "collection_name": clean_name,
-                "backend": adapter.backend_id,
-                "uri": canon_uri,
-                "document_count": live_stats.document_count,
-                "chunk_count": live_stats.chunk_count,
-                "unidentified_chunk_count": live_stats.unidentified_chunk_count,
-            }
+            async with get_kb_mutation_lock(adapter.backend_id, canon_uri, clean_name):
+                return await _reconcile_index_locked(clean_name, rec, adapter, canon_uri, dir_ok)
 
     @app.delete("/indices/{collection_name}", dependencies=[Depends(verify_token)])
     async def delete_index(
@@ -1429,40 +1744,69 @@ def create_app(
                 uri=uri,
                 capability="drop_collection",
             )
+            async with get_kb_mutation_lock(adapter.backend_id, canon_uri, clean_name):
+                _raise_if_kb_frozen_409(adapter.backend_id, canon_uri, clean_name)
 
-            dropped_table = False
-            if dir_ok:
-                dropped_table = await adapter.drop_collection(canon_uri, clean_name)
-            _invalidate_vector_cache()
+                dropped_table = False
+                if dir_ok:
+                    try:
+                        dropped_table = await adapter.drop_collection(canon_uri, clean_name)
+                    except Exception as exc:
+                        return JSONResponse(
+                            status_code=500,
+                            content={
+                                "success": False,
+                                "collection_name": clean_name,
+                                "backend": adapter.backend_id,
+                                "uri": canon_uri,
+                                "dropped_collection": False,
+                                "sync_status": "partial_failure",
+                                "sync_error": f"Vector drop failed: {exc}",
+                                "reconcile_available": bool(adapter.capabilities.reconcile),
+                            },
+                        )
+                _invalidate_vector_cache()
 
-            try:
-                deleted_record = (
-                    app.state.store.delete_index_record(clean_name) if existing else False
+                kb = app.state.store.get_knowledge_base_by_binding(
+                    adapter.backend_id, canon_uri, clean_name
                 )
-            except Exception as exc:
-                return JSONResponse(
-                    status_code=500,
-                    content={
-                        "success": False,
-                        "collection_name": clean_name,
-                        "backend": adapter.backend_id,
-                        "uri": canon_uri,
-                        "dropped_collection": dropped_table,
-                        "sync_status": "partial_failure",
-                        "sync_error": str(exc),
-                        "reconcile_available": bool(adapter.capabilities.reconcile),
-                    },
-                )
+                try:
+                    deleted_record = (
+                        app.state.store.delete_index_record(clean_name) if existing else False
+                    )
+                    if kb is not None:
+                        app.state.store.delete_knowledge_base_if_empty(kb["id"])
+                except Exception as exc:
+                    if kb is not None:
+                        try:
+                            app.state.store.set_knowledge_base_sync_status(
+                                kb["id"], sync_status="needs_reconcile", last_sync_error=str(exc)
+                            )
+                        except Exception:
+                            pass
+                    return JSONResponse(
+                        status_code=500,
+                        content={
+                            "success": False,
+                            "collection_name": clean_name,
+                            "backend": adapter.backend_id,
+                            "uri": canon_uri,
+                            "dropped_collection": dropped_table,
+                            "sync_status": "partial_failure",
+                            "sync_error": str(exc),
+                            "reconcile_available": bool(adapter.capabilities.reconcile),
+                        },
+                    )
 
-            return {
-                "success": bool(deleted_record or dropped_table),
-                "collection_name": clean_name,
-                "backend": adapter.backend_id,
-                "uri": canon_uri,
-                "dropped_collection": dropped_table,
-                "deleted_record": deleted_record,
-                "sync_status": "ok",
-            }
+                return {
+                    "success": bool(deleted_record or dropped_table),
+                    "collection_name": clean_name,
+                    "backend": adapter.backend_id,
+                    "uri": canon_uri,
+                    "dropped_collection": dropped_table,
+                    "deleted_record": deleted_record,
+                    "sync_status": "ok",
+                }
 
     @app.post("/indices/clear", dependencies=[Depends(verify_token)])
     async def clear_vector_stores(payload: ClearVectorStoresRequest) -> Any:
@@ -1602,48 +1946,79 @@ def create_app(
                         }
                     )
                     continue
-                dropped = False
-                try:
-                    if not adapter.capabilities.requires_local_uri or Path(canon_uri).is_dir():
-                        dropped = await adapter.drop_collection(canon_uri, coll_name)
-                except Exception as exc:
-                    partial_failures.append(
-                        {
-                            "collection_name": coll_name,
-                            "backend": bid,
-                            "uri": canon_uri,
-                            "error": f"Vector drop failed: {exc}",
-                        }
-                    )
-                    continue
-
-                rec_deleted = False
-                if rec is not None:
+                async with get_kb_mutation_lock(bid, canon_uri, coll_name):
+                    kb = app.state.store.get_knowledge_base_by_binding(bid, canon_uri, coll_name)
+                    if kb is not None and kb.get("frozen"):
+                        partial_failures.append(
+                            {
+                                "collection_name": coll_name,
+                                "backend": bid,
+                                "uri": canon_uri,
+                                "error": (
+                                    f"Knowledge Base '{kb['display_name']}' is frozen "
+                                    f"(rev {kb['active_revision']}). Unfreeze it before clearing."
+                                ),
+                            }
+                        )
+                        continue
+                    dropped = False
                     try:
-                        rec_deleted = app.state.store.delete_index_record(coll_name)
-                        if rec_deleted:
-                            deleted_records += 1
+                        if not adapter.capabilities.requires_local_uri or Path(canon_uri).is_dir():
+                            dropped = await adapter.drop_collection(canon_uri, coll_name)
                     except Exception as exc:
                         partial_failures.append(
                             {
                                 "collection_name": coll_name,
                                 "backend": bid,
                                 "uri": canon_uri,
-                                "dropped_collection": dropped,
-                                "error": f"SQLite sync failed after vector drop: {exc}",
+                                "error": f"Vector drop failed: {exc}",
                             }
                         )
                         continue
-                cleared.append(
-                    {
-                        "collection_name": coll_name,
-                        "backend": bid,
-                        "uri": canon_uri,
-                        "record_state": "registered" if rec is not None else "unregistered",
-                        "dropped_collection": dropped,
-                        "deleted_record": rec_deleted,
-                    }
-                )
+
+                    rec_deleted = False
+                    if rec is not None:
+                        try:
+                            rec_deleted = app.state.store.delete_index_record(coll_name)
+                            if rec_deleted:
+                                deleted_records += 1
+                            if kb is not None:
+                                app.state.store.delete_knowledge_base_if_empty(kb["id"])
+                        except Exception as exc:
+                            partial_failures.append(
+                                {
+                                    "collection_name": coll_name,
+                                    "backend": bid,
+                                    "uri": canon_uri,
+                                    "dropped_collection": dropped,
+                                    "error": f"SQLite sync failed after vector drop: {exc}",
+                                }
+                            )
+                            continue
+                    elif kb is not None:
+                        try:
+                            app.state.store.delete_knowledge_base_if_empty(kb["id"])
+                        except Exception as exc:
+                            partial_failures.append(
+                                {
+                                    "collection_name": coll_name,
+                                    "backend": bid,
+                                    "uri": canon_uri,
+                                    "dropped_collection": dropped,
+                                    "error": f"SQLite KB sync failed after vector drop: {exc}",
+                                }
+                            )
+                            continue
+                    cleared.append(
+                        {
+                            "collection_name": coll_name,
+                            "backend": bid,
+                            "uri": canon_uri,
+                            "record_state": "registered" if rec is not None else "unregistered",
+                            "dropped_collection": dropped,
+                            "deleted_record": rec_deleted,
+                        }
+                    )
 
             _invalidate_vector_cache()
             has_failures = len(partial_failures) > 0
@@ -2627,12 +3002,40 @@ def create_app(
             except Exception:
                 pass
 
+    def _kb_sync_error_response(run_id_val: str, exc: Exception) -> JSONResponse:
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": str(exc),
+                "run_id": run_id_val,
+                "status": "error",
+                "sync_status": "needs_reconcile",
+                "sync_error": getattr(exc, "sync_error", str(exc)),
+                "kb_id": getattr(exc, "kb_id", None),
+                "collection_name": getattr(exc, "collection_name", None),
+                "actual_document_count": getattr(exc, "actual_document_count", None),
+                "actual_chunk_count": getattr(exc, "actual_chunk_count", None),
+                "reconcile_available": True,
+            },
+        )
+
     @app.post("/runs", dependencies=[Depends(verify_token)])
     async def start_run(payload: RunRequest) -> dict[str, Any]:
         from engine.validation import GraphValidationError, validate_graph
 
+        effective_mode = payload.mode
+        if not effective_mode and payload.workflow_id:
+            wf_row = app.state.store.get_workflow(payload.workflow_id)
+            if wf_row is not None:
+                effective_mode = str(wf_row.get("mode") or "") or None
         try:
-            validate_graph(payload.graph, app.state.registry)
+            validate_graph(
+                payload.graph,
+                app.state.registry,
+                mode=effective_mode,
+                store=app.state.store,
+                default_lancedb_uri=app.state.default_lancedb_uri,
+            )
         except GraphValidationError as exc:
             logger.warning("POST /runs rejected (400): %s", exc)
             raise HTTPException(status_code=400, detail=str(exc))
@@ -2743,6 +3146,10 @@ def create_app(
                 except asyncio.CancelledError:
                     raise HTTPException(status_code=499, detail="Run cancelled")
                 except Exception as exc:
+                    from nodes.vector_store import KnowledgeBaseSyncError
+
+                    if isinstance(exc, KnowledgeBaseSyncError):
+                        return _kb_sync_error_response(run_id, exc)  # type: ignore[return-value]
                     raise HTTPException(status_code=400, detail=str(exc))
             if existing_db_status == "cancelled":
                 raise HTTPException(status_code=499, detail="Run cancelled")
@@ -2769,6 +3176,10 @@ def create_app(
         except asyncio.CancelledError:
             raise HTTPException(status_code=499, detail="Run cancelled")
         except Exception as exc:
+            from nodes.vector_store import KnowledgeBaseSyncError
+
+            if isinstance(exc, KnowledgeBaseSyncError):
+                return _kb_sync_error_response(run_id, exc)  # type: ignore[return-value]
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/runs", dependencies=[Depends(verify_token)])
@@ -2983,8 +3394,19 @@ def create_app(
                 f"Comparison used alignment version '{stored_av}' "
                 f"(current engine is '{ALIGNMENT_VERSION}')."
             )
+        raw_snaps = row.get("index_snapshots")
+        comparison_scope = (
+            raw_snaps.get("comparison_scope")
+            if isinstance(raw_snaps, dict) and raw_snaps.get("comparison_scope")
+            else (
+                "indexing_experiment"
+                if row.get("corpus_snapshot_state") == "distinct_corpora"
+                else "workflow_only"
+            )
+        )
         return {
             **row,
+            "comparison_scope": comparison_scope,
             "cases": cases,
             "swaps": swaps,
             "version_compatibility": {
@@ -2996,6 +3418,17 @@ def create_app(
                 "warnings": ver_warnings,
             },
         }
+
+    def _assert_comparable_query_workflow(label: str, wf: dict[str, Any]) -> None:
+        wf_mode = str(wf.get("mode") or "query").strip().lower() or "query"
+        if wf_mode != "query":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{label} ('{wf.get('name') or wf.get('id')}') is an '{wf_mode}' workflow. "
+                    "Workflow Comparison only supports query workflows."
+                ),
+            )
 
     @app.post("/comparisons/preview", dependencies=[Depends(verify_token)])
     async def preview_workflow_comparison(payload: ComparisonPreviewRequest) -> dict[str, Any]:
@@ -3010,8 +3443,15 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
 
         for label, wf in (("Workflow A", wf_a), ("Workflow B", wf_b)):
+            _assert_comparable_query_workflow(label, wf)
             try:
-                validate_graph(wf["graph"], app.state.registry)
+                validate_graph(
+                    wf["graph"],
+                    app.state.registry,
+                    mode="query",
+                    store=app.state.store,
+                    default_lancedb_uri=app.state.default_lancedb_uri,
+                )
             except GraphValidationError as exc:
                 raise HTTPException(status_code=400, detail=f"{label}: {exc}")
 
@@ -3058,6 +3498,7 @@ def create_app(
             "index_issues": snap["index_issues"],
             "corpus_snapshot_consistent": snap["corpus_snapshot_consistent"],
             "corpus_snapshot_state": snap["corpus_snapshot_state"],
+            "comparison_scope": snap.get("comparison_scope", "workflow_only"),
             "snapshot_reasons": snap["snapshot_reasons"],
             "snapshot_manifest_hash": snap["snapshot_manifest_hash"],
             "alignment": alignment,
@@ -3089,8 +3530,15 @@ def create_app(
             )
 
         for label, wf in (("Workflow A", wf_a), ("Workflow B", wf_b)):
+            _assert_comparable_query_workflow(label, wf)
             try:
-                validate_graph(wf["graph"], app.state.registry)
+                validate_graph(
+                    wf["graph"],
+                    app.state.registry,
+                    mode="query",
+                    store=app.state.store,
+                    default_lancedb_uri=app.state.default_lancedb_uri,
+                )
             except GraphValidationError as exc:
                 raise HTTPException(status_code=400, detail=f"{label}: {exc}")
 

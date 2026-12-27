@@ -41,6 +41,7 @@ import {
   ProviderProfileRecord,
   SavedWorkflowRecord,
   IndexRecord,
+  KnowledgeBaseRecord,
   WorkflowTemplateDetail,
 } from "./types";
 import {
@@ -49,6 +50,7 @@ import {
   discoverProviderModels,
   executeWithTrustPrompt,
   fetchIndices,
+  fetchKnowledgeBases,
   fetchNodes,
   fetchProviderCatalog,
   getRunDetails,
@@ -92,7 +94,7 @@ import {
   applyUndo,
   cloneCanvasSnapshot,
   computeGraphDirtySignature,
-  computeMultiModeDirty,
+  computePerModeDirty,
   pushHistorySnapshot,
   shouldCoalesceHistoryEdit,
   shouldIgnoreUndoShortcutTarget,
@@ -255,6 +257,7 @@ export const App: React.FC = () => {
 
   // Run execution & Indices state
   const [indices, setIndices] = useState<IndexRecord[]>([]);
+  const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseRecord[]>([]);
   const [providerCatalog, setProviderCatalog] = useState<ProviderCatalogEntry[]>([]);
   const [providerProfiles, setProviderProfiles] = useState<ProviderProfileRecord[]>([]);
   const [discoveredModelsByProfile, setDiscoveredModelsByProfile] = useState<
@@ -412,11 +415,14 @@ export const App: React.FC = () => {
     }, {});
   }, [manifestsList]);
 
-  // Load indices from engine
+  // Load indices & logical Knowledge Bases from engine
   const loadIndices = useCallback(() => {
     fetchIndices()
       .then((data) => setIndices(data))
       .catch((err) => console.error("Failed to fetch indices:", err));
+    fetchKnowledgeBases()
+      .then((data) => setKnowledgeBases(data))
+      .catch((err) => console.error("Failed to fetch knowledge bases:", err));
   }, []);
 
   const providerProfilesRef = useRef(providerProfiles);
@@ -1353,24 +1359,28 @@ export const App: React.FC = () => {
     return computeGraphDirtySignature(nodes, edges) !== activeBaseline;
   }, [nodes, edges, workflowName, savedWorkflowName, graphMode, savedSignatures]);
 
-  const isDirty = useMemo(() => {
-    if (!hasSeededInitialRef.current) return false;
-    if (isActiveModeDirty) return true;
+  const dirtyByMode = useMemo(() => {
+    if (!hasSeededInitialRef.current) {
+      return { queryDirty: false, ingestionDirty: false, anyDirty: false };
+    }
     const activeSignature = computeGraphDirtySignature(nodes, edges);
-    return computeMultiModeDirty({
+    return computePerModeDirty({
       activeMode: graphMode,
       activeSignature,
       inactiveSignature: inactiveDirtySignature,
       savedSignatures,
+      activeNameDirty: workflowName.trim() !== savedWorkflowName,
     });
   }, [
-    isActiveModeDirty,
     nodes,
     edges,
+    workflowName,
+    savedWorkflowName,
     graphMode,
     inactiveDirtySignature,
     savedSignatures,
   ]);
+  const isDirty = dirtyByMode.anyDirty;
   isDirtyRef.current = isActiveModeDirty;
 
   useEffect(() => {
@@ -1455,14 +1465,42 @@ export const App: React.FC = () => {
   ]);
 
   useEffect(() => {
-    if (!isDirty || !appSettings.warnOnUnsavedClose) return;
+    const enabled = isDirty && appSettings.warnOnUnsavedClose;
+    window.ragshellApi?.updateUnsavedState?.({
+      page: route.page,
+      queryDirty: enabled ? dirtyByMode.queryDirty : false,
+      ingestionDirty: enabled ? dirtyByMode.ingestionDirty : false,
+      activeMode: graphMode,
+      workflowName,
+    });
+    if (!enabled) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = "";
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [isDirty, appSettings.warnOnUnsavedClose]);
+  }, [
+    isDirty,
+    dirtyByMode.queryDirty,
+    dirtyByMode.ingestionDirty,
+    appSettings.warnOnUnsavedClose,
+    route.page,
+    graphMode,
+    workflowName,
+  ]);
+
+  useEffect(() => {
+    const unsubscribe = window.ragshellApi?.onNavigateToBuilder?.((targetMode) => {
+      if (graphModeRef.current !== targetMode) {
+        handleGraphModeChange(targetMode);
+      }
+      handleBackToBuilder();
+    });
+    return () => {
+      unsubscribe?.();
+    };
+  }, [handleGraphModeChange, handleBackToBuilder]);
 
   const handleOpenChat = useCallback(() => {
     setViewMode("run");
@@ -1878,6 +1916,7 @@ export const App: React.FC = () => {
     manifestsList,
     manifests,
     indices,
+    knowledgeBases,
     onDragStartNode: handleDragStartNode,
     onAddFolderNode: handleAddFolderSource,
     onAddFileNode: handleAddFileSource,

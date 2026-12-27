@@ -29,6 +29,7 @@ class RunContext:
         runtime_secrets: dict[str, str] | None = None,
         iteration: int = 1,
         default_lancedb_uri: str = ".ragshell/lancedb",
+        workflow_id: str | None = None,
     ) -> None:
         self.run_id = run_id
         self.node_id = node_id
@@ -37,6 +38,7 @@ class RunContext:
         self.runtime_secrets: dict[str, str] = runtime_secrets or {}
         self.iteration: int = max(1, int(iteration))
         self.default_lancedb_uri: str = default_lancedb_uri
+        self.workflow_id: str | None = workflow_id
         self._usage_records: list[Any] = []
         self._usage_lock = threading.Lock()
 

@@ -1,4 +1,8 @@
-import type { BootstrapCIItem } from "../../types";
+import type {
+  BootstrapCIItem,
+  RetrievalVerdictDetail,
+  ScorecardRow,
+} from "../../types";
 
 export interface MetricDisplayMeta {
   label: string;
@@ -218,4 +222,129 @@ export function ciVerdict(item: BootstrapCIItem): {
   return bIsBetter
     ? { label: "Likely better", tone: "success" }
     : { label: "Likely worse", tone: "error" };
+}
+
+const GRADED_RETRIEVAL_METRICS: ReadonlyArray<readonly [string, string]> = [
+  ["retrieval.precision_at_k", "Precision"],
+  ["retrieval.recall_at_k", "Recall"],
+  ["retrieval.mrr_at_k", "MRR"],
+  ["retrieval.ndcg_at_k", "NDCG"],
+  ["retrieval.hit_rate_at_k", "Hit Rate"],
+  ["retrieval.coverage", "Coverage"],
+];
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function formatChunkCountCompact(val: number): string {
+  return Number.isInteger(val) ? String(val) : String(Number(val.toFixed(2)));
+}
+
+/**
+ * Derive a Retrieval Verdict from persisted scorecard rows when an older
+ * comparison record does not include `summary.verdicts.retrieval`.
+ */
+export function deriveRetrievalVerdictFromScorecard(
+  rows?: ScorecardRow[] | null,
+  opts?: { snapshotBlocked?: boolean }
+): RetrievalVerdictDetail | null {
+  if (opts?.snapshotBlocked) {
+    return {
+      status: "blocked",
+      winner: "inconclusive",
+      metrics_won: { a: 0, b: 0, tie: 0 },
+      metrics_total: 0,
+      chunk_count_a: null,
+      chunk_count_b: null,
+      deadband: 0.02,
+      reason: "Blocked by corpus snapshot drift.",
+    };
+  }
+  if (!rows || rows.length === 0) return null;
+
+  const rowById = new Map<string, ScorecardRow>();
+  for (const row of rows) {
+    if (row?.metric_id) rowById.set(row.metric_id, row);
+  }
+
+  const chunkRow = rowById.get("retrieval.chunk_count");
+  const chunkA =
+    chunkRow && chunkRow.status === "ok" && isFiniteNumber(chunkRow.mean_a)
+      ? chunkRow.mean_a
+      : null;
+  const chunkB =
+    chunkRow && chunkRow.status === "ok" && isFiniteNumber(chunkRow.mean_b)
+      ? chunkRow.mean_b
+      : null;
+
+  let winsA = 0;
+  let winsB = 0;
+  let ties = 0;
+  const deadband = 0.02;
+  let recallPair: readonly [number, number] | null = null;
+
+  for (const [mid, label] of GRADED_RETRIEVAL_METRICS) {
+    const row = rowById.get(mid);
+    if (!row || row.status !== "ok") continue;
+    if (!isFiniteNumber(row.mean_a) || !isFiniteNumber(row.mean_b)) continue;
+    const diff = row.mean_b - row.mean_a;
+    if (diff >= deadband) {
+      winsB += 1;
+    } else if (diff <= -deadband) {
+      winsA += 1;
+    } else {
+      ties += 1;
+    }
+    if (label === "Recall") {
+      recallPair = [row.mean_a, row.mean_b];
+    }
+  }
+
+  const total = winsA + winsB + ties;
+  if (total < 2) return null;
+
+  const chunkNote =
+    chunkA != null && chunkB != null && Math.abs(chunkB - chunkA) >= 1
+      ? ` (A retrieved ${formatChunkCountCompact(chunkA)} chunks vs B's ${formatChunkCountCompact(chunkB)}.)`
+      : "";
+  const recallNote = recallPair
+    ? ` (Recall ${Math.round(recallPair[0] * 100)}% vs ${Math.round(recallPair[1] * 100)}%)`
+    : "";
+
+  const needed = Math.floor((2 * total + 2) / 3);
+  if (winsA >= needed && winsA > winsB) {
+    return {
+      status: "decided",
+      winner: "a",
+      metrics_won: { a: winsA, b: winsB, tie: ties },
+      metrics_total: total,
+      chunk_count_a: chunkA,
+      chunk_count_b: chunkB,
+      deadband,
+      reason: `Won ${winsA} of ${total} retrieval metrics${recallNote}.${chunkNote}`,
+    };
+  }
+  if (winsB >= needed && winsB > winsA) {
+    return {
+      status: "decided",
+      winner: "b",
+      metrics_won: { a: winsA, b: winsB, tie: ties },
+      metrics_total: total,
+      chunk_count_a: chunkA,
+      chunk_count_b: chunkB,
+      deadband,
+      reason: `Won ${winsB} of ${total} retrieval metrics${recallNote}.${chunkNote}`,
+    };
+  }
+  return {
+    status: "tie",
+    winner: "tie",
+    metrics_won: { a: winsA, b: winsB, tie: ties },
+    metrics_total: total,
+    chunk_count_a: chunkA,
+    chunk_count_b: chunkB,
+    deadband,
+    reason: `Mixed retrieval results (${winsA} A · ${winsB} B · ${ties} tied).${chunkNote}`,
+  };
 }

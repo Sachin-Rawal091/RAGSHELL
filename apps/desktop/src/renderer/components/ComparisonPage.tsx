@@ -38,6 +38,7 @@ import { Button, Badge } from "./ui/primitives";
 import { WorkflowSelector } from "./comparison/WorkflowSelector";
 import { TestCaseEditor } from "./comparison/TestCaseEditor";
 import { ComparisonDashboard } from "./comparison/ComparisonDashboard";
+import { getDisallowedComparisonRefReason } from "../utils/comparisonWorkflowUtils";
 
 interface ComparisonPageProps {
   initialWorkflowARef: string;
@@ -150,6 +151,22 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
         if (!active) return;
         setSavedWorkflows(wfs);
         setTemplates(tpls);
+        if (!initialComparisonId) {
+          const msgs: string[] = [];
+          const badA = getDisallowedComparisonRefReason(initialWorkflowARef, wfs, tpls);
+          if (badA) {
+            setWorkflowARef("");
+            msgs.push(badA);
+          }
+          const badB = getDisallowedComparisonRefReason(initialWorkflowBRef, wfs, tpls);
+          if (badB) {
+            setWorkflowBRef("");
+            msgs.push(badB);
+          }
+          if (msgs.length > 0) {
+            setPreviewError(msgs.join(" "));
+          }
+        }
       })
       .catch(() => {
         // Keep partial empty state until engine responds

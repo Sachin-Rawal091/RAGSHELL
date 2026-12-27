@@ -1,7 +1,9 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { SelectPathOptions } from "./pathDialog";
+import type { UnsavedStateSnapshot } from "./securityUtils";
 
 export type { DialogFilter, SelectPathMode, SelectPathOptions } from "./pathDialog";
+export type { UnsavedStateSnapshot } from "./securityUtils";
 
 export interface RagshellApi {
   getEngineConfig: () => Promise<{ apiUrl: string; token: string }>;
@@ -53,6 +55,8 @@ export interface RagshellApi {
     resolved_origin?: string | null;
     requires_external_consent?: boolean;
   }>;
+  updateUnsavedState?: (state: UnsavedStateSnapshot) => void;
+  onNavigateToBuilder?: (callback: (targetMode: "query" | "ingestion") => void) => () => void;
 }
 
 const api: RagshellApi = {
@@ -71,6 +75,16 @@ const api: RagshellApi = {
   importEnvFile: () => ipcRenderer.invoke("import-env-file"),
   confirmProviderOrigin: (payload) => ipcRenderer.invoke("confirm-provider-origin", payload),
   confirmJudgeTransfer: (payload) => ipcRenderer.invoke("confirm-judge-transfer", payload),
+  updateUnsavedState: (state) => ipcRenderer.send("update-unsaved-state", state),
+  onNavigateToBuilder: (callback) => {
+    const listener = (_event: Electron.IpcRendererEvent, targetMode: "query" | "ingestion") => {
+      callback(targetMode === "ingestion" ? "ingestion" : "query");
+    };
+    ipcRenderer.on("navigate-to-builder", listener);
+    return () => {
+      ipcRenderer.removeListener("navigate-to-builder", listener);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld("ragshellApi", api);

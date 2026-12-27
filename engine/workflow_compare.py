@@ -167,6 +167,7 @@ def resolve_workflow_reference(ref: str, store: RunStore) -> dict[str, Any]:
             "graph_hash": ghash,
             "version": f"tpl:{ghash[:16]}",
             "workflow_id": None,
+            "mode": str(tpl.get("category") or "query").strip().lower() or "query",
         }
 
     saved_id = clean.removeprefix("saved:").strip() if clean.startswith("saved:") else clean
@@ -183,6 +184,7 @@ def resolve_workflow_reference(ref: str, store: RunStore) -> dict[str, Any]:
             "graph_hash": ghash,
             "version": str(rec.get("updated_at") or ghash[:16]),
             "workflow_id": saved_id,
+            "mode": str(rec.get("mode") or "query").strip().lower() or "query",
         }
 
     if not clean.startswith("saved:") and clean in ALL_TEMPLATES:
@@ -198,6 +200,7 @@ def resolve_workflow_reference(ref: str, store: RunStore) -> dict[str, Any]:
             "graph_hash": ghash,
             "version": f"tpl:{ghash[:16]}",
             "workflow_id": None,
+            "mode": str(tpl.get("category") or "query").strip().lower() or "query",
         }
 
     raise KeyError(f"Workflow '{clean}' not found")
@@ -229,10 +232,26 @@ def _extract_graph_sources(
                     "dimension": cfg.get("dimension"),
                 }
             )
-        elif ntype in ("vector_retriever", "lancedb_store"):
-            table_name = str(
-                cfg.get("table_name")
-                or ("default_table" if ntype == "lancedb_store" else "chunks")
+        elif ntype in ("vector_retriever", "lancedb_store", "bm25_retriever"):
+            raw_kb_id = str(cfg.get("knowledge_base_id") or "").strip()
+            raw_table = str(cfg.get("table_name") or "").strip()
+            if ntype == "bm25_retriever" and not raw_table and not raw_kb_id:
+                continue
+            resolved_kb = store.get_knowledge_base(raw_kb_id) if raw_kb_id else None
+            if raw_kb_id and resolved_kb is None:
+                unpinned_nodes.append(
+                    {
+                        "node_id": node.id,
+                        "node_type": ntype,
+                        "side": side_label,
+                        "reason": f"Knowledge Base '{raw_kb_id}' does not exist",
+                    }
+                )
+                continue
+            table_name = (
+                str(resolved_kb["collection_name"])
+                if resolved_kb is not None
+                else (raw_table or "default_table")
             )
             try:
                 table_name = validate_resource_id(table_name, label="table_name")
@@ -246,9 +265,15 @@ def _extract_graph_sources(
                     }
                 )
                 continue
-            raw_uri = cfg.get("uri")
+            raw_uri = str(resolved_kb["uri"]) if resolved_kb is not None else cfg.get("uri")
             resolved_uri = resolve_lancedb_uri(raw_uri, default_lancedb_uri=default_lancedb_uri)
-            rec = store.get_index_record(table_name)
+            rec = store.get_index_record_by_binding("lancedb", str(resolved_uri), table_name)
+            kb = resolved_kb or store.get_knowledge_base_by_binding(
+                str((rec or {}).get("backend") or "lancedb"),
+                str(resolved_uri),
+                table_name,
+            )
+            latest_rev = store.get_latest_knowledge_base_revision(kb["id"]) if kb else None
             snap_entry: dict[str, Any] = {
                 "table_name": table_name,
                 "uri": str(resolved_uri),
@@ -262,6 +287,23 @@ def _extract_graph_sources(
                         "status": rec.get("status"),
                     }
                     if rec
+                    else None
+                ),
+                "knowledge_base": (
+                    {
+                        "id": kb["id"],
+                        "display_name": kb["display_name"],
+                        "revision": kb["active_revision"],
+                        "manifest_hash": latest_rev["manifest_hash"] if latest_rev else None,
+                        "frozen": bool(kb["frozen"]),
+                        "backend": kb["backend"],
+                        "sync_status": kb.get("sync_status", "ok"),
+                        "ingestion_pipeline_id": (
+                            latest_rev.get("ingestion_pipeline_id") if latest_rev else None
+                        ),
+                        "chunking": latest_rev.get("chunking") if latest_rev else None,
+                    }
+                    if kb
                     else None
                 ),
                 "verifiable": False,
@@ -430,14 +472,63 @@ def evaluate_index_and_corpus_consistency(
     for c in all_cols.values():
         if not c["verifiable"]:
             reasons.append(c["reason"] or f"Unverified collection '{c['table_name']}'")
+        kb_meta = c.get("knowledge_base")
+        if isinstance(kb_meta, dict) and kb_meta.get("sync_status") == "needs_reconcile":
+            reasons.append(
+                f"Knowledge Base '{kb_meta.get('display_name') or c['table_name']}' "
+                "needs reconciliation before trusting benchmark results."
+            )
     for f in all_files.values():
         if not f["verifiable"]:
             reasons.append(f["reason"] or f"Unverified loader '{f['path']}'")
+
+    def _kb_rev_key(snap: dict[str, Any]) -> set[tuple[str, str | None]]:
+        out: set[tuple[str, str | None]] = set()
+        for entry in snap["collections"].values():
+            kb_m = entry.get("knowledge_base")
+            if isinstance(kb_m, dict):
+                out.add((str(kb_m.get("id") or ""), kb_m.get("manifest_hash")))
+            else:
+                out.add((str(entry.get("table_name") or ""), None))
+        return out
+
+    kb_keys_a = _kb_rev_key(snap_a)
+    kb_keys_b = _kb_rev_key(snap_b)
+    asymmetric_kb = bool(cols_a) != bool(cols_b)
+    if (
+        asymmetric_kb
+        or (cols_a and cols_b and cols_a != cols_b)
+        or (kb_keys_a and kb_keys_b and kb_keys_a != kb_keys_b)
+    ):
+        comparison_scope = "indexing_experiment"
+        if asymmetric_kb:
+            idx_warnings.append(
+                "Only one workflow targets a Knowledge Base; comparing workflow behavior "
+                "and retrieval source differences."
+            )
+        elif cols_a == cols_b:
+            idx_warnings.append(
+                "Comparing different Knowledge Base revisions measures both workflow "
+                "and indexing/dataset differences."
+            )
+        else:
+            idx_warnings.append(
+                "Comparing different Knowledge Bases measures both workflow "
+                "and indexing/dataset differences."
+            )
+        if index_compatibility == "compatible":
+            index_compatibility = "warning"
+    else:
+        comparison_scope = "workflow_only"
 
     if cols_a and cols_b and cols_a != cols_b:
         state = "distinct_corpora"
         consistent = False
         reasons.append("Workflows reference distinct vector collections.")
+    elif kb_keys_a and kb_keys_b and kb_keys_a != kb_keys_b:
+        state = "distinct_corpora"
+        consistent = False
+        reasons.append("Workflows reference distinct Knowledge Base revisions.")
     elif (
         unpinned
         or any(not c["verifiable"] for c in all_cols.values())
@@ -461,6 +552,7 @@ def evaluate_index_and_corpus_consistency(
         "index_mismatches": idx_mismatches,
         "corpus_snapshot_state": state,
         "corpus_snapshot_consistent": consistent,
+        "comparison_scope": comparison_scope,
         "snapshot_reasons": reasons,
     }
     return {
@@ -468,6 +560,7 @@ def evaluate_index_and_corpus_consistency(
         "index_issues": idx_mismatches or idx_warnings,
         "corpus_snapshot_consistent": consistent,
         "corpus_snapshot_state": state,
+        "comparison_scope": comparison_scope,
         "snapshot_reasons": reasons,
         "snapshots": manifest,
         "snapshot_manifest_hash": _stable_hash(manifest),
@@ -1285,6 +1378,156 @@ def _build_unblended_scorecard_and_stats(
     return scorecard, stats
 
 
+_GRADED_RETRIEVAL_METRICS = (
+    ("retrieval.precision_at_k", "Precision"),
+    ("retrieval.recall_at_k", "Recall"),
+    ("retrieval.mrr_at_k", "MRR"),
+    ("retrieval.ndcg_at_k", "NDCG"),
+    ("retrieval.hit_rate_at_k", "Hit Rate"),
+    ("retrieval.coverage", "Coverage"),
+)
+
+
+def compute_retrieval_verdict(
+    retrieval_rows: list[dict[str, Any]] | None,
+    *,
+    snapshot_blocked: bool = False,
+) -> dict[str, Any]:
+    """Summarize head-to-head retrieval quality strictly from scorecard rows.
+
+    Does not affect Answer Quality winner, deterministic/judge verdicts, or recommendation.
+    """
+    if snapshot_blocked:
+        return {
+            "status": "blocked",
+            "winner": "inconclusive",
+            "metrics_won": {"a": 0, "b": 0, "tie": 0},
+            "metrics_total": 0,
+            "chunk_count_a": None,
+            "chunk_count_b": None,
+            "deadband": 0.02,
+            "reason": "Blocked by corpus snapshot drift.",
+        }
+    if not retrieval_rows:
+        return {
+            "status": "not_available",
+            "winner": None,
+            "metrics_won": {"a": 0, "b": 0, "tie": 0},
+            "metrics_total": 0,
+            "chunk_count_a": None,
+            "chunk_count_b": None,
+            "deadband": 0.02,
+            "reason": "No retrieval metrics available.",
+        }
+
+    row_by_id = {str(r.get("metric_id") or ""): r for r in retrieval_rows if isinstance(r, dict)}
+
+    chunk_row = row_by_id.get("retrieval.chunk_count")
+    chunk_a = (
+        float(chunk_row["mean_a"])
+        if chunk_row
+        and chunk_row.get("status") == "ok"
+        and isinstance(chunk_row.get("mean_a"), (int, float))
+        and not isinstance(chunk_row.get("mean_a"), bool)
+        else None
+    )
+    chunk_b = (
+        float(chunk_row["mean_b"])
+        if chunk_row
+        and chunk_row.get("status") == "ok"
+        and isinstance(chunk_row.get("mean_b"), (int, float))
+        and not isinstance(chunk_row.get("mean_b"), bool)
+        else None
+    )
+
+    wins_a = 0
+    wins_b = 0
+    ties = 0
+    deadband = 0.02
+    highlights: dict[str, tuple[float, float]] = {}
+
+    for mid, short_label in _GRADED_RETRIEVAL_METRICS:
+        row = row_by_id.get(mid)
+        if not row or row.get("status") != "ok":
+            continue
+        va = row.get("mean_a")
+        vb = row.get("mean_b")
+        if (
+            not isinstance(va, (int, float))
+            or isinstance(va, bool)
+            or not isinstance(vb, (int, float))
+            or isinstance(vb, bool)
+        ):
+            continue
+        fa = float(va)
+        fb = float(vb)
+        diff = fb - fa
+        if diff >= deadband:
+            wins_b += 1
+        elif diff <= -deadband:
+            wins_a += 1
+        else:
+            ties += 1
+        highlights[short_label] = (fa, fb)
+
+    total = wins_a + wins_b + ties
+    if total < 2:
+        return {
+            "status": "not_available",
+            "winner": None,
+            "metrics_won": {"a": wins_a, "b": wins_b, "tie": ties},
+            "metrics_total": total,
+            "chunk_count_a": chunk_a,
+            "chunk_count_b": chunk_b,
+            "deadband": deadband,
+            "reason": "Need at least 2 graded retrieval metrics (select evidence to score).",
+        }
+
+    chunk_note = ""
+    if chunk_a is not None and chunk_b is not None and abs(chunk_b - chunk_a) >= 1:
+        chunk_note = f" (A retrieved {chunk_a:g} chunks vs B's {chunk_b:g}.)"
+
+    recall_note = ""
+    if "Recall" in highlights:
+        ra, rb = highlights["Recall"]
+        recall_note = f" (Recall {ra * 100:.0f}% vs {rb * 100:.0f}%)"
+
+    # Require >= 2/3 majority of graded metrics and strict lead
+    needed = (2 * total + 2) // 3
+    if wins_a >= needed and wins_a > wins_b:
+        return {
+            "status": "decided",
+            "winner": "a",
+            "metrics_won": {"a": wins_a, "b": wins_b, "tie": ties},
+            "metrics_total": total,
+            "chunk_count_a": chunk_a,
+            "chunk_count_b": chunk_b,
+            "deadband": deadband,
+            "reason": f"Won {wins_a} of {total} retrieval metrics{recall_note}.{chunk_note}",
+        }
+    if wins_b >= needed and wins_b > wins_a:
+        return {
+            "status": "decided",
+            "winner": "b",
+            "metrics_won": {"a": wins_a, "b": wins_b, "tie": ties},
+            "metrics_total": total,
+            "chunk_count_a": chunk_a,
+            "chunk_count_b": chunk_b,
+            "deadband": deadband,
+            "reason": f"Won {wins_b} of {total} retrieval metrics{recall_note}.{chunk_note}",
+        }
+    return {
+        "status": "tie",
+        "winner": "tie",
+        "metrics_won": {"a": wins_a, "b": wins_b, "tie": ties},
+        "metrics_total": total,
+        "chunk_count_a": chunk_a,
+        "chunk_count_b": chunk_b,
+        "deadband": deadband,
+        "reason": f"Mixed retrieval results ({wins_a} A · {wins_b} B · {ties} tied).{chunk_note}",
+    }
+
+
 async def run_comparison_job(
     *,
     comparison_id: str,
@@ -1729,6 +1972,13 @@ async def run_comparison_job(
         )
         verdict_summary["scorecard"] = scorecard
         verdict_summary["stats"] = stats_summary
+        snapshot_blocked = (
+            protocol.snapshot_policy == "strict_require_consistent" and not corpus_consistent
+        )
+        verdict_summary.setdefault("verdicts", {})["retrieval"] = compute_retrieval_verdict(
+            scorecard.get("retrieval"),
+            snapshot_blocked=snapshot_blocked,
+        )
         if security_suite_results is not None:
             verdict_summary["security_suite"] = security_suite_results
         store.update_comparison_parent_status(

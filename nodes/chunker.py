@@ -302,6 +302,35 @@ def _normalize_separators(separators: list[str]) -> list[str]:
     return list(dict.fromkeys(str(s) for s in separators))
 
 
+def build_chunker_config_payload(
+    *,
+    method: Literal["recursive", "token"],
+    chunk_size: int,
+    chunk_overlap: int,
+    separators: list[str] | None,
+    keep_separator: Literal["end", "start", "none"],
+    overlap_mode: Literal["piece", "word_tail", "char_tail"],
+    length_unit: Literal["characters", "tokens"],
+    tiktoken_encoding: str | None,
+    min_chunk_size: int,
+) -> dict[str, Any]:
+    """Build canonical readable chunking configuration dict matching ``compute_chunker_hash``."""
+    is_token = method == "token" or length_unit == "tokens"
+    algo_version = TOKEN_ALGO_VERSION if method == "token" else RECURSIVE_ALGO_VERSION
+    return {
+        "algo_version": algo_version,
+        "method": method,
+        "chunk_size": chunk_size,
+        "chunk_overlap": chunk_overlap,
+        "separators": _normalize_separators(separators) if separators is not None else None,
+        "keep_separator": keep_separator,
+        "overlap_mode": overlap_mode,
+        "length_unit": "tokens" if is_token else "characters",
+        "tiktoken_encoding": tiktoken_encoding if is_token else None,
+        "min_chunk_size": min_chunk_size,
+    }
+
+
 def compute_chunker_hash(
     *,
     method: Literal["recursive", "token"],
@@ -315,20 +344,17 @@ def compute_chunker_hash(
     min_chunk_size: int,
 ) -> str:
     """Compute canonical 16-char fingerprint of effective chunking configuration."""
-    is_token = method == "token" or length_unit == "tokens"
-    algo_version = TOKEN_ALGO_VERSION if method == "token" else RECURSIVE_ALGO_VERSION
-    payload = {
-        "algo_version": algo_version,
-        "method": method,
-        "chunk_size": chunk_size,
-        "chunk_overlap": chunk_overlap,
-        "separators": _normalize_separators(separators) if separators is not None else None,
-        "keep_separator": keep_separator,
-        "overlap_mode": overlap_mode,
-        "length_unit": "tokens" if is_token else "characters",
-        "tiktoken_encoding": tiktoken_encoding if is_token else None,
-        "min_chunk_size": min_chunk_size,
-    }
+    payload = build_chunker_config_payload(
+        method=method,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        separators=separators,
+        keep_separator=keep_separator,
+        overlap_mode=overlap_mode,
+        length_unit=length_unit,
+        tiktoken_encoding=tiktoken_encoding,
+        min_chunk_size=min_chunk_size,
+    )
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
 
@@ -1426,6 +1452,7 @@ def _emit_chunk_dicts(
     length_unit: Literal["characters", "tokens"] = "characters",
     tiktoken_encoding: str = "cl100k_base",
     min_chunk_size: int = 25,
+    chunker_config: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Split documents into canonical schema chunk dicts cleanly without model bloat."""
     all_chunks: list[dict[str, Any]] = []
@@ -1484,6 +1511,8 @@ def _emit_chunk_dicts(
                 chunk_meta["tiktoken_encoding"] = tiktoken_encoding
             if include_total_chunks:
                 chunk_meta["total_chunks_in_doc"] = n_splits
+            if chunker_config is not None:
+                chunk_meta["chunker_config"] = dict(chunker_config)
 
             all_chunks.append(
                 {
@@ -1543,6 +1572,17 @@ async def run_recursive_chunker(
 
     cfg = RecursiveChunkerConfig(**config)
     docs = inputs.get("documents", [])
+    chunker_config = build_chunker_config_payload(
+        method="recursive",
+        chunk_size=cfg.chunk_size,
+        chunk_overlap=cfg.chunk_overlap,
+        separators=cfg.separators,
+        keep_separator=cfg.keep_separator,
+        overlap_mode=cfg.overlap_mode,
+        length_unit=cfg.length_unit,
+        tiktoken_encoding=cfg.tiktoken_encoding,
+        min_chunk_size=cfg.min_chunk_size,
+    )
     chunker_hash = compute_chunker_hash(
         method="recursive",
         chunk_size=cfg.chunk_size,
@@ -1566,6 +1606,7 @@ async def run_recursive_chunker(
         "length_unit": cfg.length_unit,
         "tiktoken_encoding": cfg.tiktoken_encoding,
         "min_chunk_size": cfg.min_chunk_size,
+        "chunker_config": chunker_config,
     }
     if _should_offload_chunking(docs, token_mode=is_token):
         chunks = await asyncio.to_thread(_emit_chunk_dicts, docs, **kwargs)
@@ -1595,6 +1636,17 @@ async def run_token_chunker(
 
     cfg = TokenChunkerConfig(**config)
     docs = inputs.get("documents", [])
+    chunker_config = build_chunker_config_payload(
+        method="token",
+        chunk_size=cfg.chunk_size,
+        chunk_overlap=cfg.chunk_overlap,
+        separators=None,
+        keep_separator="end",
+        overlap_mode=cfg.overlap_mode,
+        length_unit="tokens",
+        tiktoken_encoding=cfg.tiktoken_encoding,
+        min_chunk_size=cfg.min_chunk_size,
+    )
     chunker_hash = compute_chunker_hash(
         method="token",
         chunk_size=cfg.chunk_size,
@@ -1617,6 +1669,7 @@ async def run_token_chunker(
         "length_unit": "tokens",
         "tiktoken_encoding": cfg.tiktoken_encoding,
         "min_chunk_size": cfg.min_chunk_size,
+        "chunker_config": chunker_config,
     }
     if _should_offload_chunking(docs, token_mode=True):
         chunks = await asyncio.to_thread(_emit_chunk_dicts, docs, **kwargs)

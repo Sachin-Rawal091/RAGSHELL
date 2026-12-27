@@ -167,6 +167,117 @@ export function isAllowedNavigationUrl(targetUrl: string, allowedDevServerUrl?: 
   return false;
 }
 
+export interface UnsavedStateSnapshot {
+  page: "home" | "builder" | "chat" | "compare" | "settings";
+  queryDirty: boolean;
+  ingestionDirty: boolean;
+  activeMode: "query" | "ingestion";
+  workflowName: string;
+}
+
+export interface UnsavedDialogSpec {
+  buttons: string[];
+  defaultId: number;
+  cancelId: number;
+  title: string;
+  message: string;
+  detail: string;
+  showReturnToBuilder: boolean;
+  targetMode: "query" | "ingestion";
+}
+
+const PAGE_LABELS: Record<UnsavedStateSnapshot["page"], string> = {
+  home: "Home",
+  builder: "Builder",
+  chat: "Chat",
+  compare: "Workflow Comparison",
+  settings: "Settings",
+};
+
+export function sanitizeUnsavedStateSnapshot(raw: unknown): UnsavedStateSnapshot | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const pageRaw = String(obj.page || "builder");
+  const page: UnsavedStateSnapshot["page"] =
+    pageRaw === "home" ||
+    pageRaw === "builder" ||
+    pageRaw === "chat" ||
+    pageRaw === "compare" ||
+    pageRaw === "settings"
+      ? pageRaw
+      : "builder";
+  const activeMode: "query" | "ingestion" =
+    obj.activeMode === "ingestion" ? "ingestion" : "query";
+  return {
+    page,
+    queryDirty: Boolean(obj.queryDirty),
+    ingestionDirty: Boolean(obj.ingestionDirty),
+    activeMode,
+    workflowName: String(obj.workflowName || "").trim().slice(0, 120),
+  };
+}
+
+export function buildUnsavedDialogSpec(state: UnsavedStateSnapshot | null): UnsavedDialogSpec {
+  const queryDirty = state ? state.queryDirty : true;
+  const ingestionDirty = state ? state.ingestionDirty : false;
+  const activeMode = state?.activeMode ?? "query";
+  const page = state?.page ?? "builder";
+  const showReturnToBuilder = page !== "builder";
+
+  const targetMode: "query" | "ingestion" =
+    queryDirty && ingestionDirty
+      ? activeMode
+      : ingestionDirty
+      ? "ingestion"
+      : "query";
+
+  const dirtyLabel =
+    queryDirty && ingestionDirty
+      ? "Query and Ingestion canvases"
+      : ingestionDirty
+      ? "Ingestion canvas"
+      : queryDirty
+      ? "Query canvas"
+      : "Builder canvas";
+
+  const nameSuffix = state?.workflowName ? ` (${state.workflowName})` : "";
+  const message = `You have unsaved changes in the ${dirtyLabel}${nameSuffix}.`;
+  const detail = showReturnToBuilder
+    ? `You are currently on ${PAGE_LABELS[page]}. Closing or reloading now will discard those unsaved Builder edits.`
+    : "Closing or reloading now will discard unsaved canvas edits. Do you want to continue?";
+
+  return showReturnToBuilder
+    ? {
+        buttons: ["Close Without Saving", "Return to Builder", "Stay Here"],
+        defaultId: 2,
+        cancelId: 2,
+        title: "Unsaved Workflow Changes",
+        message,
+        detail,
+        showReturnToBuilder: true,
+        targetMode,
+      }
+    : {
+        buttons: ["Close Without Saving", "Stay & Keep Editing"],
+        defaultId: 1,
+        cancelId: 1,
+        title: "Unsaved Workflow Changes",
+        message,
+        detail,
+        showReturnToBuilder: false,
+        targetMode,
+      };
+}
+
+export function resolveUnloadDialogAction(
+  dialogButtonIndex: number,
+  showReturnToBuilder: boolean
+): "close" | "return_to_builder" | "stay" {
+  if (dialogButtonIndex === 0) return "close";
+  if (showReturnToBuilder && dialogButtonIndex === 1) return "return_to_builder";
+  return "stay";
+}
+
 export function shouldAllowUnloadOnPrevent(dialogButtonIndex: number): boolean {
   return dialogButtonIndex === 0;
 }

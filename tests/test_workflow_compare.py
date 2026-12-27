@@ -2166,3 +2166,149 @@ class TestDualVerdictsAndRecommendationV2:
             ci for ci in stats["confidence_intervals"] if ci["metric_id"] == "ops.wall_ms"
         )
         assert lat_ci["n"] == 3
+
+
+def test_comparison_rejects_ingestion_workflows_and_templates(tmp_path: Path):
+    from engine.templates import ALL_TEMPLATES
+    from engine.workflow_compare import resolve_workflow_reference
+
+    store = RunStore(tmp_path / "cmp_mode.db")
+    reg = NodeRegistry()
+    register_core_nodes(reg)
+    register_stub_nodes(reg)
+    app = create_app(store=store, registry=reg, auth_token="tok", main_secret="sec")
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer tok"}
+
+    ing_graph = ALL_TEMPLATES["ingestion"]["graph"].model_dump(mode="json")
+    store.save_workflow(
+        workflow_id="saved_ing_wf",
+        name="Hybrid RAG + Reranker (RRF)",
+        graph=ing_graph,
+        mode="ingestion",
+    )
+    q_graph = ALL_TEMPLATES["naive_rag"]["graph"].model_dump(mode="json")
+    store.save_workflow(
+        workflow_id="saved_q_wf",
+        name="Valid Query Flow",
+        graph=q_graph,
+        mode="query",
+    )
+
+    assert resolve_workflow_reference("saved:saved_ing_wf", store)["mode"] == "ingestion"
+    assert resolve_workflow_reference("saved:saved_q_wf", store)["mode"] == "query"
+    assert resolve_workflow_reference("template:ingestion_token", store)["mode"] == "ingestion"
+    assert resolve_workflow_reference("template:naive_rag", store)["mode"] == "query"
+
+    for bad_a, bad_b in (
+        ("saved:saved_ing_wf", "saved:saved_q_wf"),
+        ("saved:saved_q_wf", "template:ingestion"),
+        ("template:ingestion_token", "template:naive_rag"),
+    ):
+        prev_res = client.post(
+            "/comparisons/preview",
+            json={"workflow_a_ref": bad_a, "workflow_b_ref": bad_b},
+            headers=headers,
+        )
+        assert prev_res.status_code == 400, prev_res.text
+        assert "query workflows" in prev_res.json()["detail"].lower()
+
+        create_res = client.post(
+            "/comparisons",
+            json={
+                "workflow_a_ref": bad_a,
+                "workflow_b_ref": bad_b,
+                "cases": [{"query": "hello"}],
+            },
+            headers=headers,
+        )
+        assert create_res.status_code == 400, create_res.text
+        assert "query workflows" in create_res.json()["detail"].lower()
+
+    # Existing saved ingestion workflow remains intact and untouched!
+    still_there = store.get_workflow("saved_ing_wf")
+    assert still_there is not None and still_there["mode"] == "ingestion"
+
+
+def test_compute_retrieval_verdict_is_independent_and_honest():
+    from engine.workflow_compare import compute_retrieval_verdict
+
+    # Shape matching cmp_228e109b3730: A wins all 6 graded metrics with 10 vs 5 chunks
+    rows_a_wins = [
+        {"metric_id": "retrieval.chunk_count", "status": "ok", "mean_a": 10.0, "mean_b": 5.0},
+        {"metric_id": "retrieval.duplicate_rate", "status": "ok", "mean_a": 0.0, "mean_b": 0.0},
+        {"metric_id": "retrieval.precision_at_k", "status": "ok", "mean_a": 0.20, "mean_b": 0.10},
+        {"metric_id": "retrieval.recall_at_k", "status": "ok", "mean_a": 1.00, "mean_b": 0.50},
+        {"metric_id": "retrieval.mrr_at_k", "status": "ok", "mean_a": 0.35, "mean_b": 0.25},
+        {"metric_id": "retrieval.ndcg_at_k", "status": "ok", "mean_a": 0.509, "mean_b": 0.316},
+        {"metric_id": "retrieval.hit_rate_at_k", "status": "ok", "mean_a": 1.00, "mean_b": 0.50},
+        {"metric_id": "retrieval.coverage", "status": "ok", "mean_a": 1.00, "mean_b": 0.50},
+    ]
+    res_a = compute_retrieval_verdict(rows_a_wins)
+    assert res_a["status"] == "decided"
+    assert res_a["winner"] == "a"
+    assert res_a["metrics_won"] == {"a": 6, "b": 0, "tie": 0}
+    assert res_a["metrics_total"] == 6
+    assert "Won 6 of 6 retrieval metrics" in res_a["reason"]
+    assert "Recall 100% vs 50%" in res_a["reason"]
+    assert "A retrieved 10 chunks vs B's 5." in res_a["reason"]
+
+    # Mixed results -> tie (needs >= 2/3 majority)
+    rows_mixed = [
+        {"metric_id": "retrieval.precision_at_k", "status": "ok", "mean_a": 0.30, "mean_b": 0.40},
+        {"metric_id": "retrieval.recall_at_k", "status": "ok", "mean_a": 0.80, "mean_b": 0.70},
+        {"metric_id": "retrieval.mrr_at_k", "status": "ok", "mean_a": 0.50, "mean_b": 0.51},
+        {"metric_id": "retrieval.ndcg_at_k", "status": "ok", "mean_a": 0.60, "mean_b": 0.65},
+        {"metric_id": "retrieval.hit_rate_at_k", "status": "ok", "mean_a": 0.90, "mean_b": 0.80},
+        {"metric_id": "retrieval.coverage", "status": "ok", "mean_a": 0.75, "mean_b": 0.75},
+    ]
+    res_mix = compute_retrieval_verdict(rows_mixed)
+    assert res_mix["status"] == "tie"
+    assert res_mix["winner"] == "tie"
+    assert res_mix["metrics_won"] == {"a": 2, "b": 2, "tie": 2}
+
+    # Fewer than 2 graded rows -> not_available
+    rows_sparse = [
+        {"metric_id": "retrieval.chunk_count", "status": "ok", "mean_a": 5.0, "mean_b": 5.0},
+        {"metric_id": "retrieval.recall_at_k", "status": "ok", "mean_a": 0.80, "mean_b": 0.50},
+        {
+            "metric_id": "retrieval.precision_at_k",
+            "status": "unavailable",
+            "mean_a": None,
+            "mean_b": None,
+        },
+    ]
+    res_sparse = compute_retrieval_verdict(rows_sparse)
+    assert res_sparse["status"] == "not_available"
+    assert res_sparse["winner"] is None
+
+    # Snapshot drift under strict policy -> blocked
+    res_blocked = compute_retrieval_verdict(rows_a_wins, snapshot_blocked=True)
+    assert res_blocked["status"] == "blocked"
+    assert res_blocked["winner"] == "inconclusive"
+
+    # Answer Quality verdict remains completely independent (inconclusive on small delta)
+    aq_cases = [
+        {
+            "case_id": f"c{i}",
+            "case_index": i,
+            "status": "finished",
+            "deterministic_a": {"deterministic_indicator_composite": sa, "run_status": "finished"},
+            "deterministic_b": {"deterministic_indicator_composite": sb, "run_status": "finished"},
+            "judge": None,
+            "operational_a": {"succeeded": True, "median_wall_ms": 1000.0},
+            "operational_b": {"succeeded": True, "median_wall_ms": 1000.0},
+        }
+        for i, (sa, sb) in enumerate(
+            [(63.23, 58.23), (57.70, 55.43), (54.08, 66.69), (64.87, 63.12)]
+        )
+    ]
+    aq_verdict = synthesize_comparison_verdict(
+        case_results=aq_cases,
+        corpus_snapshot_consistent=True,
+        snapshot_policy="warn_and_qualify",
+        cache_mode="cold",
+        repetitions=1,
+    )
+    assert aq_verdict["winner"] == "inconclusive"
+    assert aq_verdict["verdicts"]["deterministic"]["winner"] == "tie"

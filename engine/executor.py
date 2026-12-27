@@ -733,6 +733,7 @@ class Executor:
                 passthrough_map=passthrough_map,
                 cache_salt=lambda g_type=gnode.type: self._registry.get_manifest(g_type).code_hash,
                 default_lancedb_uri=self._default_lancedb_uri,
+                workflow_id=self._workflow_id,
             )
 
         initial_state: dict[str, Any] = {}

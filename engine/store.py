@@ -12,6 +12,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -313,6 +314,41 @@ CREATE INDEX IF NOT EXISTS idx_run_workflow_id ON run(workflow_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_updated_at ON workflow(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_index_record_updated_at ON index_record(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_variant_workflow_id ON variant(workflow_id);
+
+CREATE TABLE IF NOT EXISTS knowledge_base (
+    id                     TEXT PRIMARY KEY,
+    display_name           TEXT NOT NULL,
+    description            TEXT NOT NULL DEFAULT '',
+    backend                TEXT NOT NULL DEFAULT 'lancedb',
+    uri                    TEXT NOT NULL,
+    collection_name        TEXT NOT NULL,
+    created_by_pipeline_id TEXT,
+    active_revision        INTEGER NOT NULL DEFAULT 0,
+    frozen                 INTEGER NOT NULL DEFAULT 0,
+    sync_status            TEXT NOT NULL DEFAULT 'ok',
+    last_sync_error        TEXT,
+    created_at             TEXT NOT NULL,
+    updated_at             TEXT NOT NULL,
+    UNIQUE(backend, uri, collection_name)
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_base_revision (
+    kb_id                  TEXT NOT NULL REFERENCES knowledge_base(id) ON DELETE CASCADE,
+    revision               INTEGER NOT NULL,
+    manifest_hash          TEXT NOT NULL,
+    ingestion_pipeline_id  TEXT,
+    embedding_json         TEXT NOT NULL,
+    chunking_json          TEXT NOT NULL,
+    documents_json         TEXT NOT NULL,
+    document_count         INTEGER NOT NULL DEFAULT 0,
+    chunk_count            INTEGER NOT NULL DEFAULT 0,
+    change_reason          TEXT NOT NULL DEFAULT 'ingest',
+    source_run_id          TEXT,
+    created_at             TEXT NOT NULL,
+    PRIMARY KEY (kb_id, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_kb_rev_hash ON knowledge_base_revision(manifest_hash);
+CREATE INDEX IF NOT EXISTS idx_kb_updated_at ON knowledge_base(updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS workflow_comparison (
     id                        TEXT PRIMARY KEY,
@@ -1380,6 +1416,7 @@ class RunStore:
                     dimension=excluded.dimension,
                     chunker_hash=excluded.chunker_hash,
                     prefix_scheme=excluded.prefix_scheme,
+                    workflow_id=COALESCE(excluded.workflow_id, index_record.workflow_id),
                     backend=excluded.backend,
                     uri=COALESCE(excluded.uri, index_record.uri),
                     status=excluded.status,
@@ -1411,6 +1448,30 @@ class RunStore:
                 "SELECT * FROM index_record WHERE collection_name = ?", (collection_name,)
             ).fetchone()
             return dict(row) if row else None
+
+    def get_index_record_by_binding(
+        self, backend: str, uri: str | None, collection_name: str
+    ) -> dict[str, Any] | None:
+        """Return ``index_record`` only when ``(backend, uri, collection_name)`` all match."""
+        rec = self.get_index_record(collection_name)
+        if rec is None:
+            return None
+        clean_backend = str(backend or "lancedb").strip().lower() or "lancedb"
+        rec_backend = str(rec.get("backend") or "lancedb").strip().lower() or "lancedb"
+        if rec_backend != clean_backend:
+            return None
+        norm_req_uri = self._normalize_kb_uri(
+            uri, backend=clean_backend, default_uri=self._default_lancedb_uri
+        )
+        norm_rec_uri = self._normalize_kb_uri(
+            rec.get("uri"), backend=rec_backend, default_uri=self._default_lancedb_uri
+        )
+        if clean_backend == "lancedb":
+            if os.path.normcase(norm_req_uri) != os.path.normcase(norm_rec_uri):
+                return None
+        elif norm_req_uri != norm_rec_uri:
+            return None
+        return rec
 
     def list_index_records(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -1458,6 +1519,465 @@ class RunStore:
             )
             self._conn.commit()
             return cur.rowcount > 0
+
+    # -- Logical Knowledge Bases & Immutable Revision Manifests ----------------
+
+    @staticmethod
+    def _normalize_kb_uri(uri: str | None, *, backend: str, default_uri: str) -> str:
+        raw = str(uri or "").strip() or str(default_uri or ".ragshell/lancedb")
+        if backend == "lancedb":
+            try:
+                return str(Path(raw).expanduser().resolve())
+            except OSError:
+                return raw
+        return raw
+
+    @staticmethod
+    def _compute_kb_manifest_hash(
+        *,
+        embedding: dict[str, Any],
+        chunking: dict[str, Any],
+        documents: list[dict[str, Any]],
+    ) -> str:
+        sorted_docs = sorted(
+            documents,
+            key=lambda d: (
+                str(d.get("asset_id") or ""),
+                str(d.get("file_name") or ""),
+                str(d.get("source") or ""),
+                int(d.get("chunk_count") or 0),
+            ),
+        )
+        payload = {
+            "embedding": embedding,
+            "chunking": chunking,
+            "documents": sorted_docs,
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
+    @staticmethod
+    def _hydrate_kb_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        d = dict(row)
+        d["frozen"] = bool(d.get("frozen"))
+        return d
+
+    @staticmethod
+    def _hydrate_kb_rev_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        d = dict(row)
+        for col, fallback in (
+            ("embedding_json", {}),
+            ("chunking_json", {}),
+            ("documents_json", []),
+        ):
+            raw = d.pop(col, None)
+            key = col[:-5]  # strip _json
+            try:
+                d[key] = json.loads(raw) if isinstance(raw, str) and raw else fallback
+            except Exception:
+                d[key] = fallback
+        return d
+
+    def _allocate_kb_id_locked(self, base_name: str, *, backend: str, uri: str) -> str:
+        candidate = str(base_name or "").strip() or "knowledge_base"
+        row = self._conn.execute(
+            "SELECT id FROM knowledge_base WHERE id = ?", (candidate,)
+        ).fetchone()
+        if row is None:
+            return candidate
+        digest = hashlib.sha256(f"{backend}:{uri}:{candidate}".encode()).hexdigest()[:8]
+        suffixed = f"{candidate}_{digest}"
+        row2 = self._conn.execute(
+            "SELECT id FROM knowledge_base WHERE id = ?", (suffixed,)
+        ).fetchone()
+        if row2 is None:
+            return suffixed
+        return f"{candidate}_{uuid.uuid4().hex[:8]}"
+
+    def ensure_knowledge_base(
+        self,
+        backend: str,
+        uri: str | None,
+        collection_name: str,
+        *,
+        kb_id: str | None = None,
+        display_name: str | None = None,
+        description: str = "",
+        created_by_pipeline_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently find or create a KB bound to ``(backend, uri, collection_name)``."""
+        clean_backend = str(backend or "lancedb").strip().lower() or "lancedb"
+        canon_uri = self._normalize_kb_uri(
+            uri, backend=clean_backend, default_uri=self._default_lancedb_uri
+        )
+        clean_coll = str(collection_name or "").strip()
+        if not clean_coll:
+            raise ValueError("collection_name must be non-empty.")
+
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            existing = self._conn.execute(
+                """
+                SELECT * FROM knowledge_base
+                WHERE backend = ? AND uri = ? AND collection_name = ?
+                """,
+                (clean_backend, canon_uri, clean_coll),
+            ).fetchone()
+            if existing is not None:
+                return self._hydrate_kb_row(existing)
+
+            new_id = (
+                str(kb_id).strip()
+                if kb_id and str(kb_id).strip()
+                else self._allocate_kb_id_locked(clean_coll, backend=clean_backend, uri=canon_uri)
+            )
+            label = str(display_name or "").strip() or clean_coll
+            self._conn.execute(
+                """
+                INSERT INTO knowledge_base (
+                    id, display_name, description, backend, uri, collection_name,
+                    created_by_pipeline_id, active_revision, frozen, sync_status,
+                    last_sync_error, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 'ok', NULL, ?, ?)
+                """,
+                (
+                    new_id,
+                    label,
+                    str(description or ""),
+                    clean_backend,
+                    canon_uri,
+                    clean_coll,
+                    created_by_pipeline_id,
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM knowledge_base WHERE id = ?", (new_id,)
+            ).fetchone()
+            return self._hydrate_kb_row(row)
+
+    def get_knowledge_base(self, kb_id: str) -> dict[str, Any] | None:
+        clean_id = str(kb_id or "").strip()
+        if not clean_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM knowledge_base WHERE id = ?", (clean_id,)
+            ).fetchone()
+            return self._hydrate_kb_row(row) if row else None
+
+    def get_knowledge_base_by_binding(
+        self, backend: str, uri: str | None, collection_name: str
+    ) -> dict[str, Any] | None:
+        clean_backend = str(backend or "lancedb").strip().lower() or "lancedb"
+        canon_uri = self._normalize_kb_uri(
+            uri, backend=clean_backend, default_uri=self._default_lancedb_uri
+        )
+        clean_coll = str(collection_name or "").strip()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM knowledge_base
+                WHERE backend = ? AND uri = ? AND collection_name = ?
+                """,
+                (clean_backend, canon_uri, clean_coll),
+            ).fetchone()
+            return self._hydrate_kb_row(row) if row else None
+
+    def get_latest_knowledge_base_revision(self, kb_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM knowledge_base_revision
+                WHERE kb_id = ?
+                ORDER BY revision DESC
+                LIMIT 1
+                """,
+                (kb_id,),
+            ).fetchone()
+            return self._hydrate_kb_rev_row(row) if row else None
+
+    def list_knowledge_base_revisions(
+        self, kb_id: str, *, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 200))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM knowledge_base_revision
+                WHERE kb_id = ?
+                ORDER BY revision DESC
+                LIMIT ?
+                """,
+                (kb_id, safe_limit),
+            ).fetchall()
+            return [self._hydrate_kb_rev_row(r) for r in rows]
+
+    def list_knowledge_bases(self) -> list[dict[str, Any]]:
+        """List all logical KBs enriched with their latest revision manifest summary."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM knowledge_base ORDER BY updated_at DESC"
+            ).fetchall()
+            items: list[dict[str, Any]] = []
+            for r in rows:
+                kb = self._hydrate_kb_row(r)
+                rev_row = self._conn.execute(
+                    """
+                    SELECT * FROM knowledge_base_revision
+                    WHERE kb_id = ?
+                    ORDER BY revision DESC
+                    LIMIT 1
+                    """,
+                    (kb["id"],),
+                ).fetchone()
+                kb["latest_manifest"] = self._hydrate_kb_rev_row(rev_row) if rev_row else None
+                kb["is_legacy"] = bool(
+                    kb["latest_manifest"]
+                    and isinstance(kb["latest_manifest"].get("chunking"), dict)
+                    and kb["latest_manifest"]["chunking"].get("legacy") is True
+                )
+                items.append(kb)
+            return items
+
+    def update_knowledge_base(
+        self,
+        kb_id: str,
+        *,
+        display_name: str | None = None,
+        description: str | None = None,
+        frozen: bool | None = None,
+    ) -> dict[str, Any] | None:
+        sets: list[str] = []
+        params: list[Any] = []
+        if display_name is not None:
+            clean_name = str(display_name).strip()
+            if not clean_name:
+                raise ValueError("display_name cannot be empty.")
+            sets.append("display_name = ?")
+            params.append(clean_name[:120])
+        if description is not None:
+            sets.append("description = ?")
+            params.append(str(description)[:500])
+        if frozen is not None:
+            sets.append("frozen = ?")
+            params.append(1 if frozen else 0)
+        if not sets:
+            return self.get_knowledge_base(kb_id)
+
+        now = datetime.now(timezone.utc).isoformat()
+        sets.append("updated_at = ?")
+        params.append(now)
+        params.append(kb_id)
+        with self._lock:
+            cur = self._conn.execute(
+                f"UPDATE knowledge_base SET {', '.join(sets)} WHERE id = ?",
+                tuple(params),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM knowledge_base WHERE id = ?", (kb_id,)
+            ).fetchone()
+            return self._hydrate_kb_row(row) if row else None
+
+    def set_knowledge_base_sync_status(
+        self,
+        kb_id: str,
+        *,
+        sync_status: str,
+        last_sync_error: str | None = None,
+    ) -> bool:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE knowledge_base
+                SET sync_status = ?, last_sync_error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (sync_status, last_sync_error, now, kb_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def record_knowledge_base_revision(
+        self,
+        kb_id: str,
+        *,
+        embedding: dict[str, Any],
+        chunking: dict[str, Any],
+        documents: list[dict[str, Any]],
+        document_count: int,
+        chunk_count: int,
+        change_reason: str = "ingest",
+        source_run_id: str | None = None,
+        ingestion_pipeline_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Append a new revision ONLY when manifest content/config changed.
+
+        If the latest revision already matches the canonical ``manifest_hash``,
+        returns that revision with ``revision_created=False`` and clears any
+        pending ``needs_reconcile`` flag without creating a noisy duplicate revision.
+        """
+        sorted_docs = sorted(
+            documents,
+            key=lambda d: (
+                str(d.get("asset_id") or ""),
+                str(d.get("file_name") or ""),
+                str(d.get("source") or ""),
+                int(d.get("chunk_count") or 0),
+            ),
+        )
+        manifest_hash = self._compute_kb_manifest_hash(
+            embedding=embedding,
+            chunking=chunking,
+            documents=sorted_docs,
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            kb_row = self._conn.execute(
+                "SELECT * FROM knowledge_base WHERE id = ?", (kb_id,)
+            ).fetchone()
+            if kb_row is None:
+                raise KeyError(f"Unknown knowledge_base '{kb_id}'.")
+
+            latest = self._conn.execute(
+                """
+                SELECT * FROM knowledge_base_revision
+                WHERE kb_id = ?
+                ORDER BY revision DESC
+                LIMIT 1
+                """,
+                (kb_id,),
+            ).fetchone()
+            if (
+                latest is not None
+                and str(latest["manifest_hash"]) == manifest_hash
+                and int(latest["document_count"]) == int(document_count)
+                and int(latest["chunk_count"]) == int(chunk_count)
+            ):
+                if kb_row["sync_status"] != "ok" or kb_row["last_sync_error"] is not None:
+                    self._conn.execute(
+                        """
+                        UPDATE knowledge_base
+                        SET sync_status = 'ok', last_sync_error = NULL, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, kb_id),
+                    )
+                    self._conn.commit()
+                res = self._hydrate_kb_rev_row(latest)
+                res["revision_created"] = False
+                return res
+
+            next_rev = int(kb_row["active_revision"] or 0) + 1
+            if latest is not None:
+                next_rev = max(next_rev, int(latest["revision"]) + 1)
+
+            self._conn.execute(
+                """
+                INSERT INTO knowledge_base_revision (
+                    kb_id, revision, manifest_hash, ingestion_pipeline_id,
+                    embedding_json, chunking_json, documents_json,
+                    document_count, chunk_count, change_reason, source_run_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    kb_id,
+                    next_rev,
+                    manifest_hash,
+                    ingestion_pipeline_id,
+                    json.dumps(embedding, sort_keys=True, separators=(",", ":")),
+                    json.dumps(chunking, sort_keys=True, separators=(",", ":")),
+                    json.dumps(sorted_docs, sort_keys=True, separators=(",", ":")),
+                    int(document_count),
+                    int(chunk_count),
+                    str(change_reason or "ingest"),
+                    source_run_id,
+                    now,
+                ),
+            )
+            self._conn.execute(
+                """
+                UPDATE knowledge_base
+                SET active_revision = ?, sync_status = 'ok', last_sync_error = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (next_rev, now, kb_id),
+            )
+            self._conn.commit()
+            created = self._conn.execute(
+                """
+                SELECT * FROM knowledge_base_revision
+                WHERE kb_id = ? AND revision = ?
+                """,
+                (kb_id, next_rev),
+            ).fetchone()
+            res = self._hydrate_kb_rev_row(created)
+            res["revision_created"] = True
+            return res
+
+    def delete_knowledge_base_if_empty(self, kb_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM knowledge_base WHERE id = ?", (kb_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def sync_legacy_knowledge_bases(self, default_uri: str | None = None) -> int:
+        """Register metadata-only Legacy KBs for existing ``index_record`` rows.
+
+        Never re-ingests, modifies, or deletes vector data; honestly records
+        unknown historical parameters as ``null`` / ``legacy: true``.
+        """
+        created_count = 0
+        fallback_uri = default_uri or self._default_lancedb_uri
+        for rec in self.list_index_records():
+            backend = str(rec.get("backend") or "lancedb").strip().lower() or "lancedb"
+            uri = str(rec.get("uri") or fallback_uri)
+            coll = str(rec.get("collection_name") or "").strip()
+            if not coll:
+                continue
+            existing = self.get_knowledge_base_by_binding(backend, uri, coll)
+            if existing is not None and int(existing.get("active_revision") or 0) > 0:
+                continue
+            kb = existing or self.ensure_knowledge_base(
+                backend,
+                uri,
+                coll,
+                display_name=coll,
+                created_by_pipeline_id=None,
+            )
+            raw_model = str(rec.get("embedder_model") or "").strip()
+            known_model = raw_model if raw_model and raw_model.lower() != "unknown" else None
+            raw_chunker = str(rec.get("chunker_hash") or "").strip()
+            raw_prefix = str(rec.get("prefix_scheme") or "").strip()
+            self.record_knowledge_base_revision(
+                kb["id"],
+                ingestion_pipeline_id=None,
+                embedding={
+                    "provider": None,
+                    "model": known_model,
+                    "dimension": int(rec.get("dimension") or 0) or None,
+                    "prefix_scheme": raw_prefix or None,
+                    "legacy": True,
+                },
+                chunking={
+                    "legacy": True,
+                    "chunker_hash": raw_chunker or None,
+                    "parameters_unknown": True,
+                },
+                documents=[],
+                document_count=int(rec.get("document_count") or 0),
+                chunk_count=int(rec.get("chunk_count") or 0),
+                change_reason="legacy_import",
+                source_run_id=None,
+            )
+            created_count += 1
+        return created_count
 
     # -- Wrapped Worker CRUD (Phase 4 Milestone 2a) ----------------------------
 

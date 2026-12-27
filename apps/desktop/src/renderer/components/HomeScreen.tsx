@@ -580,10 +580,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       <p className="rs-tpl-card-desc" title={tpl.description}>
                         {tpl.description}
                       </p>
-                    </div>
-
-                    <div className="rs-tpl-card-bottom">
-                      {meta.pipelineSteps.length > 0 ? (
+                      {meta.pipelineSteps.length > 0 && (
                         <div className="rs-tpl-pipeline" aria-label="Pipeline flow">
                           {meta.pipelineSteps.map((step, idx) => (
                             <React.Fragment key={step}>
@@ -594,9 +591,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                             </React.Fragment>
                           ))}
                         </div>
-                      ) : (
-                        <code className="rs-tpl-node-tag">{meta.tagLabel}</code>
                       )}
+                    </div>
+
+                    <div className="rs-tpl-card-bottom">
+                      <code className="rs-tpl-node-tag">{meta.tagLabel}</code>
 
                       <button
                         type="button"

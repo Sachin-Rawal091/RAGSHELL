@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  KnowledgeBaseRecord,
   NodeManifest,
   ProviderCatalogEntry,
   ProviderModelsResponse,
@@ -19,6 +20,11 @@ import {
   type ConfigSectionOpenMap,
 } from "../utils/configSectionUtils";
 import { getChunkerUnitLabel, getChunkerValidationErrors } from "../utils/chunkerUiUtils";
+import {
+  findKnowledgeBaseForCollection,
+  formatKnowledgeBaseOptionLabel,
+  getKnowledgeBaseFieldWarning,
+} from "../utils/knowledgeBaseUtils";
 import {
   formatKeySourceBadge,
   getMatchingDimensionForModel,
@@ -49,6 +55,7 @@ interface ConfigPanelProps {
   loadingModelsProfileId?: string | null;
   onLoadProfileModels?: (profileId: string, forceRefresh?: boolean) => void;
   onOpenProviders?: () => void;
+  knowledgeBases?: KnowledgeBaseRecord[];
 }
 
 export const ConfigPanel: React.FC<ConfigPanelProps> = React.memo(({
@@ -64,6 +71,7 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = React.memo(({
   loadingModelsProfileId = null,
   onLoadProfileModels,
   onOpenProviders,
+  knowledgeBases = [],
 }) => {
   const [browsingField, setBrowsingField] = useState<string | null>(null);
   const [browseError, setBrowseError] = useState<string | null>(null);
@@ -228,7 +236,17 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = React.memo(({
     }
   };
 
+  const hasKnowledgeBaseField = useMemo(() => {
+    const schemaProps: Record<string, unknown> = manifest?.config_schema?.properties || {};
+    return Object.values(schemaProps).some(
+      (p) => resolvePropertySchema(p, manifest?.config_schema).format === "knowledge_base"
+    );
+  }, [manifest]);
+
   const renderField = (key: string, rawPropSchema: any) => {
+    if (key === "knowledge_base_id" && hasKnowledgeBaseField) {
+      return null;
+    }
     const propSchema = resolvePropertySchema(rawPropSchema, manifest.config_schema);
     const currentVal = config[key] !== undefined ? config[key] : propSchema.default ?? "";
     const pathFormat =
@@ -237,6 +255,7 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = React.memo(({
         : null;
     const isProviderProfileFormat = propSchema.format === "provider_profile";
     const isCodePythonFormat = propSchema.format === "code_python";
+    const isKnowledgeBaseFormat = propSchema.format === "knowledge_base";
     const modelFormat =
       propSchema.format === "llm_model" || propSchema.format === "embedding_model"
         ? (propSchema.format as "llm_model" | "embedding_model")
@@ -280,7 +299,8 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = React.memo(({
       (Boolean(pathFormat) ||
         isProviderProfileFormat ||
         Boolean(modelFormat) ||
-        isCodePythonFormat);
+        isCodePythonFormat ||
+        isKnowledgeBaseFormat);
 
     const dynamicUnit = getChunkerUnitLabel(manifest.id, config, key);
     const typeLabel = dynamicUnit || pathFormat || propSchema.type;
@@ -565,6 +585,115 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = React.memo(({
             />
           </div>
         )}
+
+        {/* Knowledge Base Selector (format === "knowledge_base") */}
+        {propSchema.type === "string" && isKnowledgeBaseFormat && (() => {
+          const isSink = manifest.id === "lancedb_store";
+          const isOptionalBm25 = manifest.id === "bm25_retriever";
+          const currentName = String(currentVal ?? "").trim();
+          const defaultUri = String(
+            resolvePropertySchema(properties.uri, manifest.config_schema).default ?? ""
+          );
+          const currentKbId =
+            typeof config.knowledge_base_id === "string" ? config.knowledge_base_id : "";
+          const selectedKb = findKnowledgeBaseForCollection(
+            knowledgeBases,
+            currentName,
+            currentKbId,
+            typeof config.uri === "string" && config.uri.trim()
+              ? { backend: "lancedb", uri: config.uri.trim() }
+              : undefined
+          );
+          const kbWarning = getKnowledgeBaseFieldWarning(selectedKb, manifest.id);
+          const sentinelValue = currentName ? `__raw__:${currentName}` : "";
+          const selectValue = selectedKb ? selectedKb.id : sentinelValue;
+          return (
+            <div className="rs-cfg-field-stack">
+              <select
+                id={fieldId}
+                value={selectValue}
+                onChange={(e) => {
+                  const picked = e.target.value;
+                  if (!picked) {
+                    onConfigChange(nodeId, {
+                      ...config,
+                      [key]: "",
+                      knowledge_base_id: "",
+                      uri: defaultUri,
+                    });
+                    return;
+                  }
+                  if (picked.startsWith("__raw__:")) {
+                    const rawName = picked.slice("__raw__:".length);
+                    onConfigChange(nodeId, {
+                      ...config,
+                      [key]: rawName,
+                      knowledge_base_id: "",
+                      uri: defaultUri,
+                    });
+                    return;
+                  }
+                  const pickedKb = knowledgeBases.find((kb) => kb.id === picked);
+                  if (!pickedKb) return;
+                  onConfigChange(nodeId, {
+                    ...config,
+                    [key]: pickedKb.collection_name,
+                    knowledge_base_id: pickedKb.id,
+                    uri: pickedKb.uri,
+                  });
+                }}
+                className="rs-cfg-control rs-cfg-select"
+              >
+                {isOptionalBm25 && <option value="">Wired candidates only (no FTS)</option>}
+                {!selectedKb && currentName && (
+                  <option value={sentinelValue}>
+                    {isSink ? `${currentName} (new KB)` : `${currentName} (missing)`}
+                  </option>
+                )}
+                {!isOptionalBm25 && knowledgeBases.length === 0 && !currentName && (
+                  <option value="">No Knowledge Bases yet</option>
+                )}
+                {knowledgeBases.map((kb) => (
+                  <option key={kb.id} value={kb.id}>
+                    {formatKnowledgeBaseOptionLabel(kb, knowledgeBases)}
+                  </option>
+                ))}
+              </select>
+              {isSink && (
+                <input
+                  type="text"
+                  placeholder="Or enter new KB name (e.g. standardiq_v2)"
+                  aria-label="New Knowledge Base name"
+                  value={currentName}
+                  onChange={(e) => {
+                    const typed = e.target.value;
+                    const trimmed = typed.trim();
+                    const matches = knowledgeBases.filter((kb) => kb.collection_name === trimmed);
+                    const matched = matches.length === 1 ? matches[0] : undefined;
+                    onConfigChange(nodeId, {
+                      ...config,
+                      [key]: typed,
+                      knowledge_base_id: matched ? matched.id : "",
+                      uri: matched ? matched.uri : defaultUri,
+                    });
+                  }}
+                  className="rs-cfg-control"
+                />
+              )}
+              {kbWarning && (
+                <div
+                  role="note"
+                  className={`rs-cfg-alert ${
+                    kbWarning.tone === "warning" ? "rs-cfg-alert-warning" : "rs-cfg-alert-info"
+                  }`}
+                >
+                  <AlertTriangle size={12} aria-hidden="true" />
+                  <span>{kbWarning.text}</span>
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Shared JSON-Schema Basic Field Renderer */}
         {!isSpecializedStringField && (

@@ -386,6 +386,71 @@ def get_ingestion_template() -> GraphDefinition:
     )
 
 
+def get_token_ingestion_template() -> GraphDefinition:
+    """Token-chunked ingestion pipeline writing to a dedicated Knowledge Base."""
+    return GraphDefinition(
+        id="template_ingestion_token",
+        name="Token-Chunked Ingestion (New KB)",
+        nodes=[
+            GraphNode(
+                id="f_load",
+                type="folder_loader",
+                config={"folder_path": "./data", "recursive": True},
+                position={"x": 80, "y": 150},
+            ),
+            GraphNode(
+                id="t_chunk",
+                type="token_chunker",
+                config={
+                    "chunk_size": 256,
+                    "chunk_overlap": 32,
+                    "tiktoken_encoding": "cl100k_base",
+                    "overlap_mode": "word_tail",
+                },
+                position={"x": 380, "y": 150},
+            ),
+            GraphNode(
+                id="emb_tok",
+                type="litellm_embedder",
+                config={"model": "ollama/nomic-embed-text", "dimension": 768},
+                position={"x": 680, "y": 100},
+            ),
+            GraphNode(
+                id="st_tok",
+                type="lancedb_store",
+                config={"uri": ".ragshell/lancedb", "table_name": "knowledge_tok_256"},
+                position={"x": 980, "y": 150},
+            ),
+        ],
+        edges=[
+            GraphEdge(
+                source_node="f_load",
+                source_port="documents",
+                target_node="t_chunk",
+                target_port="documents",
+            ),
+            GraphEdge(
+                source_node="t_chunk",
+                source_port="chunks",
+                target_node="emb_tok",
+                target_port="chunks",
+            ),
+            GraphEdge(
+                source_node="t_chunk",
+                source_port="chunks",
+                target_node="st_tok",
+                target_port="chunks",
+            ),
+            GraphEdge(
+                source_node="emb_tok",
+                source_port="embeddings",
+                target_node="st_tok",
+                target_port="embeddings",
+            ),
+        ],
+    )
+
+
 def get_agentic_rag_template() -> GraphDefinition:
     """Self-correcting Agentic RAG loop transforming every query before retrieval and on retry."""
     return GraphDefinition(
@@ -537,5 +602,15 @@ ALL_TEMPLATES: dict[str, dict[str, Any]] = {
         ),
         "category": "ingestion",
         "graph": get_ingestion_template(),
+    },
+    "ingestion_token": {
+        "id": "ingestion_token",
+        "name": "Token-Chunked Ingestion (New KB)",
+        "description": (
+            "Token-budget chunking pipeline that stores documents in a separate "
+            "Knowledge Base (knowledge_tok_256) for chunking experiments."
+        ),
+        "category": "ingestion",
+        "graph": get_token_ingestion_template(),
     },
 }

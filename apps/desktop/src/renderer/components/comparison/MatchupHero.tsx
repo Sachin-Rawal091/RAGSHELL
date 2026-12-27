@@ -8,9 +8,14 @@ import {
   Info,
   Scale,
 } from "lucide-react";
-import type { ComparisonDetail, QualityVerdictDetail } from "../../types";
+import type {
+  ComparisonDetail,
+  QualityVerdictDetail,
+  RetrievalVerdictDetail,
+} from "../../types";
 import { formatDurationMs } from "../../utils/comparisonUtils";
 import {
+  deriveRetrievalVerdictFromScorecard,
   humanizeEvaluationMode,
   humanizeSnapshotState,
 } from "./metricDisplayUtils";
@@ -81,6 +86,23 @@ function summarizeVerdictCard(
   };
 }
 
+function summarizeRetrievalCard(
+  v: RetrievalVerdictDetail,
+  nameA: string,
+  nameB: string
+): { value: string; tone: "success" | "info" | "warning" | "neutral"; detail: string } {
+  if (v.status === "blocked") {
+    return { value: "Blocked", tone: "warning", detail: v.reason };
+  }
+  if (v.winner === "b") {
+    return { value: `B · ${nameB}`, tone: "success", detail: v.reason };
+  }
+  if (v.winner === "a") {
+    return { value: `A · ${nameA}`, tone: "info", detail: v.reason };
+  }
+  return { value: "Tie", tone: "neutral", detail: v.reason };
+}
+
 function formatRecBasisLabel(basis: string): string {
   if (basis === "quality_judge") return "LLM Judge quality";
   if (basis === "quality_deterministic") return "Deterministic quality";
@@ -116,6 +138,15 @@ export const MatchupHero: React.FC<MatchupHeroProps> = ({
   const judgeV = s?.verdicts?.llm_judge;
   const rec = s?.recommendation;
   const hasDualVerdicts = Boolean(detV || judgeV || rec);
+  const rawRetrievalV =
+    s?.verdicts?.retrieval ??
+    deriveRetrievalVerdictFromScorecard(s?.scorecard?.retrieval, {
+      snapshotBlocked:
+        comparison?.protocol.snapshot_policy === "strict_require_consistent" &&
+        comparison?.corpus_snapshot_consistent === false,
+    });
+  const retrievalV =
+    rawRetrievalV && rawRetrievalV.status !== "not_available" ? rawRetrievalV : null;
 
   const winnerSide = s?.winner ?? "inconclusive";
   const deltaPts = aq?.median_score_delta_b_minus_a;
@@ -191,6 +222,7 @@ export const MatchupHero: React.FC<MatchupHeroProps> = ({
 
   const detCard = summarizeVerdictCard(detV, nameA, nameB);
   const judgeCard = summarizeVerdictCard(judgeV, nameA, nameB);
+  const retrievalCard = retrievalV ? summarizeRetrievalCard(retrievalV, nameA, nameB) : null;
   const recCard = (() => {
     if (!rec) return null;
     if (rec.side === "a") {
@@ -273,9 +305,11 @@ export const MatchupHero: React.FC<MatchupHeroProps> = ({
         </div>
       </div>
 
-      {/* Band 2: Structured 3-column Verdict Strip (Deterministic · LLM Judge · Recommendation) */}
+      {/* Band 2: Structured Verdict Strip (Deterministic · LLM Judge · Retrieval · Recommendation) */}
       {hasDualVerdicts && (
-        <div className="rs-cmp-verdict-strip">
+        <div
+          className={`rs-cmp-verdict-strip${retrievalCard ? " rs-cmp-verdict-strip-4" : ""}`}
+        >
           <div className="rs-cmp-verdict-cell">
             <div className="rs-cmp-verdict-cell-head">
               <span className="rs-cmp-verdict-cell-label">Deterministic</span>
@@ -295,6 +329,18 @@ export const MatchupHero: React.FC<MatchupHeroProps> = ({
             </div>
             <p className="rs-cmp-verdict-cell-desc">{judgeCard.detail}</p>
           </div>
+
+          {retrievalCard && (
+            <div className="rs-cmp-verdict-cell">
+              <div className="rs-cmp-verdict-cell-head">
+                <span className="rs-cmp-verdict-cell-label">Retrieval</span>
+                <span className={`rs-theme-badge rs-theme-badge-${retrievalCard.tone}`}>
+                  {retrievalCard.value}
+                </span>
+              </div>
+              <p className="rs-cmp-verdict-cell-desc">{retrievalCard.detail}</p>
+            </div>
+          )}
 
           {recCard && (
             <div className="rs-cmp-verdict-cell">
@@ -338,6 +384,19 @@ export const MatchupHero: React.FC<MatchupHeroProps> = ({
               )}
               {humanizeSnapshotState(comparison.corpus_snapshot_state)}
             </span>
+            {comparison.comparison_scope && (
+              <span
+                className={`rs-theme-badge ${
+                  comparison.comparison_scope === "indexing_experiment"
+                    ? "rs-theme-badge-warning"
+                    : "rs-theme-badge-info"
+                }`}
+              >
+                {comparison.comparison_scope === "indexing_experiment"
+                  ? "Scope: Indexing / KB Experiment"
+                  : "Scope: Same KB (Workflow Only)"}
+              </span>
+            )}
             {!hasDualVerdicts && (
               <span
                 className={`rs-theme-badge ${

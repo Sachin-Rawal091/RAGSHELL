@@ -14,12 +14,24 @@ from engine.contracts import PortType
 from engine.manifest import NodeCategory, NodeManifest, PortDef
 from engine.registry import RunContext
 from engine.security import validate_resource_id
-from nodes.vector_store import open_confined_lancedb_store, validate_index_fingerprint
+from nodes.vector_store import (
+    open_confined_lancedb_store,
+    resolve_knowledge_base_binding,
+    validate_index_fingerprint,
+)
 
 
 class VectorRetrieverConfig(BaseModel):
     uri: str = Field(default=".ragshell/lancedb", description="Vector store path")
-    table_name: str = Field(default="default_table", description="Table name")
+    table_name: str = Field(
+        default="default_table",
+        description="Knowledge Base / table name",
+        json_schema_extra={"format": "knowledge_base"},
+    )
+    knowledge_base_id: str = Field(
+        default="",
+        description="Optional logical Knowledge Base ID override",
+    )
     top_k: int = Field(default=4, ge=1, le=50)
     metric: Literal["cosine", "l2", "dot"] = Field(
         default="cosine",
@@ -45,7 +57,13 @@ async def vector_retriever_run(
     inputs: dict[str, Any], config: dict[str, Any], ctx: RunContext
 ) -> dict[str, Any]:
     cfg = VectorRetrieverConfig.model_validate(config)
-    validate_resource_id(cfg.table_name, label="table_name")
+    eff_raw_uri, eff_table_name, _kb = resolve_knowledge_base_binding(
+        knowledge_base_id=cfg.knowledge_base_id,
+        raw_uri=cfg.uri,
+        table_name=cfg.table_name,
+        ctx=ctx,
+    )
+    validate_resource_id(eff_table_name, label="table_name")
     index_record: dict[str, Any] | None = None
     embeddings_data = inputs.get("embeddings") or {}
     vectors = embeddings_data.get("vectors") if isinstance(embeddings_data, dict) else None
@@ -57,9 +75,9 @@ async def vector_retriever_run(
 
     # --- Hard Rule 7 & D10: Embedding Fingerprint Mismatch Check ----------
     if ctx.store:
-        index_record = ctx.store.get_index_record(cfg.table_name)
+        index_record = ctx.store.get_index_record(eff_table_name)
         validate_index_fingerprint(
-            cfg.table_name,
+            eff_table_name,
             index_record,
             embeddings_data.get("fingerprint") or {},
             query_dim=len(query_vector),
@@ -67,16 +85,18 @@ async def vector_retriever_run(
         )
 
     def _open_and_check_sync() -> tuple[Any, str, bool]:
-        st, c_uri = open_confined_lancedb_store(cfg.uri, cfg.table_name, ctx)
-        table_ok = bool(st._table_exists()) if (index_record and index_record.get("uri")) else True
-        return st, c_uri, table_ok
+        st, c_uri = open_confined_lancedb_store(eff_raw_uri, eff_table_name, ctx)
+        # Preserve synthetic unit-test records with no URI while failing loudly when
+        # a table is missing for unregistered names or URI-backed index records.
+        should_check = index_record is None or bool(index_record.get("uri"))
+        return st, c_uri, (bool(st._table_exists()) if should_check else True)
 
     store, canon_uri, table_ok = await asyncio.to_thread(_open_and_check_sync)
     if not table_ok:
-        if ctx.store:
-            ctx.store.update_index_status(cfg.table_name, "missing")
+        if ctx.store and index_record is not None:
+            ctx.store.update_index_status(eff_table_name, "missing")
         raise FileNotFoundError(
-            f"Vector index table '{cfg.table_name}' is missing at '{canon_uri}'. "
+            f"Vector index table '{eff_table_name}' is missing at '{canon_uri}'. "
             "Re-ingest your documents."
         )
     results = await store.query(query_vector, k=cfg.top_k, metric=cfg.metric)

@@ -24,6 +24,7 @@ import {
 import type {
   GraphMode,
   IndexRecord,
+  KnowledgeBaseRecord,
   NodeManifest,
   ProviderCatalogEntry,
   ProviderModelsResponse,
@@ -69,6 +70,7 @@ export interface BuilderScreenProps {
   manifestsList: NodeManifest[];
   manifests: Record<string, NodeManifest>;
   indices: IndexRecord[];
+  knowledgeBases?: KnowledgeBaseRecord[];
   onDragStartNode: (e: React.DragEvent, nodeType: string) => void;
   onAddFolderNode: () => void;
   onAddFileNode: () => void;
@@ -423,6 +425,7 @@ export const BuilderScreen: React.FC<BuilderScreenProps> = (props) => {
                 loadingModelsProfileId={props.loadingModelsProfileId}
                 onLoadProfileModels={props.onLoadProfileModels}
                 onOpenProviders={props.onOpenProviders}
+                knowledgeBases={props.knowledgeBases}
               />
             }
             traceContent={

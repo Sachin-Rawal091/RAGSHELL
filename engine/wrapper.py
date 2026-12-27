@@ -215,6 +215,7 @@ def make_wrapped_run(
     passthrough_map: dict[str, str] | None = None,
     cache_salt: str | Callable[[], str | None] | None = None,
     default_lancedb_uri: str = ".ragshell/lancedb",
+    workflow_id: str | None = None,
 ) -> Callable[[dict[str, Any]], Any]:
     """Return an **async** callable that wraps *run_fn* with tracing and caching.
 
@@ -376,6 +377,7 @@ def make_wrapped_run(
             runtime_secrets=runtime_secrets,
             iteration=iter_num,
             default_lancedb_uri=default_lancedb_uri,
+            workflow_id=workflow_id,
         )
         node_run_id = uuid.uuid4().hex
         t0 = time.perf_counter()

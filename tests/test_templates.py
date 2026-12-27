@@ -47,6 +47,7 @@ class TestWorkflowTemplates:
             assert "hybrid_rerank" in ids
             assert "hyde_rag" in ids
             assert "ingestion" in ids
+            assert "ingestion_token" in ids
 
             # 2. Get specific template
             single_resp = await client.get("/templates/hybrid_rerank", headers=headers)
@@ -55,3 +56,13 @@ class TestWorkflowTemplates:
             assert data["id"] == "hybrid_rerank"
             assert "graph" in data
             assert len(data["graph"]["nodes"]) >= 7
+
+            # 3. Verify token ingestion template uses a distinct KB from recursive ingestion
+            ing_resp = await client.get("/templates/ingestion_token", headers=headers)
+            assert ing_resp.status_code == 200
+            ing_data = ing_resp.json()
+            assert ing_data["category"] == "ingestion"
+            store_node = next(
+                n for n in ing_data["graph"]["nodes"] if n["type"] == "lancedb_store"
+            )
+            assert store_node["config"]["table_name"] == "knowledge_tok_256"

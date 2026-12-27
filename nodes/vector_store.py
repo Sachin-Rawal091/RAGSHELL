@@ -292,6 +292,8 @@ class LanceDBStore(VectorStoreInterface):
         query: str,
         k: int,
         filter: dict[str, Any] | None = None,
+        *,
+        allow_create_index: bool = True,
     ) -> list[dict[str, Any]]:
         """Run native Rust LanceDB full-text BM25 search across the entire table."""
         q_str = str(query or "").strip()
@@ -326,11 +328,17 @@ class LanceDBStore(VectorStoreInterface):
             )
             if not is_missing_fts:
                 raise
+            if not allow_create_index:
+                raise RuntimeError(
+                    f"Knowledge Base '{self.table_name}' does not have an FTS index for BM25 "
+                    "search. Read-only queries cannot build indices on disk; unfreeze/re-index "
+                    "the Knowledge Base first."
+                ) from exc
             _invalidate_table_handle(self._norm_uri, self.table_name)
             tbl = self._open_existing_table_sync(use_cache=False)
             if tbl is None:
                 return []
-            # Lazily build FTS index for legacy tables that predate Stage 2.
+            # Lazily build FTS index for writable legacy tables that predate Stage 2.
             self._ensure_fts_index_sync(tbl, replace=True)
             rows = _exec(tbl)
 
@@ -348,8 +356,16 @@ class LanceDBStore(VectorStoreInterface):
         query: str,
         k: int,
         filter: dict[str, Any] | None = None,
+        *,
+        allow_create_index: bool = True,
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self.search_fts_sync, query, k, filter)
+        return await asyncio.to_thread(
+            self.search_fts_sync,
+            query,
+            k,
+            filter,
+            allow_create_index=allow_create_index,
+        )
 
     def _delete_sync(self, filter: dict[str, Any]) -> None:
         tbl = self._open_existing_table_sync()
@@ -448,7 +464,7 @@ class LanceDBStore(VectorStoreInterface):
         return await asyncio.to_thread(self.stats_sync)
 
     def list_documents_sync(
-        self, *, query: str = "", max_scan: int = 10_000
+        self, *, query: str = "", max_scan: int | None = 10_000
     ) -> tuple[list[VectorStoreDocumentSummary], int, int, bool]:
         """Group chunks strictly by canonical ``asset_id`` (legacy missing IDs separated)."""
         tbl = self._open_existing_table_sync(use_cache=False)
@@ -527,9 +543,24 @@ class LanceDBStore(VectorStoreInterface):
         return summaries, total_rows, unidentified_count, truncated
 
     async def list_documents(
-        self, *, query: str = "", max_scan: int = 10_000
+        self, *, query: str = "", max_scan: int | None = 10_000
     ) -> tuple[list[VectorStoreDocumentSummary], int, int, bool]:
         return await asyncio.to_thread(self.list_documents_sync, query=query, max_scan=max_scan)
+
+    def sample_chunker_config_sync(self) -> dict[str, Any] | None:
+        """Read one row's metadata to recover ``chunker_config`` during reconciliation."""
+        tbl = self._open_existing_table_sync(use_cache=False)
+        if tbl is None:
+            return None
+        available = {f.name for f in tbl.schema}
+        if "metadata" not in available:
+            return None
+        rows = tbl.search().select(["metadata"]).limit(1).to_list()
+        if not rows:
+            return None
+        meta = _parse_row_metadata(rows[0].get("metadata"))
+        cfg = meta.get("chunker_config")
+        return dict(cfg) if isinstance(cfg, dict) else None
 
     def _refresh_existing_fts_sync(self, tbl: Any) -> None:
         if not hasattr(tbl, "list_indices"):
@@ -765,9 +796,39 @@ class LanceDBBackend:
         return await LanceDBStore(uri=uri, table_name=collection_name).drop_table()
 
 
+class KnowledgeBaseSyncError(RuntimeError):
+    """Raised when vector storage changed (or partially wrote) but SQLite sync failed."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kb_id: str | None = None,
+        collection_name: str,
+        sync_error: str,
+        actual_document_count: int | None = None,
+        actual_chunk_count: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.kb_id = kb_id
+        self.collection_name = collection_name
+        self.sync_error = sync_error
+        self.reconcile_available = True
+        self.actual_document_count = actual_document_count
+        self.actual_chunk_count = actual_chunk_count
+
+
 class LanceDBStoreConfig(BaseModel):
     uri: str = Field(default=".ragshell/lancedb", description="Local folder for LanceDB data")
-    table_name: str = Field(default="default_table", description="Table name for vector storage")
+    table_name: str = Field(
+        default="default_table",
+        description="Knowledge Base / table name for vector storage",
+        json_schema_extra={"format": "knowledge_base"},
+    )
+    knowledge_base_id: str = Field(
+        default="",
+        description="Optional logical Knowledge Base ID override",
+    )
     top_k: int = Field(default=4, ge=1, le=50)
     metric: Literal["cosine", "l2", "dot"] = Field(
         default="cosine",
@@ -832,7 +893,29 @@ def validate_index_fingerprint(
             actual=actual_fp,
         )
 
-    # 2. Model mismatch
+    # 1b. On ingest, protect explicitly registered legacy KBs with unknown model
+    if (
+        operation == "ingest"
+        and index_record.get("status") == "legacy"
+        and str(idx_model or "").lower() == "unknown"
+    ):
+        raise FingerprintMismatchError(
+            f"Knowledge Base '{table_name}' is a legacy index with unknown historical embedding "
+            f"model metadata. Create a new Knowledge Base (e.g. '{table_name}_v2') instead of "
+            "mixing new embeddings into legacy vector data.",
+            expected=expected_fp,
+            actual=actual_fp,
+        )
+
+    # 2. Model mismatch (strict on ingest when idx_model is known and incoming is empty)
+    if operation == "ingest" and idx_model and (not q_model or str(q_model).lower() == "unknown"):
+        raise FingerprintMismatchError(
+            f"Embedding model mismatch on index '{table_name}': "
+            f"index requires model '{idx_model}' (dim {idx_dim}), "
+            f"but incoming embeddings did not specify a model. {action_msg}",
+            expected=expected_fp,
+            actual=actual_fp,
+        )
     if idx_model and q_model and idx_model != q_model:
         raise FingerprintMismatchError(
             f"Embedding model mismatch on index '{table_name}': "
@@ -854,8 +937,31 @@ def validate_index_fingerprint(
             actual=actual_fp,
         )
 
-    # 4. Chunker hash advisory (e.g. token-v1 / recursive-v1 vs v2 upgrade)
+    # 3b. On ingest, protect orphan legacy tables (empty embedder_model) even when prefix matches
+    if operation == "ingest" and index_record.get("status") == "legacy" and not idx_model:
+        raise FingerprintMismatchError(
+            f"Knowledge Base '{table_name}' is a legacy index with unknown historical embedding "
+            f"model metadata. Create a new Knowledge Base (e.g. '{table_name}_v2') instead of "
+            "mixing new embeddings into legacy vector data.",
+            expected=expected_fp,
+            actual=actual_fp,
+        )
+
+    # 4. Chunker hash: blocking on ingest (1 KB = 1 chunking config), advisory on query
+    if check_chunker and idx_chunker and operation == "ingest" and not q_chunker:
+        raise ValueError(
+            f"Chunking configuration mismatch on Knowledge Base '{table_name}': "
+            f"existing KB requires chunker_hash '{idx_chunker}', "
+            f"but incoming chunks did not supply a chunker_hash. "
+            f"Create a new Knowledge Base (e.g. '{table_name}_v2') to keep manifests accurate."
+        )
     if check_chunker and idx_chunker and q_chunker and idx_chunker != q_chunker:
+        if operation == "ingest":
+            raise ValueError(
+                f"Chunking configuration mismatch on Knowledge Base '{table_name}': "
+                f"existing chunker_hash '{idx_chunker}' differs from incoming '{q_chunker}'. "
+                f"Create a new Knowledge Base (e.g. '{table_name}_v2') to keep manifests accurate."
+            )
         ctx.emit(
             RunEvent(
                 type=RunEventType.PROGRESS,
@@ -900,12 +1006,81 @@ def open_confined_lancedb_store(
     return LanceDBStore(uri=canon_uri, table_name=table_name), canon_uri
 
 
+def resolve_knowledge_base_binding(
+    *,
+    knowledge_base_id: str | None,
+    raw_uri: str | None,
+    table_name: str,
+    ctx: RunContext,
+) -> tuple[str | None, str, dict[str, Any] | None]:
+    """Resolve optional ``knowledge_base_id`` to ``(raw_uri, collection_name, kb_row)``.
+
+    Never creates or modifies a Knowledge Base; raises ``FileNotFoundError`` if an
+    explicit ``knowledge_base_id`` does not exist.
+    """
+    kb_id = str(knowledge_base_id or "").strip()
+    if kb_id:
+        if not ctx.store:
+            raise FileNotFoundError(
+                f"Cannot resolve Knowledge Base '{kb_id}': no backing store available."
+            )
+        kb = ctx.store.get_knowledge_base(kb_id)
+        if kb is None:
+            raise FileNotFoundError(
+                f"Knowledge Base '{kb_id}' does not exist. "
+                "Select an existing Knowledge Base or run an Ingestion Pipeline first."
+            )
+        if str(kb.get("backend") or "lancedb").lower() != "lancedb":
+            raise ValueError(
+                f"Knowledge Base '{kb_id}' uses backend '{kb.get('backend')}', "
+                "which is not supported by this LanceDB node."
+            )
+        return str(kb.get("uri") or raw_uri or ""), str(kb["collection_name"]), kb
+    return raw_uri, table_name, None
+
+
+def _extract_chunker_config_from_chunks(chunks: list[Any], chunker_hash: str) -> dict[str, Any]:
+    for chunk in chunks:
+        c_dict = chunk if isinstance(chunk, dict) else chunk.model_dump()
+        meta = c_dict.get("metadata") or {}
+        if isinstance(meta, dict) and isinstance(meta.get("chunker_config"), dict):
+            return dict(meta["chunker_config"])
+    return {
+        "chunker_hash": chunker_hash or None,
+        "parameters_unknown": True,
+    }
+
+
+def _docs_manifest_from_summaries(docs: list[VectorStoreDocumentSummary]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for d in docs:
+        items.append(
+            {
+                "asset_id": d.asset_id,
+                "file_name": d.file_name,
+                "source": d.source,
+                "chunk_count": int(d.chunk_count),
+                "content_hash": None if d.is_unidentified else d.asset_id,
+                "is_unidentified": bool(d.is_unidentified),
+            }
+        )
+    return items
+
+
 async def lancedb_store_run(
     inputs: dict[str, Any], config: dict[str, Any], ctx: RunContext
 ) -> dict[str, Any]:
+    from engine.kb_locks import get_kb_mutation_lock
+
     cfg = LanceDBStoreConfig.model_validate(config)
-    validate_resource_id(cfg.table_name, label="table_name")
-    store, canon_uri = open_confined_lancedb_store(cfg.uri, cfg.table_name, ctx)
+    eff_raw_uri, eff_table_name, resolved_kb = resolve_knowledge_base_binding(
+        knowledge_base_id=cfg.knowledge_base_id,
+        raw_uri=cfg.uri,
+        table_name=cfg.table_name,
+        ctx=ctx,
+    )
+    validate_resource_id(eff_table_name, label="table_name")
+    store, canon_uri = open_confined_lancedb_store(eff_raw_uri, eff_table_name, ctx)
 
     embeddings_data = inputs.get("embeddings") or {}
     vectors = embeddings_data.get("vectors") if isinstance(embeddings_data, dict) else None
@@ -936,56 +1111,168 @@ async def lancedb_store_run(
         fp = embeddings_data.get("fingerprint") or {}
         incoming_prefix_scheme = fp.get("prefix_scheme") or ""
         incoming_dim = int(fp.get("dimension") or (len(vectors[0]) if vectors else 0))
+        incoming_model = fp.get("embedder_model") or "unknown"
+        incoming_chunker_hash = fp.get("chunker_hash") or ""
+        incoming_chunker_cfg = _extract_chunker_config_from_chunks(chunks, incoming_chunker_hash)
 
-        # Block ingest across mismatched dimension, model, or prefix_scheme
-        # (including orphan LanceDB tables with no SQLite index_record).
-        table_exists = await asyncio.to_thread(store._table_exists)
-        existing_record = ctx.store.get_index_record(cfg.table_name) if ctx.store else None
-        if table_exists:
-            if existing_record is not None:
-                effective_record = existing_record
-            else:
-                orphan_tbl = await asyncio.to_thread(
-                    store._open_existing_table_sync, use_cache=False
-                )
-                orphan_dim = (
-                    await asyncio.to_thread(store._table_dimension_sync, orphan_tbl)
-                    if orphan_tbl is not None
-                    else 0
-                )
-                effective_record = {
-                    "embedder_model": "",
-                    "dimension": orphan_dim,
-                    "chunker_hash": "",
-                    "prefix_scheme": "",
-                }
-            validate_index_fingerprint(
-                cfg.table_name,
-                effective_record,
-                fp,
-                query_dim=incoming_dim,
-                ctx=ctx,
-                operation="ingest",
-                check_chunker=False,
+        async with get_kb_mutation_lock("lancedb", canon_uri, eff_table_name):
+            kb = (
+                ctx.store.get_knowledge_base_by_binding("lancedb", canon_uri, eff_table_name)
+                if ctx.store
+                else resolved_kb
             )
+            if kb is not None and kb.get("frozen"):
+                raise PermissionError(
+                    f"Knowledge Base '{kb['display_name']}' is frozen "
+                    f"(rev {kb['active_revision']}). Unfreeze it or target a new "
+                    f"Knowledge Base (e.g. '{eff_table_name}_v2')."
+                )
 
-        await store.upsert(rows)
-
-        # Record index fingerprint + true live LanceDB counts in SQLite (D10, Hard Rule 7)
-        if ctx.store:
-            live_stats = await store.stats()
-            ctx.store.save_index_record(
-                collection_name=cfg.table_name,
-                embedder_model=fp.get("embedder_model", "unknown"),
-                dimension=fp.get("dimension", len(vectors[0]) if vectors else 0),
-                chunker_hash=fp.get("chunker_hash", ""),
-                status="fresh",
-                document_count=live_stats.document_count,
-                chunk_count=live_stats.chunk_count,
-                uri=canon_uri,
-                prefix_scheme=incoming_prefix_scheme,
-                backend="lancedb",
+            # Block ingest across mismatched dimension, model, prefix_scheme, or chunker_hash
+            # (including orphan LanceDB tables with no SQLite index_record).
+            table_exists = await asyncio.to_thread(store._table_exists)
+            existing_record = (
+                ctx.store.get_index_record_by_binding("lancedb", canon_uri, eff_table_name)
+                if ctx.store
+                else None
             )
+            if table_exists:
+                if existing_record is not None:
+                    effective_record = existing_record
+                else:
+                    orphan_tbl = await asyncio.to_thread(
+                        store._open_existing_table_sync, use_cache=False
+                    )
+                    orphan_dim = (
+                        await asyncio.to_thread(store._table_dimension_sync, orphan_tbl)
+                        if orphan_tbl is not None
+                        else 0
+                    )
+                    effective_record = {
+                        "embedder_model": "",
+                        "dimension": orphan_dim,
+                        "chunker_hash": "",
+                        "prefix_scheme": "",
+                        "status": "legacy",
+                    }
+                validate_index_fingerprint(
+                    eff_table_name,
+                    effective_record,
+                    fp,
+                    query_dim=incoming_dim,
+                    ctx=ctx,
+                    operation="ingest",
+                    check_chunker=True,
+                )
+
+            # Write to LanceDB — report actual storage state if write partially fails.
+            try:
+                await store.upsert(rows)
+            except Exception as write_exc:
+                actual_docs: int | None = None
+                actual_chunks: int | None = None
+                try:
+                    live_after = await store.stats()
+                    if live_after.table_exists:
+                        actual_docs = live_after.document_count
+                        actual_chunks = live_after.chunk_count
+                except Exception:
+                    pass
+                if ctx.store and kb is not None:
+                    try:
+                        ctx.store.set_knowledge_base_sync_status(
+                            kb["id"],
+                            sync_status="needs_reconcile",
+                            last_sync_error=f"Partial/failed vector write: {write_exc}",
+                        )
+                    except Exception:
+                        pass
+                if actual_chunks is not None and actual_chunks > 0:
+                    raise KnowledgeBaseSyncError(
+                        f"Ingestion into '{eff_table_name}' failed after vector storage reported "
+                        f"{actual_docs} document(s) / {actual_chunks} chunk(s): {write_exc}. "
+                        "Run Reconcile to synchronize Knowledge Base metadata.",
+                        kb_id=kb["id"] if kb else None,
+                        collection_name=eff_table_name,
+                        sync_error=str(write_exc),
+                        actual_document_count=actual_docs,
+                        actual_chunk_count=actual_chunks,
+                    ) from write_exc
+                raise
+
+            # Record index fingerprint + true live counts + revision manifest in SQLite
+            if ctx.store:
+                actual_docs = None
+                actual_chunks = None
+                try:
+                    live_stats = await store.stats()
+                    actual_docs = live_stats.document_count
+                    actual_chunks = live_stats.chunk_count
+                    live_docs, _, _, truncated = await store.list_documents(max_scan=None)
+                    if truncated:
+                        raise RuntimeError(
+                            f"Document manifest scan for '{eff_table_name}' was truncated."
+                        )
+                    canonical_docs = _docs_manifest_from_summaries(live_docs)
+
+                    if kb is None:
+                        kb = ctx.store.ensure_knowledge_base(
+                            "lancedb",
+                            canon_uri,
+                            eff_table_name,
+                            display_name=eff_table_name,
+                            created_by_pipeline_id=ctx.workflow_id,
+                        )
+                    ctx.store.save_index_record(
+                        collection_name=eff_table_name,
+                        embedder_model=incoming_model,
+                        dimension=incoming_dim,
+                        chunker_hash=incoming_chunker_hash,
+                        workflow_id=ctx.workflow_id,
+                        status="fresh",
+                        document_count=live_stats.document_count,
+                        chunk_count=live_stats.chunk_count,
+                        uri=canon_uri,
+                        prefix_scheme=incoming_prefix_scheme,
+                        backend="lancedb",
+                    )
+                    ctx.store.record_knowledge_base_revision(
+                        kb["id"],
+                        ingestion_pipeline_id=ctx.workflow_id,
+                        embedding={
+                            "model": incoming_model,
+                            "dimension": incoming_dim,
+                            "prefix_scheme": incoming_prefix_scheme,
+                        },
+                        chunking=incoming_chunker_cfg,
+                        documents=canonical_docs,
+                        document_count=live_stats.document_count,
+                        chunk_count=live_stats.chunk_count,
+                        change_reason="ingest",
+                        source_run_id=ctx.run_id,
+                    )
+                except Exception as sync_exc:
+                    if kb is not None:
+                        try:
+                            ctx.store.set_knowledge_base_sync_status(
+                                kb["id"],
+                                sync_status="needs_reconcile",
+                                last_sync_error=str(sync_exc),
+                            )
+                        except Exception:
+                            pass
+                    raise KnowledgeBaseSyncError(
+                        f"Vector data was written to '{eff_table_name}' "
+                        f"({actual_docs if actual_docs is not None else 'unknown'} doc(s), "
+                        f"{actual_chunks if actual_chunks is not None else 'unknown'} chunk(s)), "
+                        f"but SQLite Knowledge Base metadata/revision update failed ({sync_exc}). "
+                        "Run Reconcile before querying.",
+                        kb_id=kb["id"] if kb else None,
+                        collection_name=eff_table_name,
+                        sync_error=str(sync_exc),
+                        actual_document_count=actual_docs,
+                        actual_chunk_count=actual_chunks,
+                    ) from sync_exc
 
         trace_rows = [
             {
@@ -999,13 +1286,13 @@ async def lancedb_store_run(
         ]
         return {"context": trace_rows}
 
-    # Query mode: incoming query embeddings exist
+    # Query mode: incoming query embeddings exist (strictly read-only; frozen KBs allowed)
     if vectors and len(vectors) > 0:
         query_vector = vectors[0]
         if ctx.store:
-            index_record = ctx.store.get_index_record(cfg.table_name)
+            index_record = ctx.store.get_index_record(eff_table_name)
             validate_index_fingerprint(
-                cfg.table_name,
+                eff_table_name,
                 index_record,
                 embeddings_data.get("fingerprint") or {},
                 query_dim=len(query_vector),

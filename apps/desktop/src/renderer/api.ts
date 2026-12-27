@@ -10,8 +10,11 @@ import {
   DeleteVectorDocumentsResponse,
   DeleteVectorIndexResponse,
   GraphDefinition,
+  GraphMode,
   IndexRecord,
   JudgeConfigSpec,
+  KnowledgeBaseDetailResponse,
+  KnowledgeBaseRecord,
   NodeManifest,
   ProviderCatalogResponse,
   ProviderModelsResponse,
@@ -338,6 +341,42 @@ export async function clearVectorStores(payload: {
   });
 }
 
+export async function fetchKnowledgeBases(): Promise<KnowledgeBaseRecord[]> {
+  return request("/knowledge-bases");
+}
+
+export async function fetchKnowledgeBase(kbId: string): Promise<KnowledgeBaseDetailResponse> {
+  return request(`/knowledge-bases/${encodeURIComponent(kbId)}`);
+}
+
+export async function updateKnowledgeBase(
+  kbId: string,
+  patch: { display_name?: string; description?: string }
+): Promise<KnowledgeBaseRecord> {
+  return request(`/knowledge-bases/${encodeURIComponent(kbId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function setKnowledgeBaseFrozen(
+  kbId: string,
+  frozen: boolean
+): Promise<KnowledgeBaseRecord> {
+  return request(`/knowledge-bases/${encodeURIComponent(kbId)}/freeze`, {
+    method: "POST",
+    body: JSON.stringify({ frozen }),
+  });
+}
+
+export async function reconcileKnowledgeBase(
+  kbId: string
+): Promise<ReconcileVectorIndexResponse> {
+  return request(`/knowledge-bases/${encodeURIComponent(kbId)}/reconcile`, {
+    method: "POST",
+  });
+}
+
 export async function deleteIndex(
   collectionName: string,
   options: { backend?: string; uri?: string } = {}
@@ -522,6 +561,7 @@ export async function startRun(
   options: {
     workflowId?: string;
     runId?: string;
+    mode?: GraphMode;
     wait?: boolean;
     fromNodeId?: string;
     bypassCache?: boolean;
@@ -534,6 +574,7 @@ export async function startRun(
       inputs,
       workflow_id: options.workflowId,
       run_id: options.runId,
+      mode: options.mode,
       wait: options.wait ?? false,
       from_node_id: options.fromNodeId,
       bypass_cache: options.bypassCache ?? false,

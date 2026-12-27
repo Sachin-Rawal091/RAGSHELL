@@ -64,6 +64,14 @@ export function getTemplateCardMeta(template: WorkflowTemplateSummary): Template
         tagLabel: "folder_loader",
         pipelineSteps: [],
       };
+    case "ingestion_token":
+      return {
+        shortTitle: "Token Ingestion",
+        gradient: "var(--gradient-teal)",
+        isIngestion: true,
+        tagLabel: "token_chunker",
+        pipelineSteps: [],
+      };
     case "agentic_rag":
       return {
         shortTitle: "Agentic RAG",

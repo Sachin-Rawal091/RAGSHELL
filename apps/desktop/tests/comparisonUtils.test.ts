@@ -9,6 +9,7 @@ import {
   MAX_COMPARE_CASES,
   parseBulkTestCases,
 } from "../src/renderer/utils/comparisonUtils";
+import { deriveRetrievalVerdictFromScorecard } from "../src/renderer/components/comparison/metricDisplayUtils";
 
 test("parseAppRoute and buildCompareUrl handle /compare SPA state cleanly", () => {
   assert.deepEqual(parseAppRoute("/", ""), { page: "builder", a: "", b: "", cid: "" });
@@ -307,4 +308,64 @@ test("deriveDecisionNarrative reports verdict-v2.0 CI reason and dual verdict di
   assert.match(narrative.headline, /95% CI \[-5\.0, 35\.0\] crosses zero/);
   assert.doesNotMatch(narrative.headline, /< 15 pt threshold/);
   assert.ok(narrative.winningReasons.some((r) => r.includes("Trials finished: A 19/20 vs B 20/20")));
+});
+
+test("deriveRetrievalVerdictFromScorecard matches backend rules for saved comparisons", () => {
+  assert.equal(deriveRetrievalVerdictFromScorecard(undefined), null);
+  assert.equal(deriveRetrievalVerdictFromScorecard([]), null);
+
+  const row = (metric_id: string, unit: string, mean_a: number, mean_b: number) => ({
+    metric_id,
+    unit,
+    level: "case",
+    fairness_level: "raw",
+    status: "ok",
+    mean_a,
+    mean_b,
+    delta_b_minus_a: mean_b - mean_a,
+  });
+
+  const sparse = [
+    row("retrieval.chunk_count", "count", 10, 5),
+    row("retrieval.recall_at_k", "ratio", 1, 0.5),
+  ];
+  assert.equal(deriveRetrievalVerdictFromScorecard(sparse), null);
+
+  const cmp228Rows = [
+    row("retrieval.chunk_count", "count", 10, 5),
+    row("retrieval.duplicate_rate", "ratio", 0, 0),
+    row("retrieval.precision_at_k", "ratio", 0.2, 0.1),
+    row("retrieval.recall_at_k", "ratio", 1, 0.5),
+    row("retrieval.mrr_at_k", "ratio", 0.35, 0.25),
+    row("retrieval.ndcg_at_k", "ratio", 0.509, 0.316),
+    row("retrieval.hit_rate_at_k", "ratio", 1, 0.5),
+    row("retrieval.coverage", "ratio", 1, 0.5),
+  ];
+  const verdict = deriveRetrievalVerdictFromScorecard(cmp228Rows);
+  assert.ok(verdict);
+  assert.equal(verdict.status, "decided");
+  assert.equal(verdict.winner, "a");
+  assert.deepEqual(verdict.metrics_won, { a: 6, b: 0, tie: 0 });
+  assert.equal(verdict.metrics_total, 6);
+  assert.match(verdict.reason, /Won 6 of 6 retrieval metrics \(Recall 100% vs 50%\)\./);
+  assert.match(verdict.reason, /\(A retrieved 10 chunks vs B's 5\.\)/);
+
+  const mixedRows = [
+    row("retrieval.precision_at_k", "ratio", 0.3, 0.4),
+    row("retrieval.recall_at_k", "ratio", 0.8, 0.7),
+    row("retrieval.mrr_at_k", "ratio", 0.5, 0.51),
+    row("retrieval.ndcg_at_k", "ratio", 0.6, 0.65),
+    row("retrieval.hit_rate_at_k", "ratio", 0.9, 0.8),
+    row("retrieval.coverage", "ratio", 0.75, 0.75),
+  ];
+  const mixedVerdict = deriveRetrievalVerdictFromScorecard(mixedRows);
+  assert.ok(mixedVerdict);
+  assert.equal(mixedVerdict.status, "tie");
+  assert.equal(mixedVerdict.winner, "tie");
+  assert.deepEqual(mixedVerdict.metrics_won, { a: 2, b: 2, tie: 2 });
+
+  const blocked = deriveRetrievalVerdictFromScorecard(cmp228Rows, { snapshotBlocked: true });
+  assert.ok(blocked);
+  assert.equal(blocked.status, "blocked");
+  assert.equal(blocked.winner, "inconclusive");
 });

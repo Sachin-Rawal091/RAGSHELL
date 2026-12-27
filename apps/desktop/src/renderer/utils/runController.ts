@@ -33,6 +33,7 @@ export interface RunControllerApi {
     options?: {
       workflowId?: string;
       runId?: string;
+      mode?: GraphMode;
       wait?: boolean;
       fromNodeId?: string;
       bypassCache?: boolean;
@@ -757,6 +758,7 @@ export class RunController {
       return this.api.startRun(graphDef, inputs, {
         workflowId,
         runId,
+        mode,
         wait: false,
         fromNodeId,
         bypassCache,
