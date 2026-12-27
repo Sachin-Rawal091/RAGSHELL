@@ -565,7 +565,7 @@ class WorkerManager:
                 pass
 
         if timed_out or worker.process.poll() is None:
-            terminate_process_tree(worker.process)
+            await asyncio.to_thread(terminate_process_tree, worker.process)
             if self._workers.get(worker_id) is worker:
                 self._workers.pop(worker_id, None)
                 unregister_active_worker_port(worker.port)

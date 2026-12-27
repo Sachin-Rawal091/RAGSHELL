@@ -33,6 +33,7 @@ export interface RunControllerApi {
     options?: {
       workflowId?: string;
       runId?: string;
+      chatSessionId?: string;
       mode?: GraphMode;
       wait?: boolean;
       fromNodeId?: string;
@@ -76,6 +77,7 @@ export interface LaunchRunParams {
   workflowId: string;
   workflowName: string;
   queryText?: string;
+  chatSessionId?: string;
   replaceRunId?: string;
   recordChatTurn?: boolean;
   fromNodeId?: string;
@@ -219,6 +221,12 @@ export class RunController {
 
   setDraftQuery(draftQuery: string): void {
     this.commit("query", { type: "set_draft_query", draftQuery });
+  }
+
+  hydrateRunDetails(mode: GraphMode, runId: string, details: RunDetailsResponse): void {
+    if (this.disposed) return;
+    if (isModeBusy(this.states[mode])) return;
+    this.commit(mode, { type: "inspect_historical_run", runId, details });
   }
 
   clearModePresentationHistory(mode: GraphMode): void {
@@ -690,6 +698,7 @@ export class RunController {
       workflowId,
       workflowName,
       queryText = "",
+      chatSessionId,
       replaceRunId,
       recordChatTurn = true,
       fromNodeId,
@@ -759,6 +768,7 @@ export class RunController {
         workflowId,
         runId,
         mode,
+        chatSessionId,
         wait: false,
         fromNodeId,
         bypassCache,

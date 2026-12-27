@@ -2,6 +2,10 @@ import type { RagshellApi } from "../main/preload";
 import { fetchWithTimeout } from "./utils/httpUtils";
 import {
   ClearVectorStoresResponse,
+  ChatMessageListResponse,
+  ChatMessageRecord,
+  ChatSessionListResponse,
+  ChatSessionSummary,
   ComparisonDetail,
   ComparisonListItem,
   ComparisonPreviewResponse,
@@ -561,6 +565,7 @@ export async function startRun(
   options: {
     workflowId?: string;
     runId?: string;
+    chatSessionId?: string;
     mode?: GraphMode;
     wait?: boolean;
     fromNodeId?: string;
@@ -574,6 +579,7 @@ export async function startRun(
       inputs,
       workflow_id: options.workflowId,
       run_id: options.runId,
+      chat_session_id: options.chatSessionId,
       mode: options.mode,
       wait: options.wait ?? false,
       from_node_id: options.fromNodeId,
@@ -800,6 +806,113 @@ export async function deleteWorker(
 ): Promise<{ status: string; worker_id: string }> {
   return request(`/workers/${encodeURIComponent(workerId)}`, {
     method: "DELETE",
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Session Chat API
+// ---------------------------------------------------------------------------
+
+export async function listChatSessions(
+  params: { workflowId?: string; limit?: number; cursor?: string | null } = {}
+): Promise<ChatSessionListResponse> {
+  const qs = new URLSearchParams();
+  if (params.workflowId) qs.set("workflow_id", params.workflowId);
+  if (typeof params.limit === "number") qs.set("limit", String(params.limit));
+  if (params.cursor) qs.set("cursor", params.cursor);
+  const query = qs.toString();
+  return request(`/chat/sessions${query ? `?${query}` : ""}`);
+}
+
+export async function createChatSession(payload: {
+  workflow_id: string;
+  workflow_name?: string;
+  title?: string;
+}): Promise<ChatSessionSummary> {
+  return request("/chat/sessions", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function renameChatSession(
+  sessionId: string,
+  title: string
+): Promise<ChatSessionSummary> {
+  return request(`/chat/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ title }),
+  });
+}
+
+export async function deleteChatSession(
+  sessionId: string
+): Promise<{ status: string; deleted: boolean; id: string }> {
+  return request(`/chat/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function listChatMessages(
+  sessionId: string,
+  params: { limit?: number; before?: string | null } = {}
+): Promise<ChatMessageListResponse> {
+  const qs = new URLSearchParams();
+  if (typeof params.limit === "number") qs.set("limit", String(params.limit));
+  if (params.before) qs.set("before", params.before);
+  const query = qs.toString();
+  return request(`/chat/sessions/${encodeURIComponent(sessionId)}/messages${query ? `?${query}` : ""}`);
+}
+
+export async function upsertChatMessage(
+  sessionId: string,
+  payload: {
+    run_id?: string | null;
+    client_request_id?: string | null;
+    workflow_id: string;
+    workflow_name_snapshot?: string;
+    query: string;
+    answer?: string;
+    status?: "streaming" | "done" | "error" | "cancelled" | "interrupted";
+    replace_message_id?: string | null;
+    error?: string | null;
+    sources_count?: number;
+    cached_count?: number;
+    duration_ms?: number | null;
+  }
+): Promise<ChatMessageRecord> {
+  return request(`/chat/sessions/${encodeURIComponent(sessionId)}/messages`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateChatMessage(
+  messageId: string,
+  payload: {
+    answer?: string;
+    status?: "streaming" | "done" | "error" | "cancelled" | "interrupted";
+    error?: string | null;
+    clear_error?: boolean;
+    sources_count?: number;
+    cached_count?: number;
+    duration_ms?: number | null;
+  }
+): Promise<ChatMessageRecord> {
+  return request(`/chat/messages/${encodeURIComponent(messageId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function importLegacyChatTurns(payload: {
+  workflow_id: string;
+  workflow_name: string;
+  turns: Array<Record<string, unknown>>;
+}): Promise<{ imported: boolean; session_id?: string; title?: string; imported_count: number }> {
+  return request("/chat/sessions/import-legacy", {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }
 

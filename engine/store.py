@@ -5,9 +5,11 @@ LangChain and LangGraph must NEVER be imported here (D8).
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
+import math
 import os
 import sqlite3
 import threading
@@ -451,8 +453,60 @@ CREATE INDEX IF NOT EXISTS idx_wf_cmp_case_cmp
     ON workflow_comparison_case(comparison_id, case_index);
 CREATE INDEX IF NOT EXISTS idx_wf_cmp_trial_case
     ON workflow_comparison_trial(case_id, trial_index);
+CREATE INDEX IF NOT EXISTS idx_wf_cmp_trial_cmp
+    ON workflow_comparison_trial(comparison_id);
 CREATE INDEX IF NOT EXISTS idx_wf_cmp_swap_cmp
     ON workflow_comparison_swap(comparison_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_wf_cmp_swap_cmp_status
+    ON workflow_comparison_swap(comparison_id, status);
+
+CREATE TABLE IF NOT EXISTS chat_session (
+    id            TEXT PRIMARY KEY,
+    workflow_id   TEXT NOT NULL,
+    workflow_name TEXT NOT NULL DEFAULT '',
+    title         TEXT NOT NULL DEFAULT 'New chat',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_message (
+    id                     TEXT PRIMARY KEY,
+    session_id             TEXT NOT NULL REFERENCES chat_session(id) ON DELETE CASCADE,
+    run_id                 TEXT,
+    client_request_id      TEXT,
+    workflow_id            TEXT NOT NULL,
+    workflow_name_snapshot TEXT NOT NULL DEFAULT '',
+    query                  TEXT NOT NULL,
+    answer                 TEXT NOT NULL DEFAULT '',
+    status                 TEXT NOT NULL DEFAULT 'streaming'
+                           CHECK (
+                               status IN (
+                                   'streaming', 'done', 'error', 'cancelled', 'interrupted'
+                               )
+                           ),
+    error                  TEXT,
+    sources_count          INTEGER NOT NULL DEFAULT 0,
+    cached_count           INTEGER NOT NULL DEFAULT 0,
+    duration_ms            REAL,
+    created_at             TEXT NOT NULL,
+    updated_at             TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_message_run_id_unique
+    ON chat_message(run_id)
+    WHERE run_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_message_client_req_unique
+    ON chat_message(session_id, client_request_id)
+    WHERE client_request_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_chat_session_workflow_updated
+    ON chat_session(workflow_id, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_session_updated
+    ON chat_session(updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_message_session_created
+    ON chat_message(session_id, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_chat_message_streaming
+    ON chat_message(id)
+    WHERE status = 'streaming';
 """
 )
 
@@ -461,6 +515,7 @@ CREATE INDEX IF NOT EXISTS idx_node_run_run_iter ON node_run(run_id, iteration);
 CREATE INDEX IF NOT EXISTS idx_node_run_run_node_iter ON node_run(run_id, node_id, iteration);
 CREATE INDEX IF NOT EXISTS idx_run_compare_group_id ON run(compare_group_id);
 CREATE INDEX IF NOT EXISTS idx_run_started_at ON run(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_run_workflow_started_at ON run(workflow_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_run_status_started_at ON run(status, started_at DESC);
 """
 
@@ -2753,6 +2808,755 @@ class RunStore:
             self._conn.execute("DELETE FROM workflow_comparison WHERE id = ?", (comparison_id,))
             self._conn.commit()
             return True, None
+
+    # ------------------------------------------------------------------
+    # Multi-Session Chat Threads & Messages
+    # ------------------------------------------------------------------
+
+    _VALID_CHAT_STATUSES = frozenset({"streaming", "done", "error", "cancelled", "interrupted"})
+
+    @staticmethod
+    def _encode_chat_cursor(ts: str, row_id: str) -> str:
+        raw = json.dumps([ts, row_id], separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _decode_chat_cursor(cursor: str) -> tuple[str, str]:
+        padded = cursor + "=" * ((4 - len(cursor) % 4) % 4)
+        try:
+            decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        except Exception as exc:
+            raise ValueError("Invalid pagination cursor") from exc
+        if (
+            not isinstance(decoded, list)
+            or len(decoded) != 2
+            or not isinstance(decoded[0], str)
+            or not isinstance(decoded[1], str)
+        ):
+            raise ValueError("Invalid pagination cursor")
+        return decoded[0], decoded[1]
+
+    @staticmethod
+    def _decode_chat_session_row(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        return {
+            "id": str(row["id"]),
+            "workflow_id": str(row["workflow_id"]),
+            "workflow_name": str(row["workflow_name"] or ""),
+            "title": str(row["title"] or "New chat"),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+            "message_count": int(row["message_count"]) if "message_count" in keys else 0,
+            "last_message_preview": (
+                str(row["last_message_preview"] or "") if "last_message_preview" in keys else ""
+            ),
+        }
+
+    @staticmethod
+    def _decode_chat_message_row(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        run_id = str(row["run_id"]) if row["run_id"] is not None else None
+        trace_avail = bool(row["trace_available"]) if "trace_available" in keys else False
+        return {
+            "id": str(row["id"]),
+            "session_id": str(row["session_id"]),
+            "run_id": run_id,
+            "client_request_id": (
+                str(row["client_request_id"]) if row["client_request_id"] is not None else None
+            ),
+            "workflow_id": str(row["workflow_id"]),
+            "workflow_name_snapshot": str(row["workflow_name_snapshot"] or ""),
+            "query": str(row["query"]),
+            "answer": str(row["answer"] or ""),
+            "status": str(row["status"]),
+            "error": str(row["error"]) if row["error"] is not None else None,
+            "sources_count": int(row["sources_count"] or 0),
+            "cached_count": int(row["cached_count"] or 0),
+            "duration_ms": float(row["duration_ms"]) if row["duration_ms"] is not None else None,
+            "trace_available": trace_avail,
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    @staticmethod
+    def _extract_recovered_answer(node_runs: list[sqlite3.Row]) -> tuple[str | None, str | None]:
+        """Extract best final answer and last node error from stored `node_run` rows."""
+        final_answer: str | None = None
+        last_error: str | None = None
+        for nr in node_runs:
+            err = nr["error"]
+            if err:
+                last_error = str(err)
+            raw_out = nr["outputs"]
+            if not raw_out:
+                continue
+            try:
+                parsed = json.loads(raw_out) if isinstance(raw_out, str) else raw_out
+            except Exception:
+                continue
+            if isinstance(parsed, dict):
+                ans = parsed.get("answer")
+                if isinstance(ans, str) and ans.strip():
+                    final_answer = ans
+        return final_answer, last_error
+
+    def create_chat_session(
+        self,
+        *,
+        workflow_id: str,
+        workflow_name: str = "",
+        title: str = "New chat",
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        sid = session_id or f"chat_{uuid.uuid4().hex[:12]}"
+        clean_title = (title or "New chat").strip()[:120] or "New chat"
+        clean_wf_name = (workflow_name or "").strip()[:160]
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO chat_session (
+                    id, workflow_id, workflow_name, title, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (sid, workflow_id, clean_wf_name, clean_title, now, now),
+            )
+            self._conn.commit()
+            return {
+                "id": sid,
+                "workflow_id": workflow_id,
+                "workflow_name": clean_wf_name,
+                "title": clean_title,
+                "created_at": now,
+                "updated_at": now,
+                "message_count": 0,
+                "last_message_preview": "",
+            }
+
+    def get_chat_session(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT s.*,
+                       (SELECT COUNT(*) FROM chat_message m WHERE m.session_id = s.id)
+                           AS message_count,
+                       COALESCE((
+                           SELECT SUBSTR(m2.query, 1, 120)
+                           FROM chat_message m2
+                           WHERE m2.session_id = s.id
+                           ORDER BY m2.created_at DESC, m2.id DESC
+                           LIMIT 1
+                       ), '') AS last_message_preview
+                FROM chat_session s
+                WHERE s.id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            return self._decode_chat_session_row(row) if row else None
+
+    def list_chat_sessions(
+        self,
+        *,
+        workflow_id: str | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        safe_limit = max(1, min(int(limit), 200))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if workflow_id is not None and workflow_id.strip():
+            clauses.append("s.workflow_id = ?")
+            params.append(workflow_id.strip())
+        if cursor:
+            cur_ts, cur_id = self._decode_chat_cursor(cursor)
+            clauses.append("(s.updated_at < ? OR (s.updated_at = ? AND s.id < ?))")
+            params.extend([cur_ts, cur_ts, cur_id])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT s.*,
+                   (SELECT COUNT(*) FROM chat_message m WHERE m.session_id = s.id)
+                       AS message_count,
+                   COALESCE((
+                       SELECT SUBSTR(m2.query, 1, 120)
+                       FROM chat_message m2
+                       WHERE m2.session_id = s.id
+                       ORDER BY m2.created_at DESC, m2.id DESC
+                       LIMIT 1
+                   ), '') AS last_message_preview
+            FROM chat_session s
+            {where_sql}
+            ORDER BY s.updated_at DESC, s.id DESC
+            LIMIT ?
+        """
+        params.append(safe_limit + 1)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        has_more = len(rows) > safe_limit
+        page = [self._decode_chat_session_row(r) for r in rows[:safe_limit]]
+        next_cursor = (
+            self._encode_chat_cursor(page[-1]["updated_at"], page[-1]["id"])
+            if has_more and page
+            else None
+        )
+        return {"sessions": page, "next_cursor": next_cursor}
+
+    def rename_chat_session(self, session_id: str, title: str) -> dict[str, Any] | None:
+        clean_title = (title or "").strip()[:120]
+        if not clean_title:
+            raise ValueError("Session title must not be empty")
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE chat_session SET title = ?, updated_at = ? WHERE id = ?",
+                (clean_title, now, session_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            self._conn.commit()
+        return self.get_chat_session(session_id)
+
+    def get_chat_session_run_ids(self, session_id: str) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT run_id FROM chat_message WHERE session_id = ? AND run_id IS NOT NULL",
+                (session_id,),
+            ).fetchall()
+            return [str(r["run_id"]) for r in rows if r["run_id"]]
+
+    def delete_chat_session(
+        self,
+        session_id: str,
+        *,
+        active_run_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
+        active = active_run_ids or set()
+        with self._lock:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                exists = self._conn.execute(
+                    "SELECT id FROM chat_session WHERE id = ?", (session_id,)
+                ).fetchone()
+                if not exists:
+                    self._conn.rollback()
+                    return {"deleted": False, "blocked": False, "reason": "not_found"}
+
+                run_rows = self._conn.execute(
+                    "SELECT run_id FROM chat_message WHERE session_id = ? AND run_id IS NOT NULL",
+                    (session_id,),
+                ).fetchall()
+                msg_run_ids = {str(r["run_id"]) for r in run_rows if r["run_id"]}
+                if msg_run_ids & active:
+                    self._conn.rollback()
+                    return {"deleted": False, "blocked": True, "reason": "active_run"}
+
+                self._conn.execute("DELETE FROM chat_session WHERE id = ?", (session_id,))
+                self._conn.commit()
+                return {"deleted": True, "blocked": False, "id": session_id}
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
+
+    def list_chat_messages(
+        self,
+        session_id: str,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+    ) -> dict[str, Any]:
+        safe_limit = max(1, min(int(limit), 200))
+        clauses = ["m.session_id = ?"]
+        params: list[Any] = [session_id]
+        if before:
+            cur_ts, cur_id = self._decode_chat_cursor(before)
+            clauses.append("(m.created_at < ? OR (m.created_at = ? AND m.id < ?))")
+            params.extend([cur_ts, cur_ts, cur_id])
+        where_sql = " AND ".join(clauses)
+        # Fetch newest slice descending, then reverse so callers get chronological order
+        sql = f"""
+            SELECT m.*,
+                   CASE WHEN r.id IS NOT NULL THEN 1 ELSE 0 END AS trace_available
+            FROM chat_message m
+            LEFT JOIN run r ON r.id = m.run_id
+            WHERE {where_sql}
+            ORDER BY m.created_at DESC, m.id DESC
+            LIMIT ?
+        """
+        params.append(safe_limit + 1)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        has_more = len(rows) > safe_limit
+        slice_rows = list(reversed(rows[:safe_limit]))
+        messages = [self._decode_chat_message_row(r) for r in slice_rows]
+        next_before = (
+            self._encode_chat_cursor(messages[0]["created_at"], messages[0]["id"])
+            if has_more and messages
+            else None
+        )
+        return {"messages": messages, "has_more": has_more, "next_before": next_before}
+
+    def get_chat_message(self, message_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT m.*,
+                       CASE WHEN r.id IS NOT NULL THEN 1 ELSE 0 END AS trace_available
+                FROM chat_message m
+                LEFT JOIN run r ON r.id = m.run_id
+                WHERE m.id = ?
+                """,
+                (message_id,),
+            ).fetchone()
+            return self._decode_chat_message_row(row) if row else None
+
+    def upsert_chat_message(
+        self,
+        *,
+        session_id: str,
+        workflow_id: str,
+        query: str,
+        workflow_name_snapshot: str = "",
+        message_id: str | None = None,
+        run_id: str | None = None,
+        client_request_id: str | None = None,
+        answer: str = "",
+        status: str = "streaming",
+        replace_message_id: str | None = None,
+        error: str | None = None,
+        sources_count: int = 0,
+        cached_count: int = 0,
+        duration_ms: float | None = None,
+    ) -> dict[str, Any]:
+        if status not in self._VALID_CHAT_STATUSES:
+            raise ValueError(f"Invalid chat message status '{status}'")
+        now = datetime.now(timezone.utc).isoformat()
+        clean_wf_name = (workflow_name_snapshot or "").strip()[:160]
+        clean_req_id = client_request_id.strip()[:128] if client_request_id else None
+
+        with self._lock:
+            sess = self._conn.execute(
+                "SELECT id FROM chat_session WHERE id = ?", (session_id,)
+            ).fetchone()
+            if not sess:
+                raise KeyError(f"Chat session '{session_id}' not found")
+
+            # Idempotency check 1: (session_id, client_request_id)
+            if clean_req_id:
+                existing_req = self._conn.execute(
+                    "SELECT id FROM chat_message WHERE session_id = ? AND client_request_id = ?",
+                    (session_id, clean_req_id),
+                ).fetchone()
+                if existing_req:
+                    found = self.get_chat_message(str(existing_req["id"]))
+                    if found:
+                        return found
+
+            # Idempotency check 2: global unique run_id
+            if run_id:
+                existing_run = self._conn.execute(
+                    "SELECT id, session_id FROM chat_message WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
+                if existing_run:
+                    if str(existing_run["session_id"]) != session_id:
+                        raise ValueError(
+                            f"run_id '{run_id}' already belongs to a different chat session"
+                        )
+                    found = self.get_chat_message(str(existing_run["id"]))
+                    if found:
+                        return found
+
+            # Explicit Edit-in-place action
+            if replace_message_id:
+                target = self._conn.execute(
+                    "SELECT id, session_id FROM chat_message WHERE id = ?",
+                    (replace_message_id,),
+                ).fetchone()
+                if not target or str(target["session_id"]) != session_id:
+                    raise KeyError(f"Chat message '{replace_message_id}' not found in session")
+                self._conn.execute(
+                    """
+                    UPDATE chat_message
+                    SET run_id = ?, client_request_id = ?, workflow_id = ?,
+                        workflow_name_snapshot = ?, query = ?, answer = ?, status = ?,
+                        error = ?, sources_count = ?, cached_count = ?, duration_ms = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        run_id,
+                        clean_req_id,
+                        workflow_id,
+                        clean_wf_name,
+                        query,
+                        answer,
+                        status,
+                        error,
+                        int(sources_count),
+                        int(cached_count),
+                        duration_ms,
+                        now,
+                        replace_message_id,
+                    ),
+                )
+                self._conn.execute(
+                    "UPDATE chat_session SET updated_at = ? WHERE id = ?",
+                    (now, session_id),
+                )
+                self._conn.commit()
+                updated = self.get_chat_message(replace_message_id)
+                assert updated is not None
+                return updated
+
+            mid = message_id or f"msg_{uuid.uuid4().hex[:12]}"
+            self._conn.execute(
+                """
+                INSERT INTO chat_message (
+                    id, session_id, run_id, client_request_id, workflow_id,
+                    workflow_name_snapshot, query, answer, status, error,
+                    sources_count, cached_count, duration_ms, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mid,
+                    session_id,
+                    run_id,
+                    clean_req_id,
+                    workflow_id,
+                    clean_wf_name,
+                    query,
+                    answer,
+                    status,
+                    error,
+                    int(sources_count),
+                    int(cached_count),
+                    duration_ms,
+                    now,
+                    now,
+                ),
+            )
+            self._conn.execute(
+                "UPDATE chat_session SET updated_at = ? WHERE id = ?",
+                (now, session_id),
+            )
+            self._conn.commit()
+            created = self.get_chat_message(mid)
+            assert created is not None
+            return created
+
+    def update_chat_message(
+        self,
+        message_id: str,
+        *,
+        answer: str | None = None,
+        status: str | None = None,
+        error: str | None = None,
+        clear_error: bool = False,
+        sources_count: int | None = None,
+        cached_count: int | None = None,
+        duration_ms: float | None = None,
+    ) -> dict[str, Any] | None:
+        if status is not None and status not in self._VALID_CHAT_STATUSES:
+            raise ValueError(f"Invalid chat message status '{status}'")
+        sets: list[str] = []
+        params: list[Any] = []
+        if answer is not None:
+            sets.append("answer = ?")
+            params.append(answer)
+        if status is not None:
+            sets.append("status = ?")
+            params.append(status)
+        if clear_error:
+            sets.append("error = NULL")
+        elif error is not None:
+            sets.append("error = ?")
+            params.append(error)
+        if sources_count is not None:
+            sets.append("sources_count = ?")
+            params.append(int(sources_count))
+        if cached_count is not None:
+            sets.append("cached_count = ?")
+            params.append(int(cached_count))
+        if duration_ms is not None:
+            sets.append("duration_ms = ?")
+            params.append(float(duration_ms))
+        if not sets:
+            return self.get_chat_message(message_id)
+
+        now = datetime.now(timezone.utc).isoformat()
+        sets.append("updated_at = ?")
+        params.append(now)
+        params.append(message_id)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT session_id FROM chat_message WHERE id = ?", (message_id,)
+            ).fetchone()
+            if not row:
+                return None
+            self._conn.execute(f"UPDATE chat_message SET {', '.join(sets)} WHERE id = ?", params)
+            self._conn.execute(
+                "UPDATE chat_session SET updated_at = ? WHERE id = ?",
+                (now, str(row["session_id"])),
+            )
+            self._conn.commit()
+        return self.get_chat_message(message_id)
+
+    def reconcile_interrupted_chat_messages(
+        self, active_run_ids: set[str] | None = None
+    ) -> dict[str, int]:
+        """Reconcile leftover `streaming` chat messages against actual `run` records."""
+        active = active_run_ids or set()
+        now = datetime.now(timezone.utc).isoformat()
+        counts = {"done": 0, "error": 0, "cancelled": 0, "interrupted": 0, "skipped_active": 0}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, session_id, run_id, answer, duration_ms "
+                "FROM chat_message WHERE status = 'streaming'"
+            ).fetchall()
+            if not rows:
+                return counts
+            touched_sessions: set[str] = set()
+            for msg in rows:
+                msg_id = str(msg["id"])
+                sess_id = str(msg["session_id"])
+                run_id = str(msg["run_id"]) if msg["run_id"] is not None else None
+                if run_id and run_id in active:
+                    counts["skipped_active"] += 1
+                    continue
+
+                if not run_id:
+                    self._conn.execute(
+                        "UPDATE chat_message SET status = 'interrupted', updated_at = ? "
+                        "WHERE id = ?",
+                        (now, msg_id),
+                    )
+                    counts["interrupted"] += 1
+                    touched_sessions.add(sess_id)
+                    continue
+
+                run_row = self._conn.execute(
+                    "SELECT status, wall_ms FROM run WHERE id = ?", (run_id,)
+                ).fetchone()
+                if not run_row:
+                    self._conn.execute(
+                        "UPDATE chat_message SET status = 'interrupted', updated_at = ? "
+                        "WHERE id = ?",
+                        (now, msg_id),
+                    )
+                    counts["interrupted"] += 1
+                    touched_sessions.add(sess_id)
+                    continue
+
+                r_status = str(run_row["status"] or "")
+                existing_ans = str(msg["answer"] or "")
+                existing_dur = msg["duration_ms"]
+                wall_ms = run_row["wall_ms"]
+                dur_to_save = existing_dur if existing_dur is not None else wall_ms
+
+                if r_status == "finished":
+                    nr_rows = self._conn.execute(
+                        "SELECT outputs, error FROM node_run WHERE run_id = ? ORDER BY rowid",
+                        (run_id,),
+                    ).fetchall()
+                    recovered_ans, _ = self._extract_recovered_answer(nr_rows)
+                    ans_to_save = (
+                        recovered_ans
+                        if recovered_ans and len(recovered_ans) >= len(existing_ans)
+                        else existing_ans
+                    )
+                    self._conn.execute(
+                        "UPDATE chat_message "
+                        "SET status = 'done', answer = ?, duration_ms = ?, updated_at = ? "
+                        "WHERE id = ?",
+                        (ans_to_save, dur_to_save, now, msg_id),
+                    )
+                    counts["done"] += 1
+                    touched_sessions.add(sess_id)
+                elif r_status == "error":
+                    nr_rows = self._conn.execute(
+                        "SELECT outputs, error FROM node_run WHERE run_id = ? ORDER BY rowid",
+                        (run_id,),
+                    ).fetchall()
+                    _, last_err = self._extract_recovered_answer(nr_rows)
+                    self._conn.execute(
+                        "UPDATE chat_message "
+                        "SET status = 'error', error = COALESCE(error, ?), "
+                        "duration_ms = ?, updated_at = ? "
+                        "WHERE id = ?",
+                        (last_err, dur_to_save, now, msg_id),
+                    )
+                    counts["error"] += 1
+                    touched_sessions.add(sess_id)
+                elif r_status == "cancelled":
+                    self._conn.execute(
+                        "UPDATE chat_message "
+                        "SET status = 'cancelled', duration_ms = ?, updated_at = ? "
+                        "WHERE id = ?",
+                        (dur_to_save, now, msg_id),
+                    )
+                    counts["cancelled"] += 1
+                    touched_sessions.add(sess_id)
+                else:
+                    # Stale 'running', 'pending', or 'interrupted' run that is no longer alive
+                    self._conn.execute(
+                        "UPDATE chat_message "
+                        "SET status = 'interrupted', duration_ms = ?, updated_at = ? "
+                        "WHERE id = ?",
+                        (dur_to_save, now, msg_id),
+                    )
+                    counts["interrupted"] += 1
+                    touched_sessions.add(sess_id)
+
+            for sid in touched_sessions:
+                self._conn.execute(
+                    "UPDATE chat_session SET updated_at = ? WHERE id = ?", (now, sid)
+                )
+            self._conn.commit()
+        return counts
+
+    def import_legacy_chat_turns(
+        self,
+        *,
+        workflow_id: str,
+        workflow_name: str,
+        turns: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Transactional one-time migration from legacy localStorage chatTurns."""
+        clean_turns = [
+            t for t in turns if isinstance(t, dict) and str(t.get("query") or "").strip()
+        ]
+        if not clean_turns:
+            return None
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing_row = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM chat_session"
+                ).fetchone()
+                if existing_row and int(existing_row["cnt"]) > 0:
+                    self._conn.rollback()
+                    return None
+
+                first_query = str(clean_turns[0].get("query") or "").strip()
+                title = (
+                    (first_query[:45].rstrip() + "...") if len(first_query) > 48 else first_query
+                )
+                title = title.replace("\n", " ")[:120] or "Previous chat"
+                sid = f"chat_{uuid.uuid4().hex[:12]}"
+                clean_wf_name = (workflow_name or "").strip()[:160]
+                self._conn.execute(
+                    """
+                    INSERT INTO chat_session (
+                        id, workflow_id, workflow_name, title, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (sid, workflow_id, clean_wf_name, title, now, now),
+                )
+
+                seen_runs: set[str] = set()
+                inserted = 0
+                for idx, turn in enumerate(clean_turns):
+                    raw_run = turn.get("run_id") or turn.get("runId")
+                    run_id = str(raw_run).strip() if raw_run is not None else ""
+                    run_id = run_id or None
+                    if run_id:
+                        if run_id in seen_runs:
+                            continue
+                        seen_runs.add(run_id)
+                    raw_status = str(turn.get("status") or "done").lower()
+                    status = raw_status if raw_status in self._VALID_CHAT_STATUSES else "done"
+                    if status == "streaming":
+                        status = "interrupted"
+                    created_raw = turn.get("created_at") or turn.get("createdAt")
+                    ts: str
+                    if isinstance(created_raw, (int, float)) and not isinstance(created_raw, bool):
+                        try:
+                            ts = datetime.fromtimestamp(
+                                float(created_raw) / 1000.0, tz=timezone.utc
+                            ).isoformat()
+                        except (OSError, OverflowError, ValueError):
+                            ts = (
+                                datetime.now(timezone.utc) + timedelta(milliseconds=idx)
+                            ).isoformat()
+                    elif isinstance(created_raw, str) and created_raw.strip():
+                        ts = created_raw.strip()[:64]
+                    else:
+                        ts = (datetime.now(timezone.utc) + timedelta(milliseconds=idx)).isoformat()
+                    raw_err = turn.get("error")
+                    clean_err = str(raw_err)[:4000] if raw_err else None
+                    try:
+                        sources_count = max(
+                            0, int(turn.get("sources_count") or turn.get("sourcesCount") or 0)
+                        )
+                    except (TypeError, ValueError):
+                        sources_count = 0
+                    try:
+                        cached_count = max(
+                            0, int(turn.get("cached_count") or turn.get("cachedCount") or 0)
+                        )
+                    except (TypeError, ValueError):
+                        cached_count = 0
+                    raw_dur = (
+                        turn.get("duration_ms")
+                        if turn.get("duration_ms") is not None
+                        else turn.get("durationMs")
+                    )
+                    duration_ms: float | None = None
+                    if raw_dur is not None and not isinstance(raw_dur, bool):
+                        try:
+                            parsed_dur = float(raw_dur)
+                            if math.isfinite(parsed_dur) and parsed_dur >= 0:
+                                duration_ms = parsed_dur
+                        except (TypeError, ValueError):
+                            duration_ms = None
+                    mid = f"msg_{uuid.uuid4().hex[:12]}"
+                    self._conn.execute(
+                        """
+                        INSERT INTO chat_message (
+                            id, session_id, run_id, client_request_id, workflow_id,
+                            workflow_name_snapshot, query, answer, status, error,
+                            sources_count, cached_count, duration_ms, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            mid,
+                            sid,
+                            run_id,
+                            None,
+                            workflow_id,
+                            clean_wf_name,
+                            str(turn.get("query") or "")[:16_000],
+                            str(turn.get("answer") or "")[:128_000],
+                            status,
+                            clean_err,
+                            sources_count,
+                            cached_count,
+                            duration_ms,
+                            ts,
+                            ts,
+                        ),
+                    )
+                    inserted += 1
+
+                self._conn.commit()
+                return {
+                    "session_id": sid,
+                    "title": title,
+                    "imported_count": inserted,
+                }
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
 
     def _tighten_db_permissions(self) -> None:
         """Restrict SQLite DB and sidecar files to owner-only (0o600) on POSIX hosts."""

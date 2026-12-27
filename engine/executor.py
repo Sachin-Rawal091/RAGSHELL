@@ -109,7 +109,7 @@ def _get_or_compile_topology(graph: GraphDefinition, registry: NodeRegistry) -> 
 
             # 4. Write outputs to canonical state keys:
             result: dict[str, Any] = {}
-            if outputs:
+            if outputs is not None:
                 for pname in out_port_names:
                     result[_state_key(nid, pname)] = outputs.get(pname)
             return result

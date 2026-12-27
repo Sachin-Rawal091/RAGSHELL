@@ -106,7 +106,7 @@ test("regression: RunView Rerun actions always bypass node cache", () => {
   );
   assert.match(
     src,
-    /onSendQuery\(trimmed,\s*\{\s*bypassCache:\s*true,\s*replaceRunId:\s*turn\.runId\s*\}\)/
+    /onSendQuery\(trimmed,\s*\{\s*bypassCache:\s*true\s*\}\)/
   );
   assert.doesNotMatch(src, /triggerActiveQuery\(false\)/);
   assert.match(

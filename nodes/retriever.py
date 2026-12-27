@@ -73,9 +73,19 @@ async def vector_retriever_run(
 
     query_vector = vectors[0]
 
+    def _open_and_check_sync() -> tuple[Any, str, bool]:
+        st, c_uri = open_confined_lancedb_store(eff_raw_uri, eff_table_name, ctx)
+        return st, c_uri, bool(st._table_exists())
+
+    store, canon_uri, table_exists = await asyncio.to_thread(_open_and_check_sync)
+
     # --- Hard Rule 7 & D10: Embedding Fingerprint Mismatch Check ----------
     if ctx.store:
-        index_record = ctx.store.get_index_record(eff_table_name)
+        index_record = ctx.store.get_index_record_by_binding("lancedb", canon_uri, eff_table_name)
+        if index_record is None:
+            fallback = ctx.store.get_index_record(eff_table_name)
+            if fallback is not None and not fallback.get("uri"):
+                index_record = fallback
         validate_index_fingerprint(
             eff_table_name,
             index_record,
@@ -84,16 +94,11 @@ async def vector_retriever_run(
             ctx=ctx,
         )
 
-    def _open_and_check_sync() -> tuple[Any, str, bool]:
-        st, c_uri = open_confined_lancedb_store(eff_raw_uri, eff_table_name, ctx)
-        # Preserve synthetic unit-test records with no URI while failing loudly when
-        # a table is missing for unregistered names or URI-backed index records.
-        should_check = index_record is None or bool(index_record.get("uri"))
-        return st, c_uri, (bool(st._table_exists()) if should_check else True)
-
-    store, canon_uri, table_ok = await asyncio.to_thread(_open_and_check_sync)
-    if not table_ok:
-        if ctx.store and index_record is not None:
+    # Preserve synthetic unit-test records with no URI while failing loudly when
+    # a table is missing for unregistered names or URI-backed index records.
+    should_check = index_record is None or bool(index_record.get("uri"))
+    if should_check and not table_exists:
+        if ctx.store and index_record is not None and index_record.get("uri"):
             ctx.store.update_index_status(eff_table_name, "missing")
         raise FileNotFoundError(
             f"Vector index table '{eff_table_name}' is missing at '{canon_uri}'. "

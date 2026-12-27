@@ -16,7 +16,7 @@
         padding: 0;
       }
       body {
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+        font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         background-color: #141414;
         color: #f5f5f5;
         height: 100vh;
@@ -27,11 +27,88 @@
         display: flex;
         flex-direction: column;
       }
+      .rs-boot-screen {
+        position: fixed;
+        inset: 0;
+        z-index: 9999;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 20px;
+        background-color: #141414;
+        color: #f5f5f5;
+      }
+      .rs-flip-word {
+        display: inline-flex;
+        align-items: center;
+        perspective: 800px;
+        perspective-origin: center center;
+        font-size: clamp(40px, 5.8vw, 72px);
+        font-weight: 600;
+        letter-spacing: -0.02em;
+        line-height: 1;
+        user-select: none;
+      }
+      .rs-flip-char {
+        position: relative;
+        display: inline-block;
+        height: 1lh;
+        padding: 0 0.015em;
+        transform-style: preserve-3d;
+        transform: translateZ(-0.5lh) rotateX(0deg);
+        animation: rs-char-flip 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+        animation-delay: calc(var(--i) * 55ms);
+      }
+      .rs-flip-face {
+        display: block;
+        height: 1lh;
+        backface-visibility: hidden;
+        -webkit-backface-visibility: hidden;
+      }
+      .rs-flip-front {
+        color: #f5f5f5;
+        transform: translateZ(0.5lh);
+      }
+      .rs-flip-back {
+        position: absolute;
+        inset: 0;
+        color: #d7fe66;
+        transform: rotateX(-90deg) translateZ(0.5lh);
+      }
+      .rs-boot-status {
+        font-size: 12.5px;
+        letter-spacing: 0.02em;
+        color: #a3a3a3;
+      }
+      @keyframes rs-char-flip {
+        0%, 10% { transform: translateZ(-0.5lh) rotateX(0deg); }
+        40%, 60% { transform: translateZ(-0.5lh) rotateX(90deg); }
+        90%, 100% { transform: translateZ(-0.5lh) rotateX(0deg); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .rs-flip-char {
+          animation: none;
+        }
+      }
     </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="rs-boot-screen" role="status" aria-label="Starting Ragshell">
+        <div class="rs-flip-word" aria-label="RAGSHELL">
+          <span class="rs-flip-char" style="--i: 0" aria-hidden="true"><span class="rs-flip-face rs-flip-front">R</span><span class="rs-flip-face rs-flip-back">R</span></span>
+          <span class="rs-flip-char" style="--i: 1" aria-hidden="true"><span class="rs-flip-face rs-flip-front">A</span><span class="rs-flip-face rs-flip-back">A</span></span>
+          <span class="rs-flip-char" style="--i: 2" aria-hidden="true"><span class="rs-flip-face rs-flip-front">G</span><span class="rs-flip-face rs-flip-back">G</span></span>
+          <span class="rs-flip-char" style="--i: 3" aria-hidden="true"><span class="rs-flip-face rs-flip-front">S</span><span class="rs-flip-face rs-flip-back">S</span></span>
+          <span class="rs-flip-char" style="--i: 4" aria-hidden="true"><span class="rs-flip-face rs-flip-front">H</span><span class="rs-flip-face rs-flip-back">H</span></span>
+          <span class="rs-flip-char" style="--i: 5" aria-hidden="true"><span class="rs-flip-face rs-flip-front">E</span><span class="rs-flip-face rs-flip-back">E</span></span>
+          <span class="rs-flip-char" style="--i: 6" aria-hidden="true"><span class="rs-flip-face rs-flip-front">L</span><span class="rs-flip-face rs-flip-back">L</span></span>
+          <span class="rs-flip-char" style="--i: 7" aria-hidden="true"><span class="rs-flip-face rs-flip-front">L</span><span class="rs-flip-face rs-flip-back">L</span></span>
+        </div>
+        <span class="rs-boot-status">Starting local engine...</span>
+      </div>
+    </div>
     <script type="module" src="/src/renderer/main.tsx"></script>
   </body>
 </html>
-

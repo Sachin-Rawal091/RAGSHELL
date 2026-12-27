@@ -45,7 +45,7 @@ test("parseInlineMarkdown blocks unsafe link schemes while preserving safe links
   assert.ok(tokens.some((t) => t.type === "text" && t.value.includes("foo_bar_baz")));
 });
 
-test("MarkdownText avoids dangerouslySetInnerHTML and hardcoded hex colors, and CaseResults uses it", () => {
+test("MarkdownText avoids dangerouslySetInnerHTML and hardcoded hex colors, and CaseResults and RunView use it", () => {
   const desktopRoot = path.resolve(__dirname, "../../../..");
   const mdSrc = fs.readFileSync(
     path.join(desktopRoot, "src/renderer/components/MarkdownText.tsx"),
@@ -55,7 +55,12 @@ test("MarkdownText avoids dangerouslySetInnerHTML and hardcoded hex colors, and 
     path.join(desktopRoot, "src/renderer/components/comparison/CaseResults.tsx"),
     "utf8"
   );
+  const runViewSrc = fs.readFileSync(
+    path.join(desktopRoot, "src/renderer/components/RunView.tsx"),
+    "utf8"
+  );
   assert.equal(/dangerouslySetInnerHTML/.test(mdSrc), false);
   assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(mdSrc), false);
   assert.match(caseSrc, /<MarkdownText\s+content=\{answerText\}\s*\/>/);
+  assert.match(runViewSrc, /<MarkdownText\s+content=\{turn\.answer\}\s*\/>/);
 });

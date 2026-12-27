@@ -229,7 +229,7 @@ def _attach_rotating_handler(
 ) -> None:
     target_logger.setLevel(min(target_logger.level or level, level))
     for existing in list(target_logger.handlers):
-        if redacting_filter not in existing.filters:
+        if not any(isinstance(f, SecretRedactingFilter) for f in existing.filters):
             existing.addFilter(redacting_filter)
         if (
             isinstance(existing, RotatingFileHandler)
@@ -290,7 +290,7 @@ def configure_logging(
         uv_logger = logging.getLogger(uv_name)
         uv_logger.setLevel(min(uv_logger.level or level, level))
         for existing in list(uv_logger.handlers):
-            if redacting_filter not in existing.filters:
+            if not any(isinstance(f, SecretRedactingFilter) for f in existing.filters):
                 existing.addFilter(redacting_filter)
         # Only add our RotatingFileHandler directly if Uvicorn disabled propagation;
         # otherwise logs naturally propagate cleanly once to the root RotatingFileHandler.

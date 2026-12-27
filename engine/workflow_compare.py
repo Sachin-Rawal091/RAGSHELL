@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import statistics
 import time
@@ -85,6 +86,8 @@ from engine.validation import validate_graph
 from engine.wrapper import BoundedNodeCache
 from nodes._litellm_helpers import execute_litellm_completion
 from nodes.vector_store import LanceDBStore
+
+logger = logging.getLogger(__name__)
 
 MAX_CASES = 25
 MAX_REPETITIONS = 5
@@ -1538,7 +1541,7 @@ async def run_comparison_job(
     runtime_secrets: dict[str, str],
     default_lancedb_uri: str,
     active_tasks: dict[str, asyncio.Task[Any]],
-    cancelled_comparisons: set[str],
+    cancelled_comparisons: set[str] | dict[str, Any],
     check_trust_fn: Any,
     approved_judge_origin: str | None = None,
     approved_judge_provider: str | None = None,
@@ -1696,8 +1699,13 @@ async def run_comparison_job(
                         break
 
                     # Check mid-run corpus drift before launching next side!
-                    drifted, drift_msg = detect_snapshot_drift(
-                        baseline_snapshots, graph_a, graph_b, store, default_lancedb_uri
+                    drifted, drift_msg = await asyncio.to_thread(
+                        detect_snapshot_drift,
+                        baseline_snapshots,
+                        graph_a,
+                        graph_b,
+                        store,
+                        default_lancedb_uri,
                     )
                     if drifted:
                         corpus_consistent = False
@@ -1776,8 +1784,13 @@ async def run_comparison_job(
                     break
 
                 # Post-repetition drift verification
-                drifted_post, drift_msg_post = detect_snapshot_drift(
-                    baseline_snapshots, graph_a, graph_b, store, default_lancedb_uri
+                drifted_post, drift_msg_post = await asyncio.to_thread(
+                    detect_snapshot_drift,
+                    baseline_snapshots,
+                    graph_a,
+                    graph_b,
+                    store,
+                    default_lancedb_uri,
                 )
                 if drifted_post:
                     corpus_consistent = False
@@ -2009,6 +2022,27 @@ async def run_comparison_job(
             p_status = "cancelled"
         store.update_comparison_parent_status(comparison_id, status=p_status, mark_finished=True)
         raise
+    except Exception as exc:
+        logger.exception("Comparison job %s failed unexpectedly", comparison_id)
+        for tr in store.get_comparison_trials(comparison_id):
+            if str(tr.get("status") or "").lower() in ("pending", "running"):
+                store.update_comparison_trial(
+                    str(tr["id"]), status="failed", error=str(exc)[:1000]
+                )
+        for c in store.get_comparison_cases(comparison_id):
+            if c["status"] in ("pending", "running"):
+                store.update_comparison_case_status(c["id"], status="failed")
+        store.update_comparison_parent_status(
+            comparison_id,
+            status="failed",
+            error=str(exc)[:2000],
+            mark_finished=True,
+        )
+    finally:
+        if isinstance(cancelled_comparisons, dict):
+            cancelled_comparisons.pop(comparison_id, None)
+        else:
+            cancelled_comparisons.discard(comparison_id)
 
 
 async def run_counterfactual_swap(
@@ -2182,7 +2216,13 @@ async def run_counterfactual_swap(
     try:
         return await task
     except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
         store.update_comparison_swap(swap_row["id"], status="cancelled", error="Cancelled")
+        raise
+    except Exception as exc:
+        logger.exception("Counterfactual swap %s failed unexpectedly", swap_row["id"])
+        store.update_comparison_swap(swap_row["id"], status="failed", error=str(exc)[:1000])
         raise
     finally:
         swap_tasks.pop(swap_row["id"], None)

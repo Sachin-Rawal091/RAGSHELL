@@ -1075,9 +1075,10 @@ def _certify_chunk_fit(
         segs, txt, sc, ec, ss = _materialize_chunk_segments(
             doc_text, ov + core_spans, keep_separator
         )
-        if not txt or measurer.measure(txt) <= chunk_size:
+        if not txt:
             return ov, segs, txt, sc, ec, ss
-        if not ov:
+        measured = measurer.measure(txt)
+        if measured <= chunk_size or not ov:
             return ov, segs, txt, sc, ec, ss
 
         # Shrink overlap from the left on \X grapheme boundary until combined text fits chunk_size.
@@ -1087,9 +1088,14 @@ def _certify_chunk_fit(
         if len(bounds) <= 2:
             ov.pop(0)
             continue
-        # Step half-way toward end cleanly or trim excess tokens/chars on \X boundaries.
-        excess = measurer.measure(txt) - chunk_size
-        drop_g = max(1, min(len(bounds) - 2, excess if measurer.unit == "characters" else 1))
+        # Step proportionally toward end cleanly on \X boundaries (avoids 1-grapheme loops).
+        excess = measured - chunk_size
+        if measurer.unit == "characters":
+            drop_g = max(1, min(len(bounds) - 2, excess))
+        else:
+            avg_tokens_per_g = max(0.25, measured / max(1, len(txt)))
+            est_chars = max(1, int(excess / avg_tokens_per_g))
+            drop_g = max(1, min(len(bounds) - 2, est_chars // 2 or 1))
         new_s = first_s + bounds[drop_g]
         if new_s >= first_e:
             ov.pop(0)

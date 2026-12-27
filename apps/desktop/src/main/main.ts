@@ -413,6 +413,11 @@ function startEngine(): Promise<void> {
       };
 
       const readyTimeout = setTimeout(() => {
+        if (settled) return;
+        const proc = engineProcess;
+        if (proc && !proc.killed) {
+          terminateEngineTree(proc);
+        }
         failStartup(new Error("Timed out waiting for RAGSHELL_ENGINE_READY from Python engine."));
       }, 25_000);
 
@@ -421,6 +426,7 @@ function startEngine(): Promise<void> {
       });
 
       engineProcess.stdout?.on("data", (chunk: Buffer | string) => {
+        if (settled) return;
         const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
         process.stdout.write(text);
         stdoutBuf += text;
@@ -429,7 +435,7 @@ function startEngine(): Promise<void> {
           const line = stdoutBuf.slice(0, newlineIdx).replace(/\r$/, "");
           stdoutBuf = stdoutBuf.slice(newlineIdx + 1);
           const ready = parseEngineReadyLine(line);
-          if (ready && enginePort === 0) {
+          if (ready && enginePort === 0 && !settled) {
             clearTimeout(readyTimeout);
             enginePort = ready.port;
             engineUrl = `http://127.0.0.1:${enginePort}`;
@@ -502,6 +508,59 @@ function assertAuthorizedIpc(event: Electron.IpcMainInvokeEvent, channel: string
   }
 }
 
+function buildSplashDataUrl(): string {
+  const word = "RAGSHELL";
+  const chars = Array.from(word)
+    .map(
+      (ch, i) =>
+        `<span class="rs-flip-char" style="--i:${i}"><span class="rs-flip-face rs-flip-front">${ch}</span><span class="rs-flip-face rs-flip-back">${ch}</span></span>`
+    )
+    .join("");
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #141414; color: #f5f5f5;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px;
+  }
+  .rs-flip-word {
+    display: inline-flex; align-items: center;
+    perspective: 800px; perspective-origin: center center;
+    font-size: clamp(40px, 5.8vw, 72px); font-weight: 600; letter-spacing: -0.02em; line-height: 1;
+    user-select: none;
+  }
+  .rs-flip-char {
+    position: relative; display: inline-block; height: 1lh; padding: 0 0.015em;
+    transform-style: preserve-3d; transform: translateZ(-0.5lh) rotateX(0deg);
+    animation: rs-char-flip 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+    animation-delay: calc(var(--i) * 55ms);
+  }
+  .rs-flip-face { display: block; height: 1lh; backface-visibility: hidden; -webkit-backface-visibility: hidden; }
+  .rs-flip-front { color: #f5f5f5; transform: translateZ(0.5lh); }
+  .rs-flip-back { position: absolute; inset: 0; color: #d7fe66; transform: rotateX(-90deg) translateZ(0.5lh); }
+  .rs-boot-status { font-size: 12.5px; letter-spacing: 0.02em; color: #a3a3a3; }
+  @keyframes rs-char-flip {
+    0%, 10% { transform: translateZ(-0.5lh) rotateX(0deg); }
+    40%, 60% { transform: translateZ(-0.5lh) rotateX(90deg); }
+    90%, 100% { transform: translateZ(-0.5lh) rotateX(0deg); }
+  }
+  @media (prefers-reduced-motion: reduce) { .rs-flip-char { animation: none; } }
+</style>
+</head>
+<body>
+  <div class="rs-flip-word">${chars}</div>
+  <span class="rs-boot-status">Starting local engine...</span>
+</body>
+</html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -509,6 +568,7 @@ function createWindow() {
     minWidth: 1024,
     minHeight: 700,
     show: true,
+    center: true,
     backgroundColor: "#141414",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
@@ -569,6 +629,7 @@ function createWindow() {
 
   mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL) => {
     console.error(`Renderer failed to load (${errorCode}): ${errorDescription} [${validatedURL}]`);
+    mainWindow?.show();
   });
 
   mainWindow.webContents.on("render-process-gone", (_event, details) => {
@@ -593,10 +654,30 @@ function createWindow() {
     clearStaticAssetCache?.();
   });
 
-  if (devServerUrl) {
-    mainWindow.loadURL(`${devServerUrl.replace(/\/+$/, "")}/home`);
+  // Show the locked-down 3D flip splash immediately in THIS same window
+  // (zero second window), then navigate once the Python engine port is ready.
+  const loadApp = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const handleLoadErr = (err: unknown) => {
+      const code = (err as { code?: string })?.code;
+      if (code === "ERR_ABORTED") return;
+      console.warn("[Ragshell Main] Failed to load app URL:", err);
+    };
+    if (devServerUrl) {
+      void mainWindow.loadURL(`${devServerUrl.replace(/\/+$/, "")}/home`).catch(handleLoadErr);
+    } else {
+      void mainWindow.loadURL("app://bundle/home").catch(handleLoadErr);
+    }
+  };
+  if (devServerUrl || !enginePortReadyPromise) {
+    loadApp();
   } else {
-    mainWindow.loadURL("app://bundle/home");
+    void mainWindow.loadURL(buildSplashDataUrl()).catch((err: unknown) => {
+      const code = (err as { code?: string })?.code;
+      if (code === "ERR_ABORTED") return;
+      console.warn("[Ragshell Main] Splash load warning:", err);
+    });
+    void enginePortReadyPromise.then(loadApp, loadApp);
   }
 
   mainWindow.on("closed", () => {
@@ -1411,36 +1492,42 @@ app.on("window-all-closed", () => {
   }
 });
 
+function terminateEngineTree(proc: NonNullable<typeof engineProcess>): void {
+  const pid = proc.pid;
+  if (process.platform === "win32" && pid) {
+    // Bounded synchronous tree-kill so wrapped workers never orphan on exit/timeout.
+    try {
+      spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        timeout: 3000,
+      });
+    } catch (err) {
+      writeMainCrashLog("WARN", "taskkill failed during quit", err);
+    }
+    return;
+  }
+  if (pid) {
+    try {
+      // Kill the detached POSIX process group (-pid) so shell + child workers exit together.
+      process.kill(-pid, "SIGTERM");
+      return;
+    } catch {
+      // fall through to direct kill
+    }
+  }
+  try {
+    proc.kill("SIGTERM");
+  } catch {
+    // process already exited
+  }
+}
+
 app.on("will-quit", () => {
   isQuitting = true;
   engineHttpAgent.destroy();
   if (engineProcess) {
     console.log("Terminating Python engine process...");
-    const pid = engineProcess.pid;
-    if (process.platform === "win32" && pid) {
-      // Bounded synchronous tree-kill so wrapped workers never orphan on app exit.
-      try {
-        spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
-          stdio: "ignore",
-          timeout: 3000,
-        });
-      } catch (err) {
-        writeMainCrashLog("WARN", "taskkill failed during quit", err);
-      }
-    } else if (pid) {
-      try {
-        // Kill the detached POSIX process group (-pid) so shell + child workers exit together.
-        process.kill(-pid, "SIGTERM");
-      } catch {
-        try {
-          engineProcess.kill("SIGTERM");
-        } catch {
-          // process already exited
-        }
-      }
-    } else {
-      engineProcess.kill();
-    }
+    terminateEngineTree(engineProcess);
     engineProcess = null;
   }
 });

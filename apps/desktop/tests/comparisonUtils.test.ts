@@ -9,7 +9,10 @@ import {
   MAX_COMPARE_CASES,
   parseBulkTestCases,
 } from "../src/renderer/utils/comparisonUtils";
-import { deriveRetrievalVerdictFromScorecard } from "../src/renderer/components/comparison/metricDisplayUtils";
+import {
+  computeComparisonProgress,
+  deriveRetrievalVerdictFromScorecard,
+} from "../src/renderer/components/comparison/metricDisplayUtils";
 
 test("parseAppRoute and buildCompareUrl handle /compare SPA state cleanly", () => {
   assert.deepEqual(parseAppRoute("/", ""), { page: "builder", a: "", b: "", cid: "" });
@@ -368,4 +371,62 @@ test("deriveRetrievalVerdictFromScorecard matches backend rules for saved compar
   assert.ok(blocked);
   assert.equal(blocked.status, "blocked");
   assert.equal(blocked.winner, "inconclusive");
+});
+
+test("computeComparisonProgress tracks snapshot, running trials, and scoring stages cleanly", () => {
+  const prep = computeComparisonProgress(null, 4, 2);
+  assert.equal(prep.step, "snapshot");
+  assert.equal(prep.totalCases, 4);
+  assert.equal(prep.totalTrials, 16);
+
+  const running = computeComparisonProgress(
+    {
+      status: "running",
+      protocol: { repetitions: 2 },
+      cases: [
+        {
+          id: "c1",
+          case_index: 0,
+          query: "Q1",
+          status: "finished",
+          trials: [
+            { status: "finished" },
+            { status: "finished" },
+          ],
+        },
+        {
+          id: "c2",
+          case_index: 1,
+          query: "Q2",
+          status: "running",
+          trials: [
+            { status: "finished" },
+            { status: "running" },
+          ],
+        },
+      ],
+    } as unknown as ComparisonDetail,
+    2,
+    2
+  );
+  assert.equal(running.step, "running");
+  assert.equal(running.completedCases, 1);
+  assert.equal(running.completedTrials, 3);
+  assert.equal(running.totalTrials, 4);
+  assert.equal(running.percent, 75);
+  assert.equal(running.activeCaseIndex, 1);
+
+  const scoring = computeComparisonProgress(
+    {
+      status: "running",
+      protocol: { repetitions: 1 },
+      cases: [
+        { id: "c1", case_index: 0, query: "Q1", status: "finished", trials: [{ status: "finished" }] },
+      ],
+    } as unknown as ComparisonDetail,
+    1,
+    1
+  );
+  assert.equal(scoring.step, "scoring");
+  assert.equal(scoring.percent, 96);
 });

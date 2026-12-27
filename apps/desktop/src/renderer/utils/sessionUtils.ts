@@ -76,6 +76,11 @@ export interface PersistedUiSessionV1 {
   runSnapshot: RunFlowSnapshot | null;
   lastRunId: string | null;
   modeRunStates?: Record<GraphMode, PersistedModeRunSlice>;
+  activeChatSessionId?: string | null;
+  chatSidebarOpen?: boolean;
+  chatInspectorOpen?: boolean;
+  chatSessionFilter?: "workflow" | "all";
+  chatLegacyMigrated?: boolean;
 }
 
 export interface StorageLike {
@@ -533,6 +538,19 @@ export function parseStoredUiSession(rawJson: string | null): PersistedUiSession
     runSnapshot: normalizeRunSnapshot(parsed.runSnapshot),
     lastRunId: typeof parsed.lastRunId === "string" && parsed.lastRunId ? parsed.lastRunId : null,
     modeRunStates,
+    activeChatSessionId:
+      typeof parsed.activeChatSessionId === "string" && parsed.activeChatSessionId
+        ? parsed.activeChatSessionId
+        : null,
+    chatSidebarOpen:
+      typeof parsed.chatSidebarOpen === "boolean" ? parsed.chatSidebarOpen : undefined,
+    chatInspectorOpen:
+      typeof parsed.chatInspectorOpen === "boolean" ? parsed.chatInspectorOpen : undefined,
+    chatSessionFilter:
+      parsed.chatSessionFilter === "all" || parsed.chatSessionFilter === "workflow"
+        ? parsed.chatSessionFilter
+        : "workflow",
+    chatLegacyMigrated: Boolean(parsed.chatLegacyMigrated),
   };
 }
 

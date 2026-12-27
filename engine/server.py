@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -150,10 +151,69 @@ class RunRequest(BaseModel):
     inputs: dict[str, Any] = Field(default_factory=dict)
     workflow_id: str | None = None
     run_id: str | None = None
+    chat_session_id: str | None = None
     mode: str | None = None
     wait: bool = True
     from_node_id: str | None = None
     bypass_cache: bool = False
+
+
+class ChatSessionCreateRequest(BaseModel):
+    workflow_id: str = Field(min_length=1, max_length=128)
+    workflow_name: str = Field(default="", max_length=160)
+    title: str = Field(default="New chat", max_length=120)
+
+
+class ChatSessionRenameRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+
+
+class ChatMessageUpsertRequest(BaseModel):
+    run_id: str | None = Field(default=None, max_length=128)
+    client_request_id: str | None = Field(default=None, max_length=128)
+    workflow_id: str = Field(min_length=1, max_length=128)
+    workflow_name_snapshot: str = Field(default="", max_length=160)
+    query: str = Field(min_length=1, max_length=16_000)
+    answer: str = Field(default="", max_length=128_000)
+    status: str = Field(default="streaming", max_length=32)
+    replace_message_id: str | None = Field(default=None, max_length=128)
+    error: str | None = Field(default=None, max_length=8_000)
+    sources_count: int = Field(default=0, ge=0, le=10_000)
+    cached_count: int = Field(default=0, ge=0, le=10_000)
+    duration_ms: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+
+
+class ChatMessageUpdateRequest(BaseModel):
+    answer: str | None = Field(default=None, max_length=128_000)
+    status: str | None = Field(default=None, max_length=32)
+    error: str | None = Field(default=None, max_length=8_000)
+    clear_error: bool = False
+    sources_count: int | None = Field(default=None, ge=0, le=10_000)
+    cached_count: int | None = Field(default=None, ge=0, le=10_000)
+    duration_ms: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+
+
+class LegacyChatTurnInput(BaseModel):
+    run_id: str | None = Field(default=None, max_length=128)
+    runId: str | None = Field(default=None, max_length=128)
+    query: str = Field(min_length=1, max_length=16_000)
+    answer: str = Field(default="", max_length=128_000)
+    status: str = Field(default="done", max_length=32)
+    error: str | None = Field(default=None, max_length=8_000)
+    sources_count: int = Field(default=0, ge=0, le=10_000)
+    sourcesCount: int | None = Field(default=None, ge=0, le=10_000)
+    cached_count: int = Field(default=0, ge=0, le=10_000)
+    cachedCount: int | None = Field(default=None, ge=0, le=10_000)
+    duration_ms: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    durationMs: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    created_at: str | float | int | None = None
+    createdAt: str | float | int | None = None
+
+
+class ChatLegacyImportRequest(BaseModel):
+    workflow_id: str = Field(min_length=1, max_length=128)
+    workflow_name: str = Field(default="", max_length=160)
+    turns: list[LegacyChatTurnInput] = Field(default_factory=list, max_length=200)
 
 
 class KnowledgeBasePatchRequest(BaseModel):
@@ -652,6 +712,9 @@ def create_app(
         logger.warning(
             "Recovered %d stale running/pending run(s) -> interrupted.", recovered_count
         )
+    chat_reconciled = store.reconcile_interrupted_chat_messages(active_run_ids=set())
+    if any(chat_reconciled.values()):
+        logger.warning("Reconciled interrupted chat messages on startup: %s", chat_reconciled)
     cmp_recovery = ComparisonRecoveryManager(store).recover_unfinished_comparisons()
     if cmp_recovery["comparisons_reconciled"] or cmp_recovery["swaps_reconciled"]:
         logger.warning(
@@ -705,6 +768,7 @@ def create_app(
     app.state.event_seq: dict[str, int] = {}
     app.state.event_oldest_seq: dict[str, int] = {}
     app.state.run_create_lock = asyncio.Lock()
+    app.state.active_chat_session_runs: dict[str, set[str]] = {}
     app.state.vector_mutation_lock = asyncio.Lock()
     app.state.active_swap_starts = 0
     app.state.run_fingerprints: OrderedDict[str, str] = OrderedDict()
@@ -713,7 +777,7 @@ def create_app(
     app.state.comparison_create_lock = asyncio.Lock()
     app.state.comparison_tasks: dict[str, asyncio.Task[Any]] = {}
     app.state.comparison_swap_tasks: dict[str, asyncio.Task[Any]] = {}
-    app.state.cancelled_comparisons: set[str] = set()
+    app.state.cancelled_comparisons: OrderedDict[str, None] = OrderedDict()
 
     def _resolve_worker_secret_env(secret_refs: list[str]) -> dict[str, str]:
         from engine.security import _is_reserved_control_env_name, _is_sensitive_env_name
@@ -1844,7 +1908,18 @@ def create_app(
                 bid = str(rec.get("backend") or DEFAULT_VECTOR_STORE_BACKEND).strip().lower()
                 if target_backend_filter and bid != target_backend_filter:
                     continue
-                adapter = _resolve_backend_or_400(bid)
+                try:
+                    adapter = _resolve_backend_or_400(bid)
+                except HTTPException as exc:
+                    partial_failures.append(
+                        {
+                            "collection_name": rec["collection_name"],
+                            "backend": bid,
+                            "uri": rec.get("uri"),
+                            "error": str(exc.detail),
+                        }
+                    )
+                    continue
                 raw_rec_uri = str(rec.get("uri") or app.state.default_lancedb_uri or "")
                 # Skip records outside an explicit uri_filter BEFORE failing authorization.
                 if uri_filter:
@@ -2999,7 +3074,13 @@ def create_app(
                     q.put_nowait(stamped)
                 else:
                     sub_loop.call_soon_threadsafe(q.put_nowait, stamped)
-            except Exception:
+            except asyncio.QueueFull:
+                logger.debug(
+                    "Dropped event %s for slow WS subscriber on run %s",
+                    stamped.seq,
+                    run_id,
+                )
+            except RuntimeError:
                 pass
 
     def _kb_sync_error_response(run_id_val: str, exc: Exception) -> JSONResponse:
@@ -3060,6 +3141,11 @@ def create_app(
                 if payload.run_id is not None
                 else uuid.uuid4().hex
             )
+            chat_session_id = (
+                _validate_id_or_400(payload.chat_session_id, label="chat_session_id")
+                if payload.chat_session_id is not None
+                else None
+            )
         except HTTPException as exc:
             logger.warning("POST /runs rejected (400): %s", exc.detail)
             raise
@@ -3094,6 +3180,14 @@ def create_app(
                 else:
                     existing_db_status = "finished"
             else:
+                if chat_session_id is not None:
+                    sess_row = app.state.store.get_chat_session(chat_session_id)
+                    if sess_row is None:
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"Chat session '{chat_session_id}' not found.",
+                        )
+
                 # Writing to LanceDB invalidates cached retriever/embedder expectations
                 mutates_index = any(n.type == "lancedb_store" for n in payload.graph.nodes)
                 if mutates_index:
@@ -3113,26 +3207,42 @@ def create_app(
                     default_lancedb_uri=app.state.default_lancedb_uri,
                 )
                 app.state.run_fingerprints[run_id] = req_fingerprint
-                while len(app.state.run_fingerprints) > 500:
-                    oldest_fp_id = next(iter(app.state.run_fingerprints))
-                    if oldest_fp_id == run_id or oldest_fp_id in app.state.active_tasks:
-                        break
-                    app.state.run_fingerprints.pop(oldest_fp_id, None)
+                if len(app.state.run_fingerprints) > 500:
+                    for fp_key in list(app.state.run_fingerprints.keys()):
+                        if len(app.state.run_fingerprints) <= 500:
+                            break
+                        if fp_key == run_id:
+                            continue
+                        existing_t = app.state.active_tasks.get(fp_key)
+                        if existing_t is not None and not existing_t.done():
+                            continue
+                        app.state.run_fingerprints.pop(fp_key, None)
                 _init_event_history(run_id)
 
                 def _emit(event: RunEvent) -> None:
                     _broadcast_event(run_id, event)
 
                 async def _execute_task() -> dict[str, Any]:
-                    try:
-                        return await executor.acompile_and_run(
-                            payload.inputs, run_id=run_id, emit=_emit
-                        )
-                    finally:
-                        app.state.active_tasks.pop(run_id, None)
+                    return await executor.acompile_and_run(
+                        payload.inputs, run_id=run_id, emit=_emit
+                    )
+
+                def _cleanup_task(_done_task: asyncio.Task[Any]) -> None:
+                    app.state.active_tasks.pop(run_id, None)
+                    if chat_session_id is not None:
+                        s_runs = app.state.active_chat_session_runs.get(chat_session_id)
+                        if s_runs is not None:
+                            s_runs.discard(run_id)
+                            if not s_runs:
+                                app.state.active_chat_session_runs.pop(chat_session_id, None)
 
                 task = asyncio.create_task(_execute_task())
                 app.state.active_tasks[run_id] = task
+                if chat_session_id is not None:
+                    app.state.active_chat_session_runs.setdefault(chat_session_id, set()).add(
+                        run_id
+                    )
+                task.add_done_callback(_cleanup_task)
 
         if is_duplicate:
             if not payload.wait:
@@ -3186,16 +3296,188 @@ def create_app(
     async def list_runs(limit: int = 100, status: str | None = None) -> list[dict[str, Any]]:
         return app.state.store.list_runs(limit=limit, status=status)
 
+    # ------------------------------------------------------------------
+    # Multi-Session Chat Endpoints
+    # ------------------------------------------------------------------
+
+    @app.get("/chat/sessions", dependencies=[Depends(verify_token)])
+    async def list_chat_sessions(
+        workflow_id: str | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        clean_wf = (
+            _validate_id_or_400(workflow_id, label="workflow_id")
+            if workflow_id is not None and workflow_id.strip()
+            else None
+        )
+        try:
+            return app.state.store.list_chat_sessions(
+                workflow_id=clean_wf, limit=limit, cursor=cursor
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/chat/sessions", dependencies=[Depends(verify_token)])
+    async def create_chat_session(payload: ChatSessionCreateRequest) -> dict[str, Any]:
+        clean_wf = _validate_id_or_400(payload.workflow_id, label="workflow_id")
+        return app.state.store.create_chat_session(
+            workflow_id=clean_wf,
+            workflow_name=payload.workflow_name,
+            title=payload.title,
+        )
+
+    @app.post("/chat/sessions/import-legacy", dependencies=[Depends(verify_token)])
+    async def import_legacy_chat_sessions(payload: ChatLegacyImportRequest) -> dict[str, Any]:
+        clean_wf = _validate_id_or_400(payload.workflow_id, label="workflow_id")
+        try:
+            imported = app.state.store.import_legacy_chat_turns(
+                workflow_id=clean_wf,
+                workflow_name=payload.workflow_name,
+                turns=[t.model_dump() for t in payload.turns],
+            )
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail=f"Legacy import conflict: {exc}")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if imported is None:
+            return {"imported": False, "imported_count": 0}
+        return {"imported": True, **imported}
+
+    @app.get("/chat/sessions/{session_id}", dependencies=[Depends(verify_token)])
+    async def get_chat_session(session_id: str) -> dict[str, Any]:
+        clean_sid = _validate_id_or_400(session_id, label="session_id")
+        sess = app.state.store.get_chat_session(clean_sid)
+        if sess is None:
+            raise HTTPException(status_code=404, detail="Chat session not found")
+        return sess
+
+    @app.patch("/chat/sessions/{session_id}", dependencies=[Depends(verify_token)])
+    async def rename_chat_session(
+        session_id: str, payload: ChatSessionRenameRequest
+    ) -> dict[str, Any]:
+        clean_sid = _validate_id_or_400(session_id, label="session_id")
+        try:
+            updated = app.state.store.rename_chat_session(clean_sid, payload.title)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Chat session not found")
+        return updated
+
+    @app.delete("/chat/sessions/{session_id}", dependencies=[Depends(verify_token)])
+    async def delete_chat_session(session_id: str) -> dict[str, Any]:
+        clean_sid = _validate_id_or_400(session_id, label="session_id")
+        async with app.state.run_create_lock:
+            active_ids = {
+                rid
+                for rid, task in list(app.state.active_tasks.items())
+                if task is not None and not task.done()
+            }
+            active_ids.update(app.state.active_chat_session_runs.get(clean_sid, set()))
+            # Fast-check in-memory session-bound runs even before chat_message row exists
+            if app.state.active_chat_session_runs.get(clean_sid):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot delete chat session while a run is actively streaming.",
+                )
+            res = app.state.store.delete_chat_session(clean_sid, active_run_ids=active_ids)
+        if res.get("blocked"):
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot delete chat session while a run is actively streaming.",
+            )
+        if not res.get("deleted"):
+            raise HTTPException(status_code=404, detail="Chat session not found")
+        return {"status": "deleted", **res}
+
+    @app.get("/chat/sessions/{session_id}/messages", dependencies=[Depends(verify_token)])
+    async def list_chat_messages(
+        session_id: str,
+        limit: int = 50,
+        before: str | None = None,
+    ) -> dict[str, Any]:
+        clean_sid = _validate_id_or_400(session_id, label="session_id")
+        if app.state.store.get_chat_session(clean_sid) is None:
+            raise HTTPException(status_code=404, detail="Chat session not found")
+        try:
+            return app.state.store.list_chat_messages(clean_sid, limit=limit, before=before)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/chat/sessions/{session_id}/messages", dependencies=[Depends(verify_token)])
+    async def upsert_chat_message(
+        session_id: str, payload: ChatMessageUpsertRequest
+    ) -> dict[str, Any]:
+        clean_sid = _validate_id_or_400(session_id, label="session_id")
+        clean_wf = _validate_id_or_400(payload.workflow_id, label="workflow_id")
+        clean_run_id = (
+            _validate_id_or_400(payload.run_id, label="run_id")
+            if payload.run_id is not None
+            else None
+        )
+        clean_replace_id = (
+            _validate_id_or_400(payload.replace_message_id, label="replace_message_id")
+            if payload.replace_message_id is not None
+            else None
+        )
+        try:
+            return app.state.store.upsert_chat_message(
+                session_id=clean_sid,
+                workflow_id=clean_wf,
+                workflow_name_snapshot=payload.workflow_name_snapshot,
+                run_id=clean_run_id,
+                client_request_id=payload.client_request_id,
+                query=payload.query,
+                answer=payload.answer,
+                status=payload.status,
+                replace_message_id=clean_replace_id,
+                error=payload.error,
+                sources_count=payload.sources_count,
+                cached_count=payload.cached_count,
+                duration_ms=payload.duration_ms,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail=f"Chat message conflict: {exc}")
+        except ValueError as exc:
+            status_code = 409 if "different chat session" in str(exc) else 400
+            raise HTTPException(status_code=status_code, detail=str(exc))
+
+    @app.patch("/chat/messages/{message_id}", dependencies=[Depends(verify_token)])
+    async def update_chat_message(
+        message_id: str, payload: ChatMessageUpdateRequest
+    ) -> dict[str, Any]:
+        clean_mid = _validate_id_or_400(message_id, label="message_id")
+        try:
+            updated = app.state.store.update_chat_message(
+                clean_mid,
+                answer=payload.answer,
+                status=payload.status,
+                error=payload.error,
+                clear_error=payload.clear_error,
+                sources_count=payload.sources_count,
+                cached_count=payload.cached_count,
+                duration_ms=payload.duration_ms,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Chat message not found")
+        return updated
+
     @app.post("/runs/purge", dependencies=[Depends(verify_token)])
     async def purge_runs(payload: RunPurgeRequest) -> dict[str, Any]:
-        active_ids = {rid for rid, t in app.state.active_tasks.items() if not t.done()}
-        result = app.state.store.purge_runs(
-            older_than_days=payload.older_than_days,
-            keep_latest=payload.keep_latest,
-            status=payload.status,
-            exclude_run_ids=active_ids,
-            dry_run=payload.dry_run,
-        )
+        async with app.state.run_create_lock:
+            active_ids = {rid for rid, t in list(app.state.active_tasks.items()) if not t.done()}
+            result = app.state.store.purge_runs(
+                older_than_days=payload.older_than_days,
+                keep_latest=payload.keep_latest,
+                status=payload.status,
+                exclude_run_ids=active_ids,
+                dry_run=payload.dry_run,
+            )
         if not payload.dry_run and result.get("deleted_run_ids"):
             deleted_set = set(result["deleted_run_ids"])
             for rid in deleted_set:
@@ -3210,15 +3492,16 @@ def create_app(
 
     @app.delete("/runs/{run_id}", dependencies=[Depends(verify_token)])
     async def delete_run(run_id: str) -> dict[str, Any]:
-        active_task = app.state.active_tasks.get(run_id)
-        if active_task and not active_task.done():
-            raise HTTPException(status_code=409, detail="Cannot delete an active run.")
-        active_ids = {
-            rid
-            for rid, task in list(app.state.active_tasks.items())
-            if task is not None and not task.done()
-        }
-        res = app.state.store.delete_run(run_id, exclude_run_ids=active_ids)
+        async with app.state.run_create_lock:
+            active_task = app.state.active_tasks.get(run_id)
+            if active_task and not active_task.done():
+                raise HTTPException(status_code=409, detail="Cannot delete an active run.")
+            active_ids = {
+                rid
+                for rid, task in list(app.state.active_tasks.items())
+                if task is not None and not task.done()
+            }
+            res = app.state.store.delete_run(run_id, exclude_run_ids=active_ids)
         if res.get("blocked"):
             raise HTTPException(
                 status_code=409,
@@ -3232,7 +3515,8 @@ def create_app(
 
     @app.get("/runs/{run_id}", dependencies=[Depends(verify_token)])
     async def get_run(run_id: str) -> dict[str, Any]:
-        existing_lock = app.state.event_locks.get(run_id)
+        with app.state.event_locks_guard:
+            existing_lock = app.state.event_locks.get(run_id)
         if existing_lock is not None:
             with existing_lock:
                 latest_seq = app.state.event_seq.get(run_id, 0)
@@ -3816,9 +4100,10 @@ def create_app(
         if row is None:
             raise HTTPException(status_code=404, detail="Comparison not found")
 
-        app.state.cancelled_comparisons.add(comparison_id)
+        app.state.cancelled_comparisons[comparison_id] = None
+        app.state.cancelled_comparisons.move_to_end(comparison_id)
         while len(app.state.cancelled_comparisons) > 200:
-            app.state.cancelled_comparisons.pop()
+            app.state.cancelled_comparisons.popitem(last=False)
 
         if row.get("status") in ("queued", "running"):
             app.state.store.update_comparison_parent_status(
@@ -3851,8 +4136,10 @@ def create_app(
     async def execute_workflow_comparison_swap(
         comparison_id: str, payload: ComparisonSwapRequest
     ) -> dict[str, Any]:
+        swap_incremented = False
         async with app.state.vector_mutation_lock:
             app.state.active_swap_starts += 1
+            swap_incremented = True
         try:
             res = await run_counterfactual_swap(
                 comparison_id=comparison_id,
@@ -3879,7 +4166,8 @@ def create_app(
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
         finally:
-            app.state.active_swap_starts = max(0, app.state.active_swap_starts - 1)
+            if swap_incremented:
+                app.state.active_swap_starts = max(0, app.state.active_swap_starts - 1)
 
     @app.delete("/comparisons/{comparison_id}", dependencies=[Depends(verify_token)])
     async def delete_workflow_comparison(comparison_id: str) -> dict[str, Any]:
@@ -3891,7 +4179,7 @@ def create_app(
                     detail="Cannot delete comparison while executions or swaps are active.",
                 )
             raise HTTPException(status_code=404, detail="Comparison not found")
-        app.state.cancelled_comparisons.discard(comparison_id)
+        app.state.cancelled_comparisons.pop(comparison_id, None)
         return {"status": "deleted", "id": comparison_id}
 
     # -- WebSocket Event Streaming ---------------------------------------------
@@ -3930,8 +4218,6 @@ def create_app(
 
         await websocket.accept()
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue[RunEvent] = asyncio.Queue()
-        subscriber = (loop, queue)
         effective_since = max(0, since_seq) if since_seq is not None else 0
 
         stream_lock = _get_event_stream_lock(run_id)
@@ -3940,7 +4226,7 @@ def create_app(
             if len(existing_subs) >= 16:
                 await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
                 return
-            queue = asyncio.Queue(maxsize=1000)
+            queue: asyncio.Queue[RunEvent] = asyncio.Queue(maxsize=1000)
             subscriber = (loop, queue)
             app.state.active_event_queues.setdefault(run_id, []).append(subscriber)
             buffered = list(app.state.event_history.get(run_id, []))
@@ -3982,16 +4268,17 @@ def create_app(
         except WebSocketDisconnect:
             pass
         finally:
-            queues = app.state.active_event_queues.get(run_id)
-            if queues and subscriber in queues:
-                queues.remove(subscriber)
-                if not queues:
-                    app.state.active_event_queues.pop(run_id, None)
-                    with app.state.event_locks_guard:
-                        if (
-                            run_id not in app.state.event_history
-                            and run_id not in app.state.active_tasks
-                        ):
-                            app.state.event_locks.pop(run_id, None)
+            with stream_lock:
+                queues = app.state.active_event_queues.get(run_id)
+                if queues and subscriber in queues:
+                    queues.remove(subscriber)
+                    if not queues:
+                        app.state.active_event_queues.pop(run_id, None)
+                        with app.state.event_locks_guard:
+                            if (
+                                run_id not in app.state.event_history
+                                and run_id not in app.state.active_tasks
+                            ):
+                                app.state.event_locks.pop(run_id, None)
 
     return app

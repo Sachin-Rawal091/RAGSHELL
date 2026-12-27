@@ -407,14 +407,60 @@ export interface RunFlowSnapshot {
 
 export interface ChatTurn {
   runId: string;
+  messageId?: string;
+  sessionId?: string;
+  workflowId?: string;
+  workflowName?: string;
+  traceAvailable?: boolean;
   query: string;
   answer: string;
-  status: "streaming" | "done" | "error" | "cancelled";
+  status: "streaming" | "done" | "error" | "cancelled" | "interrupted";
   error?: string | null;
   sourcesCount?: number;
   cachedCount?: number;
   durationMs?: number;
   createdAt: number;
+}
+
+export interface ChatSessionSummary {
+  id: string;
+  workflow_id: string;
+  workflow_name: string;
+  title: string;
+  message_count: number;
+  last_message_preview: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChatMessageRecord {
+  id: string;
+  session_id: string;
+  run_id: string | null;
+  client_request_id?: string | null;
+  workflow_id: string;
+  workflow_name_snapshot: string;
+  query: string;
+  answer: string;
+  status: "streaming" | "done" | "error" | "cancelled" | "interrupted";
+  error: string | null;
+  sources_count: number;
+  cached_count: number;
+  duration_ms: number | null;
+  trace_available: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChatSessionListResponse {
+  sessions: ChatSessionSummary[];
+  next_cursor: string | null;
+}
+
+export interface ChatMessageListResponse {
+  messages: ChatMessageRecord[];
+  has_more: boolean;
+  next_before: string | null;
 }
 
 export const PORT_COLORS: Record<PortType, string> = {

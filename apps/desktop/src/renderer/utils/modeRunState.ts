@@ -99,6 +99,7 @@ export type RunStateAction =
   | { type: "cancel_requested"; runId: string }
   | { type: "cancel_rejected"; runId: string; note?: string | null }
   | { type: "details_loaded"; runId: string; details: RunDetailsResponse }
+  | { type: "inspect_historical_run"; runId: string; details: RunDetailsResponse }
   | { type: "details_not_found"; runId: string }
   | { type: "details_error"; runId: string; message: string }
   | { type: "set_draft_query"; draftQuery: string }
@@ -814,6 +815,24 @@ function applySingleModeAction(
               }))
             : state.ingestionRuns,
         launchStatusNote: action.note ?? state.launchStatusNote,
+      };
+    }
+
+    case "inspect_historical_run": {
+      if (isModeBusy(state)) return state;
+      const nodeRuns = Array.isArray(action.details.node_runs) ? action.details.node_runs : [];
+      const nextSources =
+        targetMode === "query"
+          ? (extractSourcesFromNodeRuns(nodeRuns) as SourceRecord[])
+          : state.sources;
+      return {
+        ...state,
+        latestRunId: action.runId,
+        nodeRuns,
+        events: [],
+        sources: nextSources,
+        nodeRunStates: mapNodeRunsToStates(nodeRuns),
+        traceHydration: "ready",
       };
     }
 

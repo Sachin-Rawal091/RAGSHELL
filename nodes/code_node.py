@@ -167,7 +167,7 @@ def _terminate_async_process_tree(proc: asyncio.subprocess.Process) -> None:
 
 
 async def _cleanup_timed_process(proc: asyncio.subprocess.Process) -> None:
-    _terminate_async_process_tree(proc)
+    await asyncio.to_thread(_terminate_async_process_tree, proc)
     try:
         await asyncio.wait_for(proc.wait(), timeout=2.0)
     except asyncio.TimeoutError:

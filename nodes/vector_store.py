@@ -122,7 +122,7 @@ def list_tables_for_uri(uri: str) -> set[str]:
 
 
 def _get_lancedb_connection(uri: str) -> Any:
-    norm_uri = os.path.abspath(uri)
+    norm_uri = os.path.normcase(os.path.abspath(uri))
     with _LANCEDB_CONN_LOCK:
         cached = _LANCEDB_CONN_CACHE.get(norm_uri)
         if cached is not None and os.path.isdir(norm_uri):
@@ -140,7 +140,7 @@ class LanceDBStore(VectorStoreInterface):
 
     def __init__(self, uri: str = ".ragshell/lancedb", table_name: str = "default_table") -> None:
         self.uri = uri
-        self._norm_uri = os.path.abspath(uri)
+        self._norm_uri = os.path.normcase(os.path.abspath(uri))
         self.table_name = validate_resource_id(table_name, label="table_name")
         self._db = _get_lancedb_connection(uri)
 
@@ -1290,7 +1290,13 @@ async def lancedb_store_run(
     if vectors and len(vectors) > 0:
         query_vector = vectors[0]
         if ctx.store:
-            index_record = ctx.store.get_index_record(eff_table_name)
+            index_record = ctx.store.get_index_record_by_binding(
+                "lancedb", canon_uri, eff_table_name
+            )
+            if index_record is None:
+                fallback = ctx.store.get_index_record(eff_table_name)
+                if fallback is not None and not fallback.get("uri"):
+                    index_record = fallback
             validate_index_fingerprint(
                 eff_table_name,
                 index_record,

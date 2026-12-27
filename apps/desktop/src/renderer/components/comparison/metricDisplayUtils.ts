@@ -1,5 +1,6 @@
 import type {
   BootstrapCIItem,
+  ComparisonDetail,
   RetrievalVerdictDetail,
   ScorecardRow,
 } from "../../types";
@@ -346,5 +347,104 @@ export function deriveRetrievalVerdictFromScorecard(
     chunk_count_b: chunkB,
     deadband,
     reason: `Mixed retrieval results (${winsA} A · ${winsB} B · ${ties} tied).${chunkNote}`,
+  };
+}
+
+export interface ComparisonProgressStats {
+  totalCases: number;
+  completedCases: number;
+  failedCases: number;
+  totalTrials: number;
+  completedTrials: number;
+  percent: number;
+  activeCaseIndex: number | null;
+  step: "snapshot" | "running" | "scoring";
+}
+
+export const TERMINAL_CASE_STATUSES = new Set([
+  "finished",
+  "completed",
+  "failed",
+  "error",
+  "partial",
+  "cancelled",
+  "interrupted",
+]);
+
+export const ERROR_CASE_STATUSES = new Set(["failed", "error"]);
+
+export function computeComparisonProgress(
+  comparison: ComparisonDetail | null,
+  plannedCaseCount: number,
+  repetitions: number
+): ComparisonProgressStats {
+  const safeReps = Math.max(1, repetitions || 1);
+  if (!comparison || comparison.cases.length === 0) {
+    return {
+      totalCases: Math.max(1, plannedCaseCount),
+      completedCases: 0,
+      failedCases: 0,
+      totalTrials: Math.max(1, plannedCaseCount) * safeReps * 2,
+      completedTrials: 0,
+      percent: 4,
+      activeCaseIndex: null,
+      step: "snapshot",
+    };
+  }
+
+  const totalCases = comparison.cases.length;
+  let completedCases = 0;
+  let failedCases = 0;
+  let totalTrials = 0;
+  let completedTrials = 0;
+  let activeCaseIndex: number | null = null;
+
+  for (const c of comparison.cases) {
+    const st = String(c.status || "pending").toLowerCase();
+    const isDone = TERMINAL_CASE_STATUSES.has(st);
+    if (isDone) completedCases += 1;
+    if (ERROR_CASE_STATUSES.has(st)) failedCases += 1;
+    if (activeCaseIndex === null && st === "running") {
+      activeCaseIndex = c.case_index;
+    }
+
+    const trials = c.trials ?? [];
+    if (trials.length > 0) {
+      totalTrials += trials.length;
+      for (const t of trials) {
+        const tst = String(t.status || "pending").toLowerCase();
+        if (TERMINAL_CASE_STATUSES.has(tst)) completedTrials += 1;
+      }
+    } else {
+      const expected = safeReps * 2;
+      totalTrials += expected;
+      if (isDone) completedTrials += expected;
+    }
+  }
+
+  const rawPct =
+    totalTrials > 0
+      ? Math.round((completedTrials / totalTrials) * 100)
+      : Math.round((completedCases / Math.max(1, totalCases)) * 100);
+  const percent =
+    completedCases === totalCases && comparison.status !== "finished"
+      ? 96
+      : Math.min(99, Math.max(6, rawPct));
+  const step =
+    comparison.status === "queued"
+      ? "snapshot"
+      : completedCases >= totalCases
+      ? "scoring"
+      : "running";
+
+  return {
+    totalCases,
+    completedCases,
+    failedCases,
+    totalTrials,
+    completedTrials,
+    percent,
+    activeCaseIndex,
+    step,
   };
 }

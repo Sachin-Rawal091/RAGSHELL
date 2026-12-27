@@ -2,7 +2,10 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
+  GitBranch,
   History,
   Home,
   Play,
@@ -38,6 +41,8 @@ import { Button, Badge } from "./ui/primitives";
 import { WorkflowSelector } from "./comparison/WorkflowSelector";
 import { TestCaseEditor } from "./comparison/TestCaseEditor";
 import { ComparisonDashboard } from "./comparison/ComparisonDashboard";
+import { ComparisonRunProgress } from "./comparison/ComparisonRunProgress";
+import { WorkflowDiff } from "./comparison/WorkflowDiff";
 import { getDisallowedComparisonRefReason } from "../utils/comparisonWorkflowUtils";
 
 interface ComparisonPageProps {
@@ -109,14 +114,17 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
   const [historyLoading, setHistoryLoading] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [setupExpanded, setSetupExpanded] = useState(true);
+  const [previewDiffOpen, setPreviewDiffOpen] = useState(false);
   const hasAutoCollapsedRef = useRef(false);
+  const skipFetchIdRef = useRef("");
 
   useEffect(() => {
     if (
       comparison &&
       !hasAutoCollapsedRef.current &&
       comparison.status !== "queued" &&
-      comparison.status !== "running"
+      comparison.status !== "running" &&
+      comparison.status !== "cancelling"
     ) {
       setSetupExpanded(false);
       hasAutoCollapsedRef.current = true;
@@ -182,6 +190,10 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
       setComparison(null);
       return;
     }
+    if (skipFetchIdRef.current === activeComparisonId) {
+      skipFetchIdRef.current = "";
+      return;
+    }
     let cancelled = false;
     getComparison(activeComparisonId)
       .then((detail) => {
@@ -190,8 +202,19 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
         setWorkflowARef(detail.workflow_a_ref);
         setWorkflowBRef(detail.workflow_b_ref);
         setProtocol(detail.protocol);
+        if (detail.judge_config) {
+          setJudgeConfig(detail.judge_config);
+        } else {
+          setJudgeConfig((prev) => ({ ...prev, enabled: false }));
+        }
         setCases(
-          detail.cases.map((c) => ({ query: c.query, expected_answer: c.expected_answer ?? null }))
+          detail.cases.map((c) => ({
+            query: c.query,
+            expected_answer: c.expected_answer ?? null,
+            ...(c.relevance_judgments && c.relevance_judgments.length > 0
+              ? { relevant_items: c.relevance_judgments }
+              : {}),
+          }))
         );
         setSelectedCaseIndex(0);
         setActionError(null);
@@ -208,7 +231,7 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
   // Poll while comparison status is active (queued | running | cancelling)
   useEffect(() => {
     if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
+      window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
     const isActiveStatus =
@@ -222,19 +245,33 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
     }
 
     const cmpId = comparison.id;
-    pollTimerRef.current = window.setInterval(() => {
-      getComparison(cmpId)
-        .then((nextDetail) => {
-          setComparison(nextDetail);
-        })
-        .catch(() => {
-          // Transient poll failure; retry next tick
-        });
-    }, 600);
+    let cancelled = false;
+    const scheduleNext = () => {
+      if (cancelled) return;
+      pollTimerRef.current = window.setTimeout(() => {
+        if (cancelled) return;
+        getComparison(cmpId)
+          .then((nextDetail) => {
+            if (cancelled) return;
+            setComparison(nextDetail);
+            const stillActive =
+              nextDetail.status === "queued" ||
+              nextDetail.status === "running" ||
+              nextDetail.status === "cancelling";
+            if (stillActive) scheduleNext();
+          })
+          .catch(() => {
+            // Transient poll failure; retry next tick
+            scheduleNext();
+          });
+      }, 600);
+    };
+    scheduleNext();
 
     return () => {
+      cancelled = true;
       if (pollTimerRef.current !== null) {
-        window.clearInterval(pollTimerRef.current);
+        window.clearTimeout(pollTimerRef.current);
         pollTimerRef.current = null;
       }
     };
@@ -352,6 +389,8 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
 
     setIsLaunching(true);
     setActionError(null);
+    setPreviewDiffOpen(false);
+    setSetupExpanded(false);
     try {
       // Prompt external Judge transfer grant upfront if required by endpoint inspection
       let effJudge = judgeConfig.enabled ? { ...judgeConfig } : null;
@@ -364,6 +403,7 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
           workflow_b_ref: workflowBRef || null,
         });
         if (!consent.approved || !consent.grant_id) {
+          setSetupExpanded(true);
           setIsLaunching(false);
           return;
         }
@@ -387,10 +427,12 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
         client_request_id: clientRequestId,
         wait: false,
       });
+      skipFetchIdRef.current = detail.id;
       setComparison(detail);
       setActiveComparisonId(detail.id);
       setSelectedCaseIndex(0);
     } catch (err) {
+      setSetupExpanded(true);
       setActionError(err instanceof Error ? err.message : "Failed to start comparison.");
     } finally {
       setIsLaunching(false);
@@ -405,6 +447,7 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
       const updated = await getComparison(comparison.id);
       setComparison(updated);
     } catch (err) {
+      setIsCancelling(false);
       setActionError(err instanceof Error ? err.message : "Cancel failed.");
     }
   };
@@ -694,16 +737,70 @@ export const ComparisonPage: React.FC<ComparisonPageProps> = ({
             </div>
           ) : null}
 
-          {/* 5-Tab Evaluation, Statistical, Topology & Test Cases Dashboard */}
-          {(comparison || activeAlignment) && (
-            <ComparisonDashboard
-              comparison={comparison}
-              activeAlignment={activeAlignment}
-              nameA={comparison?.name_a ?? preview?.name_a ?? "Workflow A"}
-              nameB={comparison?.name_b ?? preview?.name_b ?? "Workflow B"}
-              selectedCaseIndex={selectedCaseIndex}
-              onSelectCaseIndex={setSelectedCaseIndex}
+          {/* Optional collapsed graph-diff preview BEFORE running (zero tabs shown upfront) */}
+          {!comparison && !isRunning && activeAlignment && (
+            <div className="rs-cmp-preview-diff-wrap">
+              <button
+                type="button"
+                className="rs-cmp-preview-diff-toggle"
+                aria-expanded={previewDiffOpen}
+                onClick={() => setPreviewDiffOpen((prev) => !prev)}
+              >
+                <GitBranch size={13} aria-hidden="true" />
+                <span>
+                  {previewDiffOpen ? "Hide graph diff preview" : "Preview graph diff before running"}
+                </span>
+                {previewDiffOpen ? (
+                  <ChevronUp size={13} aria-hidden="true" />
+                ) : (
+                  <ChevronDown size={13} aria-hidden="true" />
+                )}
+              </button>
+              {previewDiffOpen && (
+                <div className="rs-cmp-card rs-cmp-reveal">
+                  <WorkflowDiff
+                    alignment={activeAlignment}
+                    nameA={preview?.name_a ?? "Workflow A"}
+                    nameB={preview?.name_b ?? "Workflow B"}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* State 2: Live Multi-Step Progress Card while running */}
+          {isRunning && (
+            <ComparisonRunProgress
+              comparison={isLaunching ? null : comparison}
+              nameA={
+                isLaunching
+                  ? preview?.name_a ?? "Workflow A"
+                  : comparison?.name_a ?? preview?.name_a ?? "Workflow A"
+              }
+              nameB={
+                isLaunching
+                  ? preview?.name_b ?? "Workflow B"
+                  : comparison?.name_b ?? preview?.name_b ?? "Workflow B"
+              }
+              plannedCaseCount={cases.filter((c) => c.query.trim()).length}
+              repetitions={protocol.repetitions}
+              isCancelling={isCancelling}
+              onCancel={handleCancel}
             />
+          )}
+
+          {/* State 3: Full 5-Tab Evaluation Dashboard shown ONLY after run finishes (or from History) */}
+          {comparison && !isRunning && (
+            <div className="rs-cmp-reveal">
+              <ComparisonDashboard
+                comparison={comparison}
+                activeAlignment={activeAlignment}
+                nameA={comparison.name_a}
+                nameB={comparison.name_b}
+                selectedCaseIndex={selectedCaseIndex}
+                onSelectCaseIndex={setSelectedCaseIndex}
+              />
+            </div>
           )}
         </div>
       </main>

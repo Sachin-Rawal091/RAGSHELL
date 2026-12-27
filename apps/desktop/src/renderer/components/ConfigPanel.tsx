@@ -187,6 +187,13 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = React.memo(({
     [properties, requiredFields]
   );
 
+  const hasKnowledgeBaseField = useMemo(() => {
+    const schemaProps: Record<string, unknown> = manifest?.config_schema?.properties || {};
+    return Object.values(schemaProps).some(
+      (p) => resolvePropertySchema(p, manifest?.config_schema).format === "knowledge_base"
+    );
+  }, [manifest]);
+
   if (!nodeId || !manifest) return null;
 
   const hasEmbeddingSchema =
@@ -235,13 +242,6 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = React.memo(({
       setBrowsingField(null);
     }
   };
-
-  const hasKnowledgeBaseField = useMemo(() => {
-    const schemaProps: Record<string, unknown> = manifest?.config_schema?.properties || {};
-    return Object.values(schemaProps).some(
-      (p) => resolvePropertySchema(p, manifest?.config_schema).format === "knowledge_base"
-    );
-  }, [manifest]);
 
   const renderField = (key: string, rawPropSchema: any) => {
     if (key === "knowledge_base_id" && hasKnowledgeBaseField) {

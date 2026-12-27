@@ -23,10 +23,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = (props) => {
       onRunIngestion={props.onRunIngestion}
       onCancelRun={props.onCancelRun}
       streamingAnswer={props.activeRunSlice.streamingAnswer}
-      chatTurns={props.activeRunSlice.chatTurns}
+      chatTurns={props.displayedChatTurns ?? props.activeRunSlice.chatTurns}
       ingestionRuns={props.activeRunSlice.ingestionRuns}
       onClearChat={props.onClearChat}
       sources={props.activeRunSlice.sources}
+      sourcesRunId={props.activeRunSlice.latestRunId}
       nodeRuns={props.activeRunSlice.nodeRuns}
       events={props.activeRunSlice.events}
       nodeRunStates={props.activeRunSlice.nodeRunStates}
@@ -49,6 +50,30 @@ export const ChatScreen: React.FC<ChatScreenProps> = (props) => {
       onTabChange={props.onRunViewTabChange}
       onOpenCompare={props.onOpenCompare}
       onSelectNodeInBuilder={props.onNodeSelect}
+      chatSessions={props.chatSessions}
+      activeChatSessionId={props.activeChatSessionId}
+      chatSessionFilter={props.chatSessionFilter}
+      chatSidebarOpen={props.chatSidebarOpen}
+      chatInspectorOpen={props.chatInspectorOpen}
+      chatSessionsLoading={props.chatSessionsLoading}
+      chatSessionsError={props.chatSessionsError}
+      chatSessionsNextCursor={props.chatSessionsNextCursor}
+      chatSessionsLoadingMore={props.chatSessionsLoadingMore}
+      chatMessagesHasMore={props.chatMessagesHasMore}
+      chatMessagesLoadingMore={props.chatMessagesLoadingMore}
+      selectedChatTurnRunId={props.selectedChatTurnRunId}
+      traceMissingNotice={props.traceMissingNotice}
+      onChatSessionFilterChange={props.onChatSessionFilterChange}
+      onToggleChatSidebar={props.onToggleChatSidebar}
+      onToggleChatInspector={props.onToggleChatInspector}
+      onSelectChatSession={props.onSelectChatSession}
+      onNewChatSession={props.onNewChatSession}
+      onRenameChatSession={props.onRenameChatSession}
+      onDeleteChatSession={props.onDeleteChatSession}
+      onLoadMoreChatSessions={props.onLoadMoreChatSessions}
+      onLoadEarlierChatMessages={props.onLoadEarlierChatMessages}
+      onSelectChatTurn={props.onSelectChatTurn}
+      onDismissChatSessionsError={props.onDismissChatSessionsError}
     />
   );
 };

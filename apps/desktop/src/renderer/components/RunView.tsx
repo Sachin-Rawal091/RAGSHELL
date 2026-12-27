@@ -17,6 +17,10 @@ import {
   KeyRound,
   Loader2,
   MessageSquare,
+  MessageSquarePlus,
+  PanelLeft,
+  PanelRight,
+  PanelRightClose,
   Pencil,
   Play,
   RotateCcw,
@@ -28,6 +32,7 @@ import {
   Zap,
 } from "lucide-react";
 import type {
+  ChatSessionSummary,
   ChatTurn,
   GraphMode,
   IndexRecord,
@@ -56,6 +61,8 @@ import {
 import type { RunViewTab } from "../utils/sessionUtils";
 import { Trace } from "./Trace";
 import { PurgeRunsDrawer } from "./PurgeRunsDrawer";
+import { MarkdownText } from "./MarkdownText";
+import { ChatSessionSidebar } from "./ChatSessionSidebar";
 
 const STARTER_PROMPTS = [
   "Summarize the main concepts in my documents",
@@ -66,11 +73,13 @@ const STARTER_PROMPTS = [
 interface ChatTurnItemProps {
   turn: ChatTurn;
   isLatest: boolean;
+  isSelected?: boolean;
   isBeingEdited: boolean;
   isCopied: boolean;
   disableActions: boolean;
   sources: SourceRecord[];
   onOpenSources: () => void;
+  onSelectTurn?: (turn: ChatTurn) => void;
   onRerun: (turn: ChatTurn) => void;
   onEditInComposer: (turn: ChatTurn) => void;
   onCopyAnswer: (turnId: string, answer: string) => void;
@@ -80,22 +89,27 @@ const ChatTurnItem = memo<ChatTurnItemProps>(
   ({
     turn,
     isLatest,
+    isSelected = false,
     isBeingEdited,
     isCopied,
     disableActions,
     sources,
     onOpenSources,
+    onSelectTurn,
     onRerun,
     onEditInComposer,
     onCopyAnswer,
   }) => {
     const isError = turn.status === "error";
     const isCancelled = turn.status === "cancelled";
+    const isInterrupted = turn.status === "interrupted";
     const isStreamingTurn = turn.status === "streaming";
     const latestCitations = isLatest && sources.length > 0 ? sources.slice(0, 4) : [];
 
     return (
-      <div className="rs-chat-turn">
+      <div
+        className={`rs-chat-turn${isSelected ? " is-selected" : ""}${isLatest ? " is-latest" : ""}`}
+      >
         {turn.query.trim() && (
           <div className="rs-chat-turn-user-row">
             <div
@@ -113,7 +127,12 @@ const ChatTurnItem = memo<ChatTurnItemProps>(
               isError ? " is-error" : isStreamingTurn ? " is-streaming" : ""
             }`}
           >
-            <div className="rs-chat-assistant-head">
+            <div
+              className="rs-chat-assistant-head"
+              onClick={onSelectTurn && !isStreamingTurn ? () => onSelectTurn(turn) : undefined}
+              style={onSelectTurn && !isStreamingTurn ? { cursor: "pointer" } : undefined}
+              title={onSelectTurn && !isStreamingTurn ? "Inspect Sources & Trace for this turn" : undefined}
+            >
               <div className="rs-chat-assistant-brand">
                 <span
                   className={`rs-chat-brand-icon${
@@ -159,15 +178,20 @@ const ChatTurnItem = memo<ChatTurnItemProps>(
                     Cancelled
                   </span>
                 )}
+                {isInterrupted && (
+                  <span className="rs-theme-badge rs-theme-badge-warning">
+                    Interrupted
+                  </span>
+                )}
 
                 {!isStreamingTurn && turn.query.trim() && (
-                  <div className="rs-chat-turn-actions">
+                  <div className="rs-chat-turn-actions" onClick={(e) => e.stopPropagation()}>
                     {!isError && !isCancelled && (
                       <button
                         type="button"
                         disabled={disableActions}
                         aria-label="Rerun query"
-                        title={`Rerun "${turn.query}"`}
+                        title={`Rerun "${turn.query}" (adds a new reply)`}
                         onClick={() => onRerun(turn)}
                         className="rs-chat-action-btn"
                       >
@@ -221,8 +245,8 @@ const ChatTurnItem = memo<ChatTurnItemProps>(
             </div>
 
             {turn.answer ? (
-              <div className="rs-chat-answer-text">
-                {turn.answer}
+              <div className="rs-chat-answer-text rs-chat-answer-md">
+                <MarkdownText content={turn.answer} />
                 {isStreamingTurn && (
                   <span className="rs-trace-cursor" aria-hidden="true" />
                 )}
@@ -351,7 +375,12 @@ export interface RunViewProps {
   isCancelling?: boolean;
   onSendQuery: (
     query: string,
-    options?: { fromNodeId?: string; bypassCache?: boolean; replaceRunId?: string }
+    options?: {
+      fromNodeId?: string;
+      bypassCache?: boolean;
+      replaceRunId?: string;
+      replaceMessageId?: string;
+    }
   ) => void;
   onRunIngestion?: (bypassCache?: boolean) => void;
   onCancelRun?: () => void;
@@ -382,6 +411,31 @@ export interface RunViewProps {
   onTabChange?: (tab: RunViewTab) => void;
   onOpenCompare?: () => void;
   onSelectNodeInBuilder?: (nodeId: string) => void;
+  chatSessions?: ChatSessionSummary[];
+  activeChatSessionId?: string | null;
+  chatSessionFilter?: "workflow" | "all";
+  chatSidebarOpen?: boolean;
+  chatInspectorOpen?: boolean;
+  chatSessionsLoading?: boolean;
+  chatSessionsError?: string | null;
+  chatSessionsNextCursor?: string | null;
+  chatSessionsLoadingMore?: boolean;
+  chatMessagesHasMore?: boolean;
+  chatMessagesLoadingMore?: boolean;
+  selectedChatTurnRunId?: string | null;
+  sourcesRunId?: string | null;
+  traceMissingNotice?: string | null;
+  onChatSessionFilterChange?: (next: "workflow" | "all") => void;
+  onToggleChatSidebar?: () => void;
+  onToggleChatInspector?: () => void;
+  onSelectChatSession?: (sessionId: string) => void;
+  onNewChatSession?: () => void;
+  onRenameChatSession?: (sessionId: string, title: string) => Promise<void>;
+  onDeleteChatSession?: (sessionId: string) => Promise<void>;
+  onLoadMoreChatSessions?: () => void;
+  onLoadEarlierChatMessages?: () => void;
+  onSelectChatTurn?: (turn: ChatTurn) => void;
+  onDismissChatSessionsError?: () => void;
 }
 
 export const RunView: React.FC<RunViewProps> = React.memo(({
@@ -423,6 +477,31 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
   onTabChange,
   onOpenCompare,
   onSelectNodeInBuilder,
+  chatSessions,
+  activeChatSessionId = null,
+  chatSessionFilter = "workflow",
+  chatSidebarOpen = false,
+  chatInspectorOpen = true,
+  chatSessionsLoading = false,
+  chatSessionsError = null,
+  chatSessionsNextCursor = null,
+  chatSessionsLoadingMore = false,
+  chatMessagesHasMore = false,
+  chatMessagesLoadingMore = false,
+  selectedChatTurnRunId = null,
+  sourcesRunId = null,
+  traceMissingNotice = null,
+  onChatSessionFilterChange,
+  onToggleChatSidebar,
+  onToggleChatInspector,
+  onSelectChatSession,
+  onNewChatSession,
+  onRenameChatSession,
+  onDeleteChatSession,
+  onLoadMoreChatSessions,
+  onLoadEarlierChatMessages,
+  onSelectChatTurn,
+  onDismissChatSessionsError,
 }) => {
   const isFull = layout === "full";
   const [internalTab, setInternalTab] = useState<RunViewTab>(
@@ -574,7 +653,10 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
         composerRef.current.style.height = "auto";
       }
     }
-    onSendQuery(decision.queryText, { replaceRunId: decision.replaceRunId });
+    onSendQuery(decision.queryText, {
+      replaceRunId: decision.replaceRunId,
+      replaceMessageId: editingTurn?.messageId,
+    });
   };
 
   const handleSend = (e: React.FormEvent) => {
@@ -585,12 +667,8 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
   const triggerActiveQuery = (bypassCache: boolean) => {
     if (!activeQueryForRerun || isRunning) return;
     isNearBottomRef.current = true;
-    const shouldReplaceLatest =
-      !inputQuery.trim() &&
-      Boolean(latestTurn) &&
-      latestTurn!.query.trim() === activeQueryForRerun;
-    const replaceTargetId =
-      editingTurn?.runId ?? (shouldReplaceLatest ? latestTurn!.runId : undefined);
+    const replaceRunId = editingTurn?.runId;
+    const replaceMessageId = editingTurn?.messageId;
     if (editingTurn) {
       setEditingTurnRunId(null);
       if (!onDraftQueryChange) {
@@ -602,7 +680,8 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
     }
     onSendQuery(activeQueryForRerun, {
       bypassCache,
-      replaceRunId: replaceTargetId,
+      replaceRunId,
+      replaceMessageId,
     });
   };
 
@@ -619,14 +698,12 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
     (turn: ChatTurn) => {
       const trimmed = turn.query.trim();
       if (!trimmed || isRunningRef.current) return;
-      const currentTurns = chatTurnsRef.current;
-      const isLatestTurn =
-        currentTurns.length > 0 && currentTurns[currentTurns.length - 1].runId === turn.runId;
-      isNearBottomRef.current = isLatestTurn;
+      isNearBottomRef.current = true;
       if (editingTurnRunIdRef.current === turn.runId) {
         setEditingTurnRunId(null);
       }
-      onSendQuery(trimmed, { bypassCache: true, replaceRunId: turn.runId });
+      // Rerun appends a new message by default so previous answers remain comparable
+      onSendQuery(trimmed, { bypassCache: true });
     },
     [onSendQuery]
   );
@@ -854,7 +931,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
         </div>
       ) : (
         <div className="rs-chat-section">
-          {chatTurns.length > 0 && (
+          {!isFull && chatTurns.length > 0 && (
             <div className="rs-chat-section-head">
               <span className="rs-chat-section-label">Conversation</span>
               {onClearChat && (
@@ -900,16 +977,32 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
             </div>
           ) : (
             <div className="rs-chat-turn-list">
+              {chatMessagesHasMore && onLoadEarlierChatMessages && (
+                <button
+                  type="button"
+                  disabled={chatMessagesLoadingMore}
+                  className="rs-theme-btn rs-theme-btn-ghost rs-theme-btn-sm rs-chat-load-earlier"
+                  onClick={onLoadEarlierChatMessages}
+                >
+                  {chatMessagesLoadingMore ? "Loading earlier..." : "Load earlier messages"}
+                </button>
+              )}
               {chatTurns.map((turn, idx) => (
                 <ChatTurnItem
-                  key={turn.runId}
+                  key={turn.messageId ?? turn.runId}
                   turn={turn}
                   isLatest={idx === chatTurns.length - 1}
+                  isSelected={
+                    selectedChatTurnRunId != null && selectedChatTurnRunId === turn.runId
+                  }
                   isBeingEdited={editingTurnRunId === turn.runId}
                   isCopied={copiedTurnId === turn.runId}
                   disableActions={isRunning}
-                  sources={sources}
+                  sources={
+                    sourcesRunId == null || sourcesRunId === turn.runId ? sources : []
+                  }
                   onOpenSources={handleOpenSourcesTab}
+                  onSelectTurn={onSelectChatTurn}
                   onRerun={handleRerunTurn}
                   onEditInComposer={handleReuseQueryInComposer}
                   onCopyAnswer={handleCopyAnswer}
@@ -1327,6 +1420,18 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
 
             <span className="rs-chat-topbar-sep" aria-hidden="true" />
 
+            {graphMode === "query" && onToggleChatSidebar && (
+              <button
+                type="button"
+                className="rs-topbar-icon-btn"
+                onClick={onToggleChatSidebar}
+                aria-label={chatSidebarOpen ? "Hide chat history" : "Show chat history"}
+                title={chatSidebarOpen ? "Hide chat history" : "Show chat history"}
+              >
+                <PanelLeft size={15} aria-hidden="true" />
+              </button>
+            )}
+
             <span className="rs-chat-workflow-name">
               <Workflow size={13} className="rs-topbar-accent-icon" aria-hidden="true" />
               <span>{workflowName || "Workflow"}</span>
@@ -1379,10 +1484,49 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
                 <KeyRound size={15} aria-hidden="true" />
               </button>
             )}
+            {onToggleChatInspector && (
+              <button
+                type="button"
+                className={`rs-topbar-icon-btn${chatInspectorOpen ? " is-active" : ""}`}
+                onClick={onToggleChatInspector}
+                aria-label={chatInspectorOpen ? "Hide inspector" : "Show inspector"}
+                title={chatInspectorOpen ? "Hide inspector" : "Show inspector"}
+              >
+                <PanelRight size={15} aria-hidden="true" />
+              </button>
+            )}
           </div>
         </header>
 
         <div className="rs-chat-layout">
+          {graphMode === "query" &&
+            chatSidebarOpen &&
+            chatSessions &&
+            onSelectChatSession &&
+            onNewChatSession &&
+            onRenameChatSession &&
+            onDeleteChatSession &&
+            onChatSessionFilterChange &&
+            onToggleChatSidebar && (
+              <ChatSessionSidebar
+                sessions={chatSessions}
+                activeSessionId={activeChatSessionId}
+                filter={chatSessionFilter}
+                loading={chatSessionsLoading}
+                error={chatSessionsError}
+                nextCursor={chatSessionsNextCursor}
+                loadingMore={chatSessionsLoadingMore}
+                onFilterChange={onChatSessionFilterChange}
+                onSelectSession={onSelectChatSession}
+                onNewChat={onNewChatSession}
+                onRenameSession={onRenameChatSession}
+                onDeleteSession={onDeleteChatSession}
+                onLoadMore={() => onLoadMoreChatSessions?.()}
+                onCollapse={onToggleChatSidebar}
+                onDismissError={onDismissChatSessionsError}
+              />
+            )}
+
           {/* Primary Conversation Column */}
           <main className="rs-chat-main" aria-label="Chat conversation">
             <div
@@ -1414,7 +1558,8 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
             {renderComposer()}
           </main>
 
-          {/* Right Shared Inspector Panel */}
+          {/* Right Shared Inspector Panel (collapsible) */}
+          {chatInspectorOpen && (
           <aside className="rs-chat-inspector" aria-label="Run inspector">
             <div className="rs-chat-inspector-head">
               <div className="rs-chat-inspector-title-row">
@@ -1423,11 +1568,11 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
                   <code className="rs-chat-run-id">{shortRunId}</code>
                 )}
               </div>
-              {!isRunning &&
-                graphMode === "query" &&
-                runSnapshot?.mode === "query" &&
-                activeQueryForRerun && (
-                  <div className="rs-chat-inspector-actions">
+              <div className="rs-chat-inspector-actions">
+                {!isRunning &&
+                  graphMode === "query" &&
+                  runSnapshot?.mode === "query" &&
+                  activeQueryForRerun && (
                     <button
                       type="button"
                       className="rs-theme-btn rs-theme-btn-ghost rs-theme-btn-sm"
@@ -1437,16 +1582,19 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
                       <RotateCcw size={11} aria-hidden="true" />
                       <span>Rerun</span>
                     </button>
-                    <button
-                      type="button"
-                      className="rs-theme-btn rs-theme-btn-ghost rs-theme-btn-sm"
-                      onClick={() => triggerActiveQuery(true)}
-                      title="Ignore cached node outputs"
-                    >
-                      <span>Fresh</span>
-                    </button>
-                  </div>
+                  )}
+                {onToggleChatInspector && (
+                  <button
+                    type="button"
+                    className="rs-topbar-icon-btn"
+                    onClick={onToggleChatInspector}
+                    aria-label="Hide inspector"
+                    title="Hide inspector"
+                  >
+                    <PanelRightClose size={15} aria-hidden="true" />
+                  </button>
                 )}
+              </div>
             </div>
 
             {renderInspectorTabs()}
@@ -1456,9 +1604,26 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
                 <div className="rs-chat-inspector-scroll">
                   {renderFlowAndMetrics()}
                   {latestTurn?.answer ? (
-                    <div className="rs-chat-summary-card">
-                      <div className="rs-chat-section-label">Latest answer</div>
-                      <p className="rs-chat-summary-text">{latestTurn.answer}</p>
+                    <div className="rs-chat-summary-card rs-chat-inspector-shortcuts">
+                      <div className="rs-chat-section-label">Inspect run details</div>
+                      <div className="rs-chat-shortcut-row">
+                        <button
+                          type="button"
+                          className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm"
+                          onClick={() => setActiveTab("sources")}
+                        >
+                          <FileText size={12} aria-hidden="true" />
+                          <span>Sources ({sources.length})</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="rs-theme-btn rs-theme-btn-outline rs-theme-btn-sm"
+                          onClick={() => setActiveTab("trace")}
+                        >
+                          <Activity size={12} aria-hidden="true" />
+                          <span>Trace ({nodeRuns.length})</span>
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <div className="rs-chat-muted-note">
@@ -1469,10 +1634,25 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
               )}
               {activeTab === "sources" && (
                 <div className="rs-chat-inspector-scroll">
+                  {traceMissingNotice && (
+                    <div className="rs-chat-trace-notice" role="status">
+                      {traceMissingNotice}
+                    </div>
+                  )}
                   {renderSourcesPanel()}
                 </div>
               )}
-              {activeTab === "trace" && renderSharedTrace()}
+              {activeTab === "trace" && (
+                traceMissingNotice && nodeRuns.length === 0 ? (
+                  <div className="rs-chat-inspector-scroll">
+                    <div className="rs-chat-trace-notice" role="status">
+                      {traceMissingNotice}
+                    </div>
+                  </div>
+                ) : (
+                  renderSharedTrace()
+                )
+              )}
             </div>
 
             <div className="rs-chat-inspector-foot">
@@ -1486,6 +1666,7 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
               </button>
             </div>
           </aside>
+          )}
         </div>
       </div>
     );
@@ -1503,6 +1684,30 @@ export const RunView: React.FC<RunViewProps> = React.memo(({
           <ArrowLeft size={14} aria-hidden="true" />
           <span>Back to builder</span>
         </button>
+
+        {graphMode === "query" && onNewChatSession && (
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
+            {activeChatSessionId && chatSessions && (
+              <span
+                className="rs-chat-docked-session-pill"
+                title={
+                  chatSessions.find((s) => s.id === activeChatSessionId)?.title ?? "Current chat"
+                }
+              >
+                {chatSessions.find((s) => s.id === activeChatSessionId)?.title ?? "Current chat"}
+              </span>
+            )}
+            <button
+              type="button"
+              className="rs-topbar-icon-btn"
+              onClick={onNewChatSession}
+              aria-label="New chat"
+              title="Start a new chat thread"
+            >
+              <MessageSquarePlus size={14} aria-hidden="true" />
+            </button>
+          </div>
+        )}
 
         {isRunning && onCancelRun && (
           <button

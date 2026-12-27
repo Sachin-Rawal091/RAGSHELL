@@ -10,6 +10,7 @@ import React, {
 } from "react";
 import { Node, Edge } from "@xyflow/react";
 import { BuilderScreen, type BuilderScreenProps } from "./components/screens/BuilderScreen";
+import { BootSplash } from "./components/BootSplash";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 
 const ChatScreen = lazy(() =>
@@ -33,6 +34,8 @@ const WrapRepoModal = lazy(() =>
   import("./components/WrapRepoModal").then((m) => ({ default: m.WrapRepoModal }))
 );
 import {
+  ChatSessionSummary,
+  ChatTurn,
   NodeExecutionState,
   NodeManifest,
   GraphMode,
@@ -46,6 +49,8 @@ import {
 } from "./types";
 import {
   cancelRun,
+  createChatSession,
+  deleteChatSession,
   deleteIndex,
   discoverProviderModels,
   executeWithTrustPrompt,
@@ -54,12 +59,23 @@ import {
   fetchNodes,
   fetchProviderCatalog,
   getRunDetails,
+  importLegacyChatTurns,
+  listChatMessages,
+  listChatSessions,
   listWorkflows,
+  renameChatSession,
   saveWorkflow,
   selectLocalPath,
   startRun,
   subscribeToRunEvents,
+  updateChatMessage,
+  upsertChatMessage,
 } from "./api";
+import {
+  deriveSessionTitle,
+  shouldApplyMessageUpdate,
+  toChatTurn,
+} from "./utils/chatSessionUtils";
 import {
   IngestionLoaderType,
   applyIngestionSourceSelection,
@@ -129,7 +145,6 @@ import {
   type AppSettingsV1,
   type SettingsSectionId,
 } from "./utils/appSettingsUtils";
-import { Button } from "./components/ui/primitives";
 
 const CompareDirtySaveDialog: React.FC<{
   isOpen: boolean;
@@ -319,6 +334,56 @@ export const App: React.FC = () => {
 
   const [hasHydratedWorkspace, setHasHydratedWorkspace] = useState(false);
   const hasRestoredLastRunRef = useRef(false);
+
+  // Multi-session chat state (persisted in SQLite; only active session's messages live in RAM)
+  const [chatSessions, setChatSessions] = useState<ChatSessionSummary[]>([]);
+  const [chatSessionsNextCursor, setChatSessionsNextCursor] = useState<string | null>(null);
+  const [chatSessionsLoading, setChatSessionsLoading] = useState(false);
+  const [chatSessionsLoadingMore, setChatSessionsLoadingMore] = useState(false);
+  const [chatSessionsError, setChatSessionsError] = useState<string | null>(null);
+  const [chatSessionFilter, setChatSessionFilter] = useState<"workflow" | "all">(
+    () => initialSession?.chatSessionFilter ?? "workflow"
+  );
+  const [chatSidebarOpen, setChatSidebarOpen] = useState<boolean>(() => {
+    if (typeof initialSession?.chatSidebarOpen === "boolean") {
+      return initialSession.chatSidebarOpen;
+    }
+    return typeof window !== "undefined" ? window.innerWidth > 1150 : true;
+  });
+  const [chatInspectorOpen, setChatInspectorOpen] = useState<boolean>(() => {
+    if (typeof initialSession?.chatInspectorOpen === "boolean") {
+      return initialSession.chatInspectorOpen;
+    }
+    return typeof window !== "undefined" ? window.innerWidth > 1280 : true;
+  });
+  const [activeChatSessionId, setActiveChatSessionId] = useState<string | null>(
+    () => initialSession?.activeChatSessionId ?? null
+  );
+  const [chatMessages, setChatMessages] = useState<ChatTurn[]>([]);
+  const [chatMessagesHasMore, setChatMessagesHasMore] = useState(false);
+  const [chatMessagesNextBefore, setChatMessagesNextBefore] = useState<string | null>(null);
+  const [chatMessagesLoadingMore, setChatMessagesLoadingMore] = useState(false);
+  const [selectedChatTurnRunId, setSelectedChatTurnRunId] = useState<string | null>(null);
+  const [traceMissingNotice, setTraceMissingNotice] = useState<string | null>(null);
+  const [chatLegacyMigrated, setChatLegacyMigrated] = useState<boolean>(
+    () => Boolean(initialSession?.chatLegacyMigrated)
+  );
+  const activeChatSessionIdRef = useRef<string | null>(activeChatSessionId);
+  activeChatSessionIdRef.current = activeChatSessionId;
+  const chatSessionFilterRef = useRef<"workflow" | "all">(chatSessionFilter);
+  chatSessionFilterRef.current = chatSessionFilter;
+  const chatLegacyMigratedRef = useRef<boolean>(chatLegacyMigrated);
+  chatLegacyMigratedRef.current = chatLegacyMigrated;
+  const chatRunBindingRef = useRef<
+    Map<string, { sessionId: string; messageId: string }>
+  >(new Map());
+  const persistedChatTerminalRef = useRef<Map<string, string>>(new Map());
+  const modeRunStatesRef = useRef(modeRunStates);
+  modeRunStatesRef.current = modeRunStates;
+  const chatDidInitRef = useRef(false);
+  const chatListReqSeqRef = useRef(0);
+  const chatMsgReqSeqRef = useRef(0);
+  const chatTurnSelectReqSeqRef = useRef(0);
   const [canvasHistory, setCanvasHistory] = useState<CanvasHistoryState>({
     past: [],
     future: [],
@@ -862,6 +927,11 @@ export const App: React.FC = () => {
       setPromptBanner(null);
       runController.resetForLoadedWorkflow(targetMode, true);
       hasRestoredLastRunRef.current = true;
+      if (targetMode === "query") {
+        setSelectedChatTurnRunId(null);
+        setTraceMissingNotice(null);
+        setChatSessionsError(null);
+      }
       const targetViewMode = options?.targetViewMode ?? "builder";
       if (targetViewMode === "run") {
         setRunViewTab("answer");
@@ -938,6 +1008,330 @@ export const App: React.FC = () => {
     [applyLoadedGraph]
   );
 
+  const refreshChatSessions = useCallback(
+    async (opts?: {
+      filter?: "workflow" | "all";
+      workflowIdOverride?: string;
+      autoSelectLatest?: boolean;
+      preferredSessionId?: string | null;
+    }) => {
+      const seq = ++chatListReqSeqRef.current;
+      const effectiveFilter = opts?.filter ?? chatSessionFilterRef.current;
+      const effectiveWf = opts?.workflowIdOverride ?? workflowIdRef.current;
+      setChatSessionsLoading(true);
+      try {
+        const res = await listChatSessions({
+          workflowId: effectiveFilter === "workflow" ? effectiveWf : undefined,
+          limit: 50,
+        });
+        if (seq !== chatListReqSeqRef.current) return res.sessions;
+        setChatSessions(res.sessions);
+        setChatSessionsNextCursor(res.next_cursor);
+        setChatSessionsError(null);
+
+        if (opts?.autoSelectLatest) {
+          const preferred = opts.preferredSessionId ?? null;
+          const matchesPreferred =
+            preferred && res.sessions.some((s) => s.id === preferred) ? preferred : null;
+          const targetSid =
+            matchesPreferred ??
+            res.sessions.find((s) => s.workflow_id === effectiveWf)?.id ??
+            null;
+          activeChatSessionIdRef.current = targetSid;
+          setActiveChatSessionId(targetSid);
+          if (targetSid) {
+            const msgSeq = ++chatMsgReqSeqRef.current;
+            const msgRes = await listChatMessages(targetSid, { limit: 50 });
+            if (msgSeq === chatMsgReqSeqRef.current && activeChatSessionIdRef.current === targetSid) {
+              setChatMessages(msgRes.messages.map(toChatTurn));
+              setChatMessagesHasMore(msgRes.has_more);
+              setChatMessagesNextBefore(msgRes.next_before);
+            }
+          } else {
+            setChatMessages([]);
+            setChatMessagesHasMore(false);
+            setChatMessagesNextBefore(null);
+          }
+        }
+        return res.sessions;
+      } catch (err) {
+        if (seq === chatListReqSeqRef.current) {
+          setChatSessionsError(
+            err instanceof Error ? err.message : "Failed to load chat sessions."
+          );
+        }
+        return [];
+      } finally {
+        if (seq === chatListReqSeqRef.current) {
+          setChatSessionsLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  const loadSessionMessages = useCallback(async (sessionId: string) => {
+    const seq = ++chatMsgReqSeqRef.current;
+    activeChatSessionIdRef.current = sessionId;
+    setActiveChatSessionId(sessionId);
+    setChatMessages([]);
+    setChatMessagesHasMore(false);
+    setChatMessagesNextBefore(null);
+    setSelectedChatTurnRunId(null);
+    setTraceMissingNotice(null);
+    try {
+      const res = await listChatMessages(sessionId, { limit: 50 });
+      if (seq !== chatMsgReqSeqRef.current || activeChatSessionIdRef.current !== sessionId) {
+        return;
+      }
+      setChatMessages(res.messages.map(toChatTurn));
+      setChatMessagesHasMore(res.has_more);
+      setChatMessagesNextBefore(res.next_before);
+    } catch (err) {
+      if (seq === chatMsgReqSeqRef.current) {
+        setChatSessionsError(
+          err instanceof Error ? err.message : "Failed to load chat messages."
+        );
+      }
+    }
+  }, []);
+
+  const handleLoadEarlierChatMessages = useCallback(async () => {
+    const sid = activeChatSessionIdRef.current;
+    if (!sid || !chatMessagesNextBefore || chatMessagesLoadingMore) return;
+    setChatMessagesLoadingMore(true);
+    try {
+      const res = await listChatMessages(sid, {
+        limit: 50,
+        before: chatMessagesNextBefore,
+      });
+      if (activeChatSessionIdRef.current !== sid) return;
+      const older = res.messages.map(toChatTurn);
+      setChatMessages((prev) => {
+        const seen = new Set(prev.map((m) => m.messageId ?? m.runId));
+        const uniqueOlder = older.filter((m) => !seen.has(m.messageId ?? m.runId));
+        return [...uniqueOlder, ...prev];
+      });
+      setChatMessagesHasMore(res.has_more);
+      setChatMessagesNextBefore(res.next_before);
+    } catch (err) {
+      setChatSessionsError(
+        err instanceof Error ? err.message : "Failed to load earlier messages."
+      );
+    } finally {
+      setChatMessagesLoadingMore(false);
+    }
+  }, [chatMessagesNextBefore, chatMessagesLoadingMore]);
+
+  const handleLoadMoreChatSessions = useCallback(async () => {
+    if (!chatSessionsNextCursor || chatSessionsLoadingMore) return;
+    const reqFilter = chatSessionFilterRef.current;
+    const reqWf = workflowIdRef.current;
+    const reqSeq = chatListReqSeqRef.current;
+    setChatSessionsLoadingMore(true);
+    try {
+      const res = await listChatSessions({
+        workflowId: reqFilter === "workflow" ? reqWf : undefined,
+        limit: 50,
+        cursor: chatSessionsNextCursor,
+      });
+      if (
+        reqSeq !== chatListReqSeqRef.current ||
+        reqFilter !== chatSessionFilterRef.current ||
+        reqWf !== workflowIdRef.current
+      ) {
+        return;
+      }
+      setChatSessions((prev) => {
+        const seen = new Set(prev.map((s) => s.id));
+        return [...prev, ...res.sessions.filter((s) => !seen.has(s.id))];
+      });
+      setChatSessionsNextCursor(res.next_cursor);
+    } catch (err) {
+      setChatSessionsError(
+        err instanceof Error ? err.message : "Failed to load more chats."
+      );
+    } finally {
+      setChatSessionsLoadingMore(false);
+    }
+  }, [chatSessionsNextCursor, chatSessionsLoadingMore]);
+
+  const handleNewChatSession = useCallback(() => {
+    chatMsgReqSeqRef.current += 1;
+    activeChatSessionIdRef.current = null;
+    setActiveChatSessionId(null);
+    setChatMessages([]);
+    setChatMessagesHasMore(false);
+    setChatMessagesNextBefore(null);
+    setSelectedChatTurnRunId(null);
+    setTraceMissingNotice(null);
+    setChatSessionsError(null);
+  }, []);
+
+  const handleRenameChatSession = useCallback(async (sessionId: string, title: string) => {
+    try {
+      const updated = await renameChatSession(sessionId, title);
+      setChatSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+      setChatSessionsError(null);
+    } catch (err) {
+      setChatSessionsError(err instanceof Error ? err.message : "Failed to rename chat.");
+      throw err;
+    }
+  }, []);
+
+  const handleDeleteChatSession = useCallback(async (sessionId: string) => {
+    try {
+      await deleteChatSession(sessionId);
+      // H8: Prune binding/terminal tracking maps for the deleted session
+      for (const [rid, binding] of Array.from(chatRunBindingRef.current.entries())) {
+        if (binding.sessionId === sessionId) {
+          chatRunBindingRef.current.delete(rid);
+          persistedChatTerminalRef.current.delete(rid);
+        }
+      }
+      setChatSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      setChatSessionsError(null);
+      if (activeChatSessionIdRef.current === sessionId) {
+        activeChatSessionIdRef.current = null;
+        setActiveChatSessionId(null);
+        setChatMessages([]);
+        setChatMessagesHasMore(false);
+        setChatMessagesNextBefore(null);
+        setSelectedChatTurnRunId(null);
+        setTraceMissingNotice(null);
+      }
+    } catch (err) {
+      setChatSessionsError(
+        err instanceof Error
+          ? err.message
+          : "Cannot delete this chat while a run is actively streaming."
+      );
+      throw err;
+    }
+  }, []);
+
+  const handleChatSessionFilterChange = useCallback(
+    (next: "workflow" | "all") => {
+      chatSessionFilterRef.current = next;
+      setChatSessionFilter(next);
+      void refreshChatSessions({ filter: next });
+    },
+    [refreshChatSessions]
+  );
+
+  const handleToggleChatSidebar = useCallback(() => {
+    setChatSidebarOpen((prev) => !prev);
+  }, []);
+
+  const handleToggleChatInspector = useCallback(() => {
+    setChatInspectorOpen((prev) => !prev);
+  }, []);
+
+  const handleDismissChatSessionsError = useCallback(() => {
+    setChatSessionsError(null);
+  }, []);
+
+  const handleSelectChatTurn = useCallback(
+    async (turn: ChatTurn) => {
+      const seq = ++chatTurnSelectReqSeqRef.current;
+      const targetSid = activeChatSessionIdRef.current;
+      setSelectedChatTurnRunId(turn.runId);
+      if (turn.traceAvailable === false) {
+        setTraceMissingNotice(
+          "Run trace was cleaned up — message text is still saved."
+        );
+        return;
+      }
+      setTraceMissingNotice(null);
+      try {
+        const details = await getRunDetails(turn.runId);
+        if (
+          seq !== chatTurnSelectReqSeqRef.current ||
+          targetSid !== activeChatSessionIdRef.current
+        ) {
+          return;
+        }
+        // Hydrate RunView inspector sources & trace for this historical turn
+        runController.hydrateRunDetails("query", turn.runId, details);
+      } catch (err) {
+        if (
+          seq !== chatTurnSelectReqSeqRef.current ||
+          targetSid !== activeChatSessionIdRef.current
+        ) {
+          return;
+        }
+        const status = (err as { status?: number })?.status;
+        if (status === 404) {
+          setTraceMissingNotice(
+            "Run trace was cleaned up — message text is still saved."
+          );
+          setChatMessages((prev) =>
+            prev.map((m) =>
+              m.runId === turn.runId ? { ...m, traceAvailable: false } : m
+            )
+          );
+        } else {
+          setTraceMissingNotice(
+            err instanceof Error ? err.message : "Unable to load trace for this turn."
+          );
+        }
+      }
+    },
+    [runController]
+  );
+
+  // One-time legacy migration + initial SQLite chat session load when engine is ready
+  useEffect(() => {
+    if (engineStatus !== "ready" || chatDidInitRef.current) return;
+    chatDidInitRef.current = true;
+    void (async () => {
+      const legacyTurns =
+        !chatLegacyMigratedRef.current && initialSession?.chatTurns
+          ? initialSession.chatTurns
+          : [];
+      if (legacyTurns.length > 0) {
+        try {
+          await importLegacyChatTurns({
+            workflow_id: initialSession?.workflowId ?? workflowIdRef.current,
+            workflow_name: initialSession?.workflowName ?? workflowNameRef.current,
+            turns: legacyTurns.map((t) => ({
+              run_id: t.runId,
+              query: t.query,
+              answer: t.answer,
+              status: t.status,
+              error: t.error ?? null,
+              sources_count: t.sourcesCount ?? 0,
+              cached_count: t.cachedCount ?? 0,
+              duration_ms: t.durationMs ?? null,
+              created_at: t.createdAt,
+            })),
+          });
+        } catch {
+          // Non-fatal: still load sessions from SQLite
+        }
+      }
+      chatLegacyMigratedRef.current = true;
+      setChatLegacyMigrated(true);
+      await refreshChatSessions({
+        autoSelectLatest: true,
+        preferredSessionId: initialSession?.activeChatSessionId ?? null,
+      });
+    })();
+  }, [engineStatus, initialSession, refreshChatSessions]);
+
+  // Reload workflow-scoped session list when switching workflows
+  const prevChatWfIdRef = useRef<string>(workflowId);
+  useEffect(() => {
+    if (engineStatus !== "ready" || !chatDidInitRef.current) return;
+    if (prevChatWfIdRef.current === workflowId) return;
+    prevChatWfIdRef.current = workflowId;
+    if (graphMode !== "query") return;
+    void refreshChatSessions({
+      workflowIdOverride: workflowId,
+      autoSelectLatest: true,
+    });
+  }, [engineStatus, graphMode, workflowId, refreshChatSessions]);
+
   const handleExecuteRun = useCallback(
     async (
       queryText: string,
@@ -945,6 +1339,7 @@ export const App: React.FC = () => {
         fromNodeId?: string;
         bypassCache?: boolean;
         replaceRunId?: string;
+        replaceMessageId?: string;
         recordChatTurn?: boolean;
         targetMode?: GraphMode;
       }
@@ -965,24 +1360,137 @@ export const App: React.FC = () => {
 
       setPromptBanner(null);
       hasRestoredLastRunRef.current = true;
+      setTraceMissingNotice(null);
       if (appSettingsRef.current.saveBeforeRun && isDirtyRef.current && engineStatus === "ready") {
         await saveWorkflowWithName(workflowNameRef.current);
       }
-      await runController.run({
+
+      let boundSessionId: string | undefined;
+      const shouldPersistChat = targetMode === "query" && options?.recordChatTurn !== false;
+      if (shouldPersistChat && engineStatus === "ready") {
+        boundSessionId = activeChatSessionIdRef.current ?? undefined;
+        if (!boundSessionId) {
+          try {
+            const created = await createChatSession({
+              workflow_id: workflowIdRef.current,
+              workflow_name: workflowNameRef.current,
+              title: deriveSessionTitle(queryText),
+            });
+            boundSessionId = created.id;
+            activeChatSessionIdRef.current = created.id;
+            setActiveChatSessionId(created.id);
+            setChatSessions((prev) => [
+              created,
+              ...prev.filter((s) => s.id !== created.id),
+            ]);
+          } catch (err) {
+            setChatSessionsError(
+              err instanceof Error ? err.message : "Failed to create chat session."
+            );
+          }
+        }
+      }
+
+      const clientRequestId =
+        globalThis.crypto?.randomUUID?.() ??
+        `creq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+      const launchResult = await runController.run({
         mode: targetMode,
         nodes: targetNodes,
         edges: targetEdges,
         workflowId: workflowIdRef.current,
         workflowName: workflowNameRef.current,
         queryText,
+        chatSessionId: boundSessionId,
         replaceRunId: options?.replaceRunId,
         recordChatTurn: options?.recordChatTurn,
         fromNodeId: options?.fromNodeId,
         bypassCache:
           options?.bypassCache ?? (appSettingsRef.current.enableNodeCaching ? undefined : true),
       });
+
+      if (shouldPersistChat && boundSessionId && launchResult.started && launchResult.runId) {
+        const sid = boundSessionId;
+        const rid = launchResult.runId;
+        setSelectedChatTurnRunId(rid);
+        try {
+          const msg = await upsertChatMessage(sid, {
+            run_id: rid,
+            client_request_id: clientRequestId,
+            workflow_id: workflowIdRef.current,
+            workflow_name_snapshot: workflowNameRef.current,
+            query: queryText,
+            answer: "",
+            status: "streaming",
+            replace_message_id: options?.replaceMessageId ?? null,
+          });
+          chatRunBindingRef.current.set(rid, { sessionId: sid, messageId: msg.id });
+          if (chatRunBindingRef.current.size > 200) {
+            const oldestKey = chatRunBindingRef.current.keys().next().value;
+            if (oldestKey !== undefined) {
+              chatRunBindingRef.current.delete(oldestKey);
+              persistedChatTerminalRef.current.delete(oldestKey);
+            }
+          }
+          // H6: If the run already reached a terminal state before binding completed,
+          // flush it immediately instead of leaving the DB row stuck as "streaming".
+          const existingLiveTurn = modeRunStatesRef.current.query.chatTurns.find(
+            (t) => t.runId === rid
+          );
+          if (existingLiveTurn && existingLiveTurn.status !== "streaming") {
+            const sig = `${existingLiveTurn.status}:${existingLiveTurn.answer.length}:${existingLiveTurn.durationMs ?? ""}`;
+            if (persistedChatTerminalRef.current.get(rid) !== sig) {
+              persistedChatTerminalRef.current.set(rid, sig);
+              void updateChatMessage(msg.id, {
+                answer: existingLiveTurn.answer,
+                status: existingLiveTurn.status,
+                error: existingLiveTurn.error ?? null,
+                clear_error: !existingLiveTurn.error,
+                sources_count: existingLiveTurn.sourcesCount ?? 0,
+                cached_count: existingLiveTurn.cachedCount ?? 0,
+                duration_ms: existingLiveTurn.durationMs ?? null,
+              })
+                .then((updated) => {
+                  if (shouldApplyMessageUpdate(activeChatSessionIdRef.current, sid)) {
+                    const mapped = toChatTurn(updated);
+                    setChatMessages((prev) =>
+                      prev.map((m) =>
+                        m.messageId === msg.id || m.runId === rid ? mapped : m
+                      )
+                    );
+                  }
+                  void refreshChatSessions();
+                })
+                .catch(() => {
+                  persistedChatTerminalRef.current.delete(rid);
+                });
+            }
+          }
+          if (shouldApplyMessageUpdate(activeChatSessionIdRef.current, sid)) {
+            const turn = toChatTurn(msg);
+            setChatMessages((prev) => {
+              if (options?.replaceMessageId) {
+                const idx = prev.findIndex((m) => m.messageId === options.replaceMessageId);
+                if (idx >= 0) {
+                  const copy = [...prev];
+                  copy[idx] = turn;
+                  return copy;
+                }
+              }
+              if (prev.some((m) => m.messageId === turn.messageId || m.runId === turn.runId)) {
+                return prev.map((m) => (m.runId === turn.runId ? turn : m));
+              }
+              return [...prev, turn];
+            });
+          }
+          void refreshChatSessions();
+        } catch {
+          // Non-fatal: live run still executes and streams normally
+        }
+      }
     },
-    [runController, engineStatus, saveWorkflowWithName]
+    [runController, engineStatus, saveWorkflowWithName, refreshChatSessions]
   );
 
   const handleRunIngestion = useCallback(
@@ -1007,6 +1515,84 @@ export const App: React.FC = () => {
   );
 
   const activeRunSlice = modeRunStates[graphMode];
+
+  // Persist terminal chat turn transitions to SQLite regardless of active session
+  useEffect(() => {
+    if (engineStatus !== "ready") return;
+    const liveTurns = modeRunStates.query.chatTurns;
+    for (const turn of liveTurns) {
+      if (turn.status === "streaming") continue;
+      const binding = chatRunBindingRef.current.get(turn.runId);
+      if (!binding) continue;
+      const sig = `${turn.status}:${turn.answer.length}:${turn.durationMs ?? ""}`;
+      if (persistedChatTerminalRef.current.get(turn.runId) === sig) continue;
+      persistedChatTerminalRef.current.set(turn.runId, sig);
+      if (persistedChatTerminalRef.current.size > 200) {
+        const oldestKey = persistedChatTerminalRef.current.keys().next().value;
+        if (oldestKey !== undefined) persistedChatTerminalRef.current.delete(oldestKey);
+      }
+      void updateChatMessage(binding.messageId, {
+        answer: turn.answer,
+        status: turn.status,
+        error: turn.error ?? null,
+        clear_error: !turn.error,
+        sources_count: turn.sourcesCount ?? 0,
+        cached_count: turn.cachedCount ?? 0,
+        duration_ms: turn.durationMs ?? null,
+      })
+        .then((updated) => {
+          if (shouldApplyMessageUpdate(activeChatSessionIdRef.current, binding.sessionId)) {
+            const mapped = toChatTurn(updated);
+            setChatMessages((prev) =>
+              prev.map((m) =>
+                m.messageId === binding.messageId || m.runId === turn.runId ? mapped : m
+              )
+            );
+          }
+          void refreshChatSessions();
+        })
+        .catch(() => {
+          // Allow retry on next state change
+          persistedChatTerminalRef.current.delete(turn.runId);
+        });
+    }
+  }, [engineStatus, modeRunStates.query.chatTurns, refreshChatSessions]);
+
+  // Overlay live streaming tokens onto active session turns (sessionId is authority)
+  // H7: Also show unbound live turns if session/message persistence failed so answers never vanish.
+  const displayedChatTurns = useMemo<ChatTurn[]>(() => {
+    const liveTurns = modeRunStates.query.chatTurns;
+    if (!activeChatSessionId && chatMessages.length === 0) {
+      return liveTurns.filter((t) => !chatRunBindingRef.current.has(t.runId));
+    }
+    const liveByRunId = new Map<string, ChatTurn>();
+    const unboundLive: ChatTurn[] = [];
+    for (const t of liveTurns) {
+      const binding = chatRunBindingRef.current.get(t.runId);
+      if (!binding) {
+        unboundLive.push(t);
+      } else if (shouldApplyMessageUpdate(activeChatSessionId, binding.sessionId)) {
+        liveByRunId.set(t.runId, t);
+      }
+    }
+    const merged = chatMessages.map((msg) => {
+      const live = liveByRunId.get(msg.runId);
+      if (!live) return msg;
+      return {
+        ...msg,
+        answer: live.answer || msg.answer,
+        status: live.status,
+        error: live.error ?? msg.error,
+        sourcesCount: live.sourcesCount ?? msg.sourcesCount,
+        cachedCount: live.cachedCount ?? msg.cachedCount,
+        durationMs: live.durationMs ?? msg.durationMs,
+      };
+    });
+    if (unboundLive.length === 0) return merged;
+    const seen = new Set(merged.map((m) => m.runId));
+    const extras = unboundLive.filter((t) => !seen.has(t.runId));
+    return extras.length > 0 ? [...merged, ...extras] : merged;
+  }, [activeChatSessionId, chatMessages, modeRunStates.query.chatTurns]);
   const activeExecStatus = getExecutionStatus(activeRunSlice);
   const isModeBusyActive = isModeBusy(activeRunSlice);
   const isPrimaryRunning = getPrimaryActiveRunId(activeRunSlice) !== null;
@@ -1579,8 +2165,17 @@ export const App: React.FC = () => {
   );
 
   const handleClearChat = useCallback(() => {
+    if (graphModeRef.current === "query") {
+      const sid = activeChatSessionIdRef.current;
+      if (sid) {
+        void handleDeleteChatSession(sid).catch(() => {});
+      } else {
+        handleNewChatSession();
+      }
+      return;
+    }
     runController.clearModePresentationHistory(graphModeRef.current);
-  }, [runController]);
+  }, [runController, handleDeleteChatSession, handleNewChatSession]);
 
   const handleDraftQueryChange = useCallback(
     (nextDraft: string) => {
@@ -1722,6 +2317,9 @@ export const App: React.FC = () => {
 
     const currentSlice = modeRunStates[graphMode];
     const serializedModes = serializeModeRunStates(modeRunStates);
+    if (chatLegacyMigrated) {
+      serializedModes.query.chatTurns = [];
+    }
 
     return {
       version: 1,
@@ -1741,10 +2339,15 @@ export const App: React.FC = () => {
       openModal,
       workflowsModalTab,
       selectedProviderProfileId,
-      chatTurns: serializedModes.query.chatTurns,
+      chatTurns: chatLegacyMigrated ? [] : serializedModes.query.chatTurns,
       runSnapshot: currentSlice.runSnapshot,
       lastRunId: currentSlice.latestRunId,
       modeRunStates: serializedModes,
+      activeChatSessionId,
+      chatSidebarOpen,
+      chatInspectorOpen,
+      chatSessionFilter,
+      chatLegacyMigrated,
     };
   }, [
     nodes,
@@ -1766,6 +2369,11 @@ export const App: React.FC = () => {
     workflowsModalTab,
     selectedProviderProfileId,
     modeRunStates,
+    activeChatSessionId,
+    chatSidebarOpen,
+    chatInspectorOpen,
+    chatSessionFilter,
+    chatLegacyMigrated,
   ]);
 
   const buildPersistedUiSessionRef = useRef(buildPersistedUiSession);
@@ -1795,6 +2403,25 @@ export const App: React.FC = () => {
       window.removeEventListener("beforeunload", flushNow);
     };
   }, []);
+
+  const handleSelectChatSessionCb = useCallback(
+    (sid: string) => {
+      void loadSessionMessages(sid);
+    },
+    [loadSessionMessages]
+  );
+  const handleLoadMoreChatSessionsCb = useCallback(() => {
+    void handleLoadMoreChatSessions();
+  }, [handleLoadMoreChatSessions]);
+  const handleLoadEarlierChatMessagesCb = useCallback(() => {
+    void handleLoadEarlierChatMessages();
+  }, [handleLoadEarlierChatMessages]);
+  const handleSelectChatTurnCb = useCallback(
+    (turn: ChatTurn) => {
+      void handleSelectChatTurn(turn);
+    },
+    [handleSelectChatTurn]
+  );
 
   if (route.page === "compare") {
     return engineStatus === "ready" ? (
@@ -1829,59 +2456,7 @@ export const App: React.FC = () => {
         />
       </Suspense>
     ) : (
-      <div
-        style={{
-          height: "100vh",
-          display: "flex",
-          flexDirection: "column",
-          backgroundColor: "var(--rs-bg)",
-          color: "var(--rs-fg)",
-        }}
-      >
-        <div
-          style={{
-            padding: "10px 18px",
-            borderBottom: "1px solid var(--rs-border)",
-            backgroundColor: "var(--rs-surface)",
-            display: "flex",
-            alignItems: "center",
-            gap: "12px",
-          }}
-        >
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={handleBackFromCompare}
-            aria-label="Back to Home"
-          >
-            Home
-          </Button>
-          <span style={{ fontSize: "14px", fontWeight: 600 }}>Workflow Comparison</span>
-        </div>
-        <div
-          role={engineStatus === "error" ? "alert" : "status"}
-          style={{
-            padding: "16px 20px",
-            margin: "24px auto",
-            maxWidth: "560px",
-            backgroundColor:
-              engineStatus === "error"
-                ? "color-mix(in srgb, var(--status-error) 16%, var(--bg-primary))"
-                : "color-mix(in srgb, var(--accent-primary) 12%, var(--bg-secondary))",
-            border:
-              engineStatus === "error"
-                ? "1px solid color-mix(in srgb, var(--status-error) 48%, transparent)"
-                : "1px solid color-mix(in srgb, var(--accent-primary) 35%, transparent)",
-            color: engineStatus === "error" ? "var(--status-error)" : "var(--text-primary)",
-            borderRadius: "var(--radius-card)",
-            fontSize: "13px",
-          }}
-        >
-          {engineStatus === "connecting"
-            ? "Starting local Ragshell Python engine..."
-            : `Engine connection failed: ${engineError || "Could not reach Python backend"}`}
-        </div>
-      </div>
+      <BootSplash status={engineStatus} error={engineError} />
     );
   }
 
@@ -1948,6 +2523,31 @@ export const App: React.FC = () => {
     onCancelRun: handleCancelRun,
     activeRunSlice,
     onClearChat: handleClearChat,
+    displayedChatTurns,
+    chatSessions,
+    activeChatSessionId,
+    chatSessionFilter,
+    chatSidebarOpen,
+    chatInspectorOpen,
+    chatSessionsLoading,
+    chatSessionsError,
+    chatSessionsNextCursor,
+    chatSessionsLoadingMore,
+    chatMessagesHasMore,
+    chatMessagesLoadingMore,
+    selectedChatTurnRunId,
+    traceMissingNotice,
+    onChatSessionFilterChange: handleChatSessionFilterChange,
+    onToggleChatSidebar: handleToggleChatSidebar,
+    onToggleChatInspector: handleToggleChatInspector,
+    onSelectChatSession: handleSelectChatSessionCb,
+    onNewChatSession: handleNewChatSession,
+    onRenameChatSession: handleRenameChatSession,
+    onDeleteChatSession: handleDeleteChatSession,
+    onLoadMoreChatSessions: handleLoadMoreChatSessionsCb,
+    onLoadEarlierChatMessages: handleLoadEarlierChatMessagesCb,
+    onSelectChatTurn: handleSelectChatTurnCb,
+    onDismissChatSessionsError: handleDismissChatSessionsError,
     activePreviewNodes,
     isSnapshotStale,
     promptBanner,
@@ -1965,6 +2565,7 @@ export const App: React.FC = () => {
 
   return (
     <>
+      <BootSplash status={engineStatus} error={engineError} />
       <ErrorBoundary
         scope={route.page}
         onReset={() => setRoute({ page: "home", a: "", b: "", cid: "" })}

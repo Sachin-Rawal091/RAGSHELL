@@ -22,6 +22,8 @@ import {
   type InspectorMode,
 } from "../../utils/builderShellUtils";
 import type {
+  ChatSessionSummary,
+  ChatTurn,
   GraphMode,
   IndexRecord,
   KnowledgeBaseRecord,
@@ -104,6 +106,7 @@ export interface BuilderScreenProps {
       fromNodeId?: string;
       bypassCache?: boolean;
       replaceRunId?: string;
+      replaceMessageId?: string;
       targetMode?: GraphMode;
     }
   ) => void;
@@ -111,6 +114,31 @@ export interface BuilderScreenProps {
   onCancelRun: () => void;
   activeRunSlice: ModeRunState;
   onClearChat: () => void;
+  displayedChatTurns?: ChatTurn[];
+  chatSessions?: ChatSessionSummary[];
+  activeChatSessionId?: string | null;
+  chatSessionFilter?: "workflow" | "all";
+  chatSidebarOpen?: boolean;
+  chatInspectorOpen?: boolean;
+  chatSessionsLoading?: boolean;
+  chatSessionsError?: string | null;
+  chatSessionsNextCursor?: string | null;
+  chatSessionsLoadingMore?: boolean;
+  chatMessagesHasMore?: boolean;
+  chatMessagesLoadingMore?: boolean;
+  selectedChatTurnRunId?: string | null;
+  traceMissingNotice?: string | null;
+  onChatSessionFilterChange?: (next: "workflow" | "all") => void;
+  onToggleChatSidebar?: () => void;
+  onToggleChatInspector?: () => void;
+  onSelectChatSession?: (sessionId: string) => void;
+  onNewChatSession?: () => void;
+  onRenameChatSession?: (sessionId: string, title: string) => Promise<void>;
+  onDeleteChatSession?: (sessionId: string) => Promise<void>;
+  onLoadMoreChatSessions?: () => void;
+  onLoadEarlierChatMessages?: () => void;
+  onSelectChatTurn?: (turn: ChatTurn) => void;
+  onDismissChatSessionsError?: () => void;
   activePreviewNodes: RunFlowSnapshotNode[];
   isSnapshotStale: boolean;
   promptBanner: string | null;
@@ -488,10 +516,14 @@ export const BuilderScreen: React.FC<BuilderScreenProps> = (props) => {
               onRunIngestion={props.onRunIngestion}
               onCancelRun={props.onCancelRun}
               streamingAnswer={props.activeRunSlice.streamingAnswer}
-              chatTurns={props.activeRunSlice.chatTurns}
+              chatTurns={props.displayedChatTurns ?? props.activeRunSlice.chatTurns}
               ingestionRuns={props.activeRunSlice.ingestionRuns}
               onClearChat={props.onClearChat}
+              chatSessions={props.chatSessions}
+              activeChatSessionId={props.activeChatSessionId}
+              onNewChatSession={props.onNewChatSession}
               sources={props.activeRunSlice.sources}
+              sourcesRunId={props.activeRunSlice.latestRunId}
               nodeRuns={props.activeRunSlice.nodeRuns}
               events={props.activeRunSlice.events}
               nodeRunStates={props.activeRunSlice.nodeRunStates}
